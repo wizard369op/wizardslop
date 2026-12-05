@@ -17,6 +17,26 @@ developer or publisher.
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
 
+## AMD
+
+This fork runs on AMD Radeon cards (tested on an RX 7900 XTX, RDNA3), which
+run waves of 32 and 64 lanes:
+
+- Shaders are translated for 64-lane waves. A program the 64-lane form
+  refuses is translated again in the 32-lane form, and the 16-bit wave sums
+  work on partial 64-lane waves. `LARP_HOST_MAX_WAVE=32` translates every
+  program in the 32-lane form.
+- The view heaps hold 1,000,000 views on every card: the replacement shaders
+  are built for that heap (AMD offers more, which moved their slots).
+- The title's idle and lowest threads run at below normal, so they are not
+  starved behind the layer's own threads (`LARP_TITLE_PRIORITIES=0` leaves the
+  title's priorities as asked; `LARP_TITLE_PRIORITY_CAP=1` also makes its
+  above-normal and highest threads normal).
+- `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
+- Input scripts (`LARP_INPUT_SCRIPT`) can time a step from the end of the
+  menu's pipeline hold (`h<seconds>`).
+- `larp translate` with `LARP_TRANSLATE_RUN_PATH=1` runs a whole archive
+  through the run's translation and lists each program it drops.
 ## Building
 
 Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a

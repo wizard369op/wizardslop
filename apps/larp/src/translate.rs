@@ -332,6 +332,46 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // `LARP_TRANSLATE_ONLY=<hash>,<hash>`: only the containers with these hashes.
+    static ONLY: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    if let Some(only) = ONLY.get_or_init(|| {
+        std::env::var("LARP_TRANSLATE_ONLY")
+            .ok()
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+    }) && !only.contains(&hash)
+    {
+        return;
+    }
+    // `LARP_TRANSLATE_RUN_PATH=1`: only what a run's translation (`emit::translate`, with its
+    // second tries) makes of each container: the programs a run drops, tallied by reason.
+    static RUN_PATH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RUN_PATH.get_or_init(|| std::env::var_os("LARP_TRANSLATE_RUN_PATH").is_some_and(|v| v == "1")) {
+        if !lock(seen).insert(blake3::hash(&bytes)) {
+            t.duplicates += 1;
+            return;
+        }
+        t.containers += 1;
+        t.programs += 1;
+        match emit::translate(&bytes) {
+            Ok(_) => t.translated += 1,
+            Err(e) => {
+                let why = e.to_string();
+                let why = why.split_once(": ").map_or(why.as_str(), |(_, w)| w).to_owned();
+                // One line per program a run drops, so each can be matched with a replacement.
+                println!("run's path fails {hash} {}: {why}", example());
+                t.fail(why, || format!("{} #{hash}", example()));
+            }
+        }
+        return;
+    }
+    // With LARP_TRANSLATE_ONLY: also what a run's translation (`emit::translate`, with its
+    // second tries) makes of it.
+    if ONLY.get().is_some_and(Option::is_some) {
+        match emit::translate(&bytes) {
+            Ok(s) => println!("run's path   {hash}: translated ({} bytes of DXIL)", s.dxil.len()),
+            Err(e) => println!("run's path   {hash}: {e}"),
+        }
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -475,7 +515,7 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                match emit::emit_with_retries(container, p, &program, &s, &i, &r) {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;

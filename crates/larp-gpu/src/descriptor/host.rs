@@ -236,13 +236,15 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
+        // Every host's view heaps hold PORTABLE_VIEWS, AMD's too: the replacement shaders
+        // (`shaders/replace`) carry that heap in their numbers (the null slot 999,999, the
+        // heap's own view at 606,783, the title's slots ending at 606,782), so on a heap of
+        // UNCAPPED_VIEWS they read the wrong views. (AMD port, 5 Dec 2026.)
+        let uncapped = fits(UNCAPPED_VIEWS);
+        let views = PORTABLE_VIEWS;
         tracing::info!(
             views,
+            uncapped,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );

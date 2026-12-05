@@ -10,6 +10,8 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | h<seconds> since the title got input after the layer's pipeline
+//!           making held it at its menu (`larp_gpu::pipeline::holding_input`)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -53,6 +55,8 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// Seconds after the menu hold of pipeline making ended.
+    AfterHold(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,7 +96,17 @@ impl fmt::Display for What {
 }
 
 fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+    if let Some(seconds) = word.strip_prefix('h') {
+        seconds
+            .strip_suffix('s')
+            .unwrap_or(seconds)
+            .parse::<f64>()
+            .ok()
+            .filter(|s| *s >= 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .map(When::AfterHold)
+            .ok_or_else(|| format!("bad time after the hold `{word}`"))
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
@@ -106,7 +120,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `h<seconds>`)"))
     }
 }
 
@@ -178,6 +192,9 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// Whether the menu hold of pipeline making was seen, and when it ended.
+    held: bool,
+    released: Option<Instant>,
 }
 
 impl Scripted {
@@ -193,14 +210,22 @@ impl Scripted {
             }
             !due
         });
+        if larp_gpu::pipeline::holding_input() {
+            self.held = true;
+        } else if self.held && self.released.is_none() {
+            self.released = Some(now);
+            tracing::info!("input script: the menu hold ended, h<seconds> counts from now");
+        }
         if self.pending.is_empty() {
             return;
         }
         let elapsed = now.saturating_duration_since(self.started);
+        let after_hold = self.released.map(|r| now.saturating_duration_since(r));
         let frame = larp_gpu::frame::current();
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::AfterHold(at) => after_hold.is_some_and(|t| t >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -331,6 +356,8 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                held: false,
+                released: None,
             })
         }
         Err((line, e)) => {

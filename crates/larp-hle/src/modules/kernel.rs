@@ -451,6 +451,48 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
+/// The title's thread priorities, but for the lowest two, which become
+/// "below normal" (ported from our AMD VIctory fork, its default since 1 Dec on an
+/// RX 7900 XTX + Ryzen 7 7800X3D). Six of the title's threads run at "idle";
+/// on the console they have what the rest of the title leaves of its cores.
+/// A PC's processors are also wanted by other programs and by the layer's
+/// own workers: with every one of them busy such a thread ran once in four
+/// seconds or so, and the loading that waits for it with it (loads seen done
+/// 1.1 s late on average, 4.8 s at worst). `LARP_TITLE_PRIORITIES=0`: as the
+/// title sets them.
+fn title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        other => other,
+    }
+}
+
+/// `LARP_TITLE_PRIORITY_CAP=1` (off until measured on larp): the title's
+/// "above normal" and "highest" threads run at normal. On our AMD VIctory fork,
+/// whose own list threads run beside the title's, it is the default (spin
+/// -3.5 ms, p90 -14 ms; driving -1.5 ms at equal draws); larp translates on
+/// the title's threads, so its effect here is not known. "Time critical"
+/// (the title's audio) is left as asked.
+fn capped(priority: i32) -> i32 {
+    static CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITY_CAP").is_some_and(|v| v == "1"));
+    const NORMAL: i32 = 0;
+    const HIGHEST: i32 = 2;
+    if cap && (1..=HIGHEST).contains(&priority) { NORMAL } else { priority }
+}
+
+/// [`title_priority`], and [`capped`] over it.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let as_set = *AS_SET.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set { priority } else { title_priority(priority) };
+    // SAFETY: the title passes a thread handle.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, capped(priority)) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -482,6 +524,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(terminate),
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
+            hle_export!(SetThreadPriority),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
@@ -627,5 +670,20 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod title_priority_tests {
+    use super::title_priority;
+
+    #[test]
+    fn the_two_lowest_become_below_normal_and_the_rest_stay() {
+        assert_eq!(title_priority(-15), -1);
+        assert_eq!(title_priority(-2), -1);
+        assert_eq!(title_priority(-1), -1);
+        assert_eq!(title_priority(0), 0);
+        assert_eq!(title_priority(2), 2);
+        assert_eq!(title_priority(15), 15);
     }
 }

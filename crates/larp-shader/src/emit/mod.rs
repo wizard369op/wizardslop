@@ -324,6 +324,21 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_once(container);
+    // On a host that runs waves of 64 and of 32 (RDNA): a program refused in the 64-lane form
+    // is translated once more in the 32-lane form, which NVIDIA runs and the replacement
+    // shaders are written for (AMD port, 5 Dec 2026). Deterministic per program, so the
+    // shader cache's key stays right.
+    match first {
+        Err(ShaderError::Unsupported { .. }) if lower::host_wave64() => match lower::with_wave32(|| translate_once(container)) {
+            Ok(shader) => Ok(shader),
+            Err(_) => first,
+        },
+        other => other,
+    }
+}
+
+fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -336,7 +351,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    // A program refused at a lane mask with lanes elsewhere read as data is translated once
+    // more with mask operations on numbers read as the numbers they compute, and only such
+    // a program (ported from our AMD VIctory fork: with it on for every program, 69
+    // compute programs that already translated came out changed).
+    match translate_built(&c, &native, &p) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| translate_built(&c, &native, &p))
+        }
+        other => other,
+    }
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -502,6 +526,26 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let io = io::raise(p, native)?;
     let st = st?;
     emit(c, native, p, &st, &io, &res)
+}
+
+/// [`emit`] with the same second try as [`translate`] (mask operations on
+/// numbers, for a program refused at a lane mask with lanes elsewhere read as
+/// data), for tools that run the stages themselves (ported from
+/// our AMD VIctory fork's `emit_with_retries`).
+pub fn emit_with_retries(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    match emit(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| emit(c, native, p, st, io, res))
+        }
+        other => other,
+    }
 }
 
 /// Emits a program whose earlier stages already ran.

@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "plain_saves.rs"]
+mod plain_saves;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -22,14 +25,21 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let mut prepared = larp_loader::prepare(&original)?;
+    // `LARP_PLAIN_SAVES=1` (ported from our AMD VIctory fork): the patched copy is
+    // cached apart from the stock one (the cached image is named after the
+    // original's hash).
+    let plain = plain_saves::requested();
+    if plain {
+        plain_saves::prepare(&mut prepared)?;
+    }
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    let images = cfg.cache_subdir(if plain { "images/plain-saves" } else { "images" })?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
