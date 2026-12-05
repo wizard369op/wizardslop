@@ -153,7 +153,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("RECORD_TOGGLE_GB", "40", "The pass recorder: the most one toggled session writes to disk, in GB."),
     value("REFLEX", "the saved setting", "Overrides the setting for this run: off, on or boost (NVIDIA Reflex; NVIDIA cards)."),
     value("RELAUNCHED_FROM", "unset", "Set by larp itself in the process it starts again: an inherited handle of the process it replaces. Not for a user to set."),
-    value("RESOLUTION", "the saved setting", "Overrides the setting for this run: the output size, one of 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720."),
+    value("RESOLUTION", "the saved setting", "Overrides the setting for this run: the output size, 3840x2160 only (a smaller one stops the title at its start; any other value is not used)."),
     value("RT_POSITIONS_MB", "512", "The size of the ray tracing positions pool, in MiB (1 to 4095)."),
     off("RT_WHOLE", Set, "Ray tracing's buffers are made whole, not reserved and mapped piece by piece, whatever the device has (for a frame capture)."),
     value("SDL_PATH", "the program's folder", "The folder SDL3.dll is loaded from, for pads XInput does not see."),

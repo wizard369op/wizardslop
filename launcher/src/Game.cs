@@ -332,9 +332,9 @@ namespace LarpSlop
         // "Compiling pipelines" bar reads. Set only for a larp.exe that has the name in it.
         public const string Progress = "LARP_PIPELINE_PROGRESS";
 
-        // The output sizes larp takes for LARP_RESOLUTION besides the title's own 3840x2160 (crates\larp-game\src\
-        // settings.rs, the resolution setting); the launcher sets it only for one of these.
-        public static readonly string[] Resolutions = { "2560x1440", "1920x1080", "1664x936", "1280x720" };
+        // (No LARP_RESOLUTION: the title runs only at its own 3840x2160 on this console, and a smaller output stops it
+        // at its start; crates\larp-game\src\settings.rs, the resolution setting. A size an earlier launcher kept in
+        // settings.json is not passed on.)
 
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
@@ -369,8 +369,6 @@ namespace LarpSlop
             e["LARP_FRAME_RATE"] = "30";
             if (cacheDir != null) e["LARP_CACHE_DIR"] = cacheDir;
             if (store.Flag("perf_panel", false)) e["LARP_PERF_OVERLAY"] = "1";
-            string size = store.Text("resolution", "");
-            if (Array.IndexOf(Resolutions, size) >= 0) e["LARP_RESOLUTION"] = size;
             foreach (KeyValuePair<string, string> p in Further(store.Text("extra", ""), refused, warned)) e[p.Key] = p.Value;
             return e;
         }
@@ -464,16 +462,15 @@ namespace LarpSlop
 
             Store s = new Store();
             s.Set("perf_panel", true);
-            s.Set("resolution", "1920x1080");
+            s.Set("resolution", "2560x1440");      // (kept by LARPSLOP 0.1: the title stops at its start with it)
             s.Set("extra", "LARP_LOG=debug\nLARP_DATA_DIR=D:\\x");
             Dictionary<string, bool> knows = new Dictionary<string, bool>();
             knows[Progress] = true;
             Dictionary<string, string> run = ForRun(s, knows, null, new List<string>(), new List<string>());
             check("run", Get(run, "LARP_PIPELINE_PROGRESS") == "1" && Get(run, "LARP_DATA_DIR") == Places.Data && Get(run, "LARP_PLAIN_SAVES") == "1" &&
-                  Get(run, "LARP_FRAME_RATE") == "30" && Get(run, "LARP_PERF_OVERLAY") == "1" && Get(run, "LARP_RESOLUTION") == "1920x1080" &&
+                  Get(run, "LARP_FRAME_RATE") == "30" && Get(run, "LARP_PERF_OVERLAY") == "1" && !run.ContainsKey("LARP_RESOLUTION") &&
                   Get(run, "LARP_LOG") == "info" && !run.ContainsKey("LARP_CACHE_DIR"), Json.Write(run));
             s.Set("perf_panel", false);
-            s.Set("resolution", "3840x2160");
             knows[Progress] = false;
             run = ForRun(s, knows, @"D:\caches", null, null);
             check("run, defaults", !run.ContainsKey("LARP_PIPELINE_PROGRESS") && !run.ContainsKey("LARP_PERF_OVERLAY") && !run.ContainsKey("LARP_RESOLUTION") &&

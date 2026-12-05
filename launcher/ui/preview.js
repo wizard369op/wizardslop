@@ -212,7 +212,7 @@
     save: { bundled: true, earlier: false },
     lastSession: null,
     busy: null,
-    settings: { perfPanel: false, resolution: '', extra: '', lastTab: 'play' },
+    settings: { perfPanel: false, extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
     extraNote: '',

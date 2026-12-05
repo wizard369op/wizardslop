@@ -383,7 +383,6 @@ namespace LarpSlop
             s["busy"] = busy;
             Dictionary<string, object> set = new Dictionary<string, object>();
             set["perfPanel"] = store.Flag("perf_panel", false);
-            set["resolution"] = store.Text("resolution", "");
             set["extra"] = store.Text("extra", "");
             set["lastTab"] = store.Text("last_tab", "play");
             s["settings"] = set;
@@ -540,11 +539,6 @@ namespace LarpSlop
             switch (key)
             {
                 case "perfPanel": store.Set("perf_panel", value is bool && (bool)value); break;
-                case "resolution":
-                    // (one of the sizes larp takes; anything else is the title's own)
-                    string size = Convert.ToString(value, CultureInfo.InvariantCulture);
-                    store.Set("resolution", Array.IndexOf(Switches.Resolutions, size) >= 0 ? size : null);
-                    break;
                 case "extra": store.Set("extra", (Convert.ToString(value) ?? "").Replace("\r", "")); break;
                 case "lastTab":
                     // (remembered for the next start of the launcher; the page needs no new state for it)
