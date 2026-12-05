@@ -61,6 +61,17 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
+/// Whether the driver offers buffer views by byte offset
+/// (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`), whatever
+/// `LARP_BYTE_OFFSET_VIEWS` says: the driver's own answer, which tells an
+/// RX 6000 card (none) from later AMD cards (`larp_shader::emit::set_host_rdna2`).
+pub(crate) fn offered(device: &ID3D12Device) -> bool {
+    let mut options = [0i32; 4];
+    // SAFETY: writes `options` of the given size.
+    let asked = unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
+    asked.is_ok() && options[1] != 0
+}
+
 /// Asked of the host device once, and said.
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();

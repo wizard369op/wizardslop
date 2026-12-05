@@ -650,6 +650,28 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On an RX 6000 host (`super::lower::heap_nonuniform`, `heap_first_lane`): an index
+        // that is not a constant is marked non-uniform in the programs asked for (compute
+        // programs there), and read as one value for the wave first in the others, ahead of
+        // the clamps below, so that the driver makes the handle from a scalar (not in a
+        // compute program lowered in lane pairs, which takes no added wave operation in a
+        // lane branch).
+        let compute = self.threads.is_some() && self.mesh.is_none();
+        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
+            (index, nonuniform)
+        } else if match super::lower::heap_nonuniform() {
+            0 => false,
+            1 => compute,
+            _ => true,
+        } {
+            (index, true)
+        } else if super::lower::heap_first_lane() && !super::lower::in_lane_pairs() {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            (self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]), false)
+        } else {
+            (index, false)
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)

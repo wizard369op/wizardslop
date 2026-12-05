@@ -338,8 +338,9 @@ namespace LarpSlop
 
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
-        public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_LOOP_LIMIT_KEEP", "LARP_LOOP_REPORT", "LARP_MESH_EDGE_FLAGS",
-                                                     "LARP_RDNA_FLOAT", "LARP_SHADER_LOOP_LIMIT", "LARP_SHADER_OPT", "LARP_HOST_MAX_WAVE" };
+        public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_HEAP_FIRST_LANE", "LARP_HEAP_NONUNIFORM", "LARP_LOOP_LIMIT_KEEP",
+                                                     "LARP_LOOP_REPORT", "LARP_MESH_EDGE_FLAGS", "LARP_RDNA_FLOAT", "LARP_SHADER_LOOP_LIMIT",
+                                                     "LARP_SHADER_OPT", "LARP_HOST_MAX_WAVE" };
         public const string CacheKeyNote = "changes the shader cache: the next start compiles every pipeline again (about 15 min)";
 
         // What the Extra switches box says under it: the lines not passed on, and the switches that change the shader

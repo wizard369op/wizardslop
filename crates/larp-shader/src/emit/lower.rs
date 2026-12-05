@@ -2005,6 +2005,78 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
 }
 
+/// See [`set_host_rdna2`].
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host is an AMD RDNA 2 card (RX 6000) under Windows, known by
+/// what its driver lacks: buffer views by byte offset (`D3D12_OPTIONS22`, `larp-gpu`'s
+/// `byteviews`), which every RX 6000 card that lost the device reported and no RX 7000 or
+/// 9000 card does (told apart as iceboerg00/larp-amd f6954fc does, GPL-3.0).
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn host_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a heap index that is not marked non-uniform is read as one value for the wave
+/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]),
+/// in the programs [`heap_nonuniform`] leaves uniform: on an RX 6000 host
+/// ([`set_host_rdna2`]), off elsewhere; `LARP_HEAP_FIRST_LANE=0|1` overrides (larp-amd's
+/// 2026.12.05-amd-4.2 has the same).
+///
+/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
+/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
+/// code: the card faults far past the view heap's end although the index is clamped, a page
+/// fault outside every resource ("device hung" seconds into the world). Read as one value it
+/// is a scalar there. Found on an RX 6750 XT by a tester of iceboerg00/larp-amd (f6954fc,
+/// GPL-3.0). An index without the non-uniform mark is the same in every lane by D3D12's
+/// rules, so this changes no result where the rules hold.
+pub fn heap_first_lane() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(host_rdna2)
+}
+
+/// Which programs make every heap handle whose index is not a constant with the non-uniform
+/// mark (`NonUniformResourceIndex`), [`super::shader::Shader::heap_handle`]: the mark is right
+/// whatever the lanes hold, and the driver then reads each lane's own descriptor. 0 none,
+/// 1 compute programs, 2 every program. None on any host unless asked
+/// (`LARP_HEAP_NONUNIFORM=0|compute|all`): a test switch.
+///
+/// Why: on RDNA 2 the first-lane read ([`heap_first_lane`]) is not enough for some compute
+/// programs: a tester of iceboerg00/larp-amd (issue 13, RX 6650 XT) narrowed a page fault far
+/// past the view heap's end to one compute program whose heap indices had the first-lane read,
+/// and the same program with the non-uniform mark instead ran without one. An RX 6800 XT
+/// faults on our build with the same compute list in flight as theirs.
+///
+/// Why not by default: AMD's compiler (amdxc64, Adrenalin on an RX 7900 XTX) faults making
+/// compute program 37d9c18c015bc7f3 with the mark after the view heap's clamp (`binary.i32`
+/// UMin to the null slot, then `createHandleFromHeap` non-uniform), every time, in views and
+/// samplers alike; without the clamp, or with the first-lane read, it makes it. Whether the
+/// RX 6000 compiler does the same is not known.
+pub fn heap_nonuniform() -> u8 {
+    static ASKED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_HEAP_NONUNIFORM").ok().as_deref().map(str::trim) {
+        Some("0") => Some(0),
+        Some("compute") => Some(1),
+        Some("all") => Some(2),
+        _ => None,
+    });
+    asked.unwrap_or(0)
+}
+
+/// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
+/// where a wave operation added in a lane branch is not expected.
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };

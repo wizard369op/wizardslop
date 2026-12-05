@@ -122,6 +122,8 @@ const SWITCHES: &[(&str, About)] = &[
     value("GAME_DIR", "unset", "The game's folder, for the commands that take no path."),
     off("GPU_TIMING", Set, "Diagnostics builds: each list of a submission runs and is timed on its own, slow ones logged with their commands. In every build, set at all, nothing is sent ahead: submissions and presents settle their flights at once."),
     off("HEAP_CHECK", One, "Diagnostics builds: what went up of the graphics heap is checked against title memory at each flip and at each list's submission."),
+    value("HEAP_FIRST_LANE", "1 on an RX 6000 card, 0 elsewhere", "1 or 0: a heap index without the non-uniform mark is read as one value for the wave before its handle is made, in the programs LARP_HEAP_NONUNIFORM leaves out (RDNA 2's driver makes wrong addresses from some; larp-amd 4.2's fix). Part of the shader translations."),
+    value("HEAP_NONUNIFORM", "0", "A test switch, 0, compute or all: the programs whose heap indices (but constants) are all marked non-uniform (RDNA 2's driver makes wrong addresses from some uniform ones; AMD's compiler faults making one compute program so on an RX 7900 XTX). Part of the shader translations."),
     value("HOST_MAX_WAVE", "the card's widest", "Shaders are translated as on a host whose waves have at most this many lanes (32: the form NVIDIA runs, on a card that also runs 64). Read once when the device is made; part of the translations."),
     off("HOST_RDNA", One, "larp translate: translates as for an AMD RDNA card (LARP_RDNA_FLOAT's forms), as a run on one does."),
     value("INPUT_SCRIPT", "unset", "A file of pad actions by time, played on the first pad slot."),

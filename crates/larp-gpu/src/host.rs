@@ -1494,11 +1494,24 @@ fn create() -> windows::core::Result<Host> {
                 .is_ok_and(|desc| desc.VendorId == 0x1002);
             let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
             larp_shader::emit::set_host_rdna(rdna);
+            // An AMD card whose driver offers no buffer views by byte offset is an RX 6000
+            // card (RDNA 2), whose driver makes wrong addresses from some heap indices:
+            // `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`. Set before any translation.
+            let rdna2 = amd && !crate::byteviews::offered(&device);
+            larp_shader::emit::set_host_rdna2(rdna2);
             if rdna {
                 tracing::info!(
                     forms = larp_shader::emit::host_rdna_float(),
                     "host device: an AMD RDNA card; float forms written as its own: {:#x} of 0xf (LARP_RDNA_FLOAT; 1 max and min, 2 legacy products, 4 medians, 8 fractions; 0 none)",
                     larp_shader::emit::host_rdna_float()
+                );
+            }
+            if amd {
+                tracing::info!(
+                    rdna2,
+                    first_lane = larp_shader::emit::heap_first_lane(),
+                    nonuniform = ["none", "compute", "all"][usize::from(larp_shader::emit::heap_nonuniform().min(2))],
+                    "host device: heap indices (an RX 6000 card, known by no byte offset views: read as one value for the wave, LARP_HEAP_FIRST_LANE; LARP_HEAP_NONUNIFORM, a test switch, marks them non-uniform)"
                 );
             }
         }

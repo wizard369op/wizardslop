@@ -55,6 +55,16 @@ run waves of 32 and 64 lanes:
   out as before).
 - The view heaps hold 1,000,000 views on every card: the replacement shaders
   are built for that heap (AMD offers more, which moved their slots).
+- RX 6000 cards (RDNA2, told apart by a driver without buffer views by byte
+  offset) lose the device seconds into the world: their driver makes wrong
+  addresses from some descriptor heap indices. There, a heap index is read as
+  one value for the wave before its handle is made (`LARP_HEAP_FIRST_LANE=1`,
+  on there and off elsewhere), as found by the testers of
+  [larp-amd](https://github.com/iceboerg00/larp-amd) (their 4.2 has it too).
+  Some RX 6000 cards still crash with it. `LARP_HEAP_NONUNIFORM=compute`
+  (or `all`) is a test: it marks those programs' heap indices non-uniform
+  instead, but AMD's compiler crashes on one compute program marked so on an
+  RX 7900 XTX. Other cards translate as before.
 - The title's idle and lowest threads run at below normal, so they are not
   starved behind the layer's own threads (`LARP_TITLE_PRIORITIES=0` leaves the
   title's priorities as asked; `LARP_TITLE_PRIORITY_CAP=1` also makes its
