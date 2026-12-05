@@ -73,6 +73,10 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             let asked =
                 unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
             let supported = asked.is_ok() && options[1] != 0;
+            // `LARP_BYTE_OFFSET_VIEWS=0`: by element where the driver offers
+            // byte offsets too, as on a driver without them (RX 6000 cards
+            // report none), so their path is run on any card.
+            let refused = std::env::var_os("LARP_BYTE_OFFSET_VIEWS").is_some_and(|v| v == "0");
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
@@ -85,10 +89,11 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 device15 = device15.is_some(),
                 asked = ?asked.as_ref().err(),
                 supported,
+                used = supported && !refused,
                 "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
                  buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
             );
-            let device = device15.filter(|_| supported)?;
+            let device = device15.filter(|_| supported && !refused)?;
             // `ID3D12Device15` adds RegisterTrimNotificationCallback,
             // UnregisterTrimNotificationCallback and then
             // TryCreateShaderResourceView to `ID3D12Device14`'s methods.

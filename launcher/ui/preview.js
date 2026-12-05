@@ -1,0 +1,526 @@
+// LARPSLOP launcher: a stand-in for larpslop.exe, so the window's page can be opened in a browser and shot
+// headless. Only in the source; build-launcher.ps1 leaves it out. Pick a state with the hash, ",still" stops the motion:
+//   home     first-start first-wrong first-found first-offered checking rechecking cant-run cant-fixable should
+//            should-warn ready norelease nofiles larptree clearing
+//   play     starting starting-first compiling-early compiling (the first start, the game held at its menu)
+//            second-batch (the title has its input; the batch after Start) running ended failed
+//            crash (= crash-gpu-removed) crash-<cause> for each cause: cpu vcrt os gpu-removed commit version files
+//            driver title self panic abort oldgpu nodevice nomesh error; crash-code (no cause, an exit code only)
+//   PC check pc-should pc-tested pc-cant pc-fixable pc-checking pc-unknown pc-extras (Smart App Control, two cards)
+//            pc-more (Windows 10, little free space, a small page file, no Media Feature Pack) pc-win10 (can't: too
+//            little memory) pc-fixable-two (two fixes) pc-rechecking (Check again on the pc-should PC) pc-files (larp's
+//            files missing) pc-rdna2 pc-rdna4
+//   settings settings (= settings-game) settings-earlier (the earlier launcher's saves) settings-display
+//            settings-controls settings-controls-keys settings-caches settings-caches-running settings-advanced
+//            settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
+//   log      log (the last session) log-crash log-filtered (warnings, a search) log-following (the running game's)
+//            log-compiling (the first start's count, live) log-empty
+//   dialogs  export export-wait export-done export-failed clear (= clear-shaders) clear-pipelines stop
+// ",focus=<key>" puts the keyboard on the control with that data-key.
+// Every number, name, time, path and log line below is made up, of the size a real PC shows, in larp.exe's own
+// formats; the tested PC's figures (state.compat.reference) are the real ones the host sends.
+(function () {
+  'use strict';
+  var parts = (location.hash || '#ready').slice(1).split(',');
+  var hash = parts[0] || 'ready';
+  if (parts.indexOf('still') >= 0) document.documentElement.classList.add('still');
+  var now = Date.now();
+  function ago(s) { return new Date(now - s * 1000).toISOString(); }
+  function stamp(s) {
+    var d = new Date(now - s * 1000), p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return 'larpslop-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.log';
+  }
+
+  // ---- the PC check: rows as Compat.Judge makes them ----
+  function row(id, status, reasons, extra) {
+    var r = { id: id, status: status, reason: reasons[0] || null, reasons: reasons };
+    for (var k in extra || {}) r[k] = extra[k];
+    return r;
+  }
+  // (Compat.Reference: the tested PC and what larp measured on it)
+  var REFERENCE = { card: 'AMD Radeon RX 7900 XTX', cpu: 'AMD Ryzen 7 7800X3D', ram: 32, firstStartMin: 15, driveMin: 2, driveFps: 30, driveDrawsMax: 9700,
+                    spinCap: 60, spinMs: 24.4, spinFps: 41 };
+  function gpu(status, reasons, name, vendor, device, extra) {
+    var r = row('gpu', status, reasons, { oldWindows: false, name: name, vendorId: vendor, deviceId: device, shaderModel: '6.8', featureLevel: '12_2',
+                                          lanesMin: 32, lanesMax: vendor === '0x1002' ? 64 : 32, software: false, barriers: true, rtTier: 11 });
+    for (var k in extra || {}) r[k] = extra[k];
+    return r;
+  }
+  var T = {
+    gpu: gpu('tested', [], 'AMD Radeon RX 7900 XTX', '0x1002', '0x744c'),
+    cpu: row('cpu', 'tested', [], { name: 'AMD Ryzen 7 7800X3D 8-Core Processor', vendor: 'AuthenticAMD', threads: 16, cores: 8, missing: [] }),
+    vram: row('vram', 'tested', [], { gb: 24 }),
+    ram: row('ram', 'tested', [], { gb: 32 }),
+    os: row('os', 'tested', [], { build: 26100, product: 'Windows 11 Pro', displayVersion: '24H2', win11: true, is64: true }),
+    vcrt: row('vcrt', 'ok', [], { missing: [] }),
+    disk: row('disk', 'ok', [], { freeGb: 812.4, cacheFreeGb: 812.4, kept: true }),
+    files: row('files', 'ok', [], { missing: [] }),
+    game: row('game', 'ok', [], { found: true, code: 'match', dlls: 'unknown' }),
+  };
+  function compat(verdict, over, state) {
+    var rows = [], ids = ['gpu', 'cpu', 'vram', 'ram', 'os', 'vcrt', 'disk', 'files', 'commit', 'sac', 'game'];
+    ids.forEach(function (id) { var r = over && id in over ? over[id] : T[id]; if (r) rows.push(r); });
+    var untested = rows.filter(function (r) { return r.status === 'ok' && ['gpu', 'cpu', 'vram', 'ram', 'os'].indexOf(r.id) >= 0; }).map(function (r) { return r.id; });
+    return { state: state || 'done', at: ago(40), verdict: verdict, untested: untested, rows: rows, facts: {}, reference: REFERENCE };
+  }
+  var NV = gpu('ok', ['wave32'], 'NVIDIA GeForce RTX 4070', '0x10de', '0x2786');
+  var INTEL = row('cpu', 'ok', ['intel-emulated'], { name: '13th Gen Intel(R) Core(TM) i5-13600K', vendor: 'GenuineIntel', threads: 20, cores: 14, missing: [] });
+  var PCS = {
+    tested: compat('tested'),
+    // an AMD card and processor of the same kind, not tried
+    should: compat('should', {
+      gpu: gpu('ok', ['rdna-untested'], 'AMD Radeon RX 7800 XT', '0x1002', '0x747e'),
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 16 }),
+      cpu: row('cpu', 'ok', [], { name: 'AMD Ryzen 5 7600X 6-Core Processor', vendor: 'AuthenticAMD', threads: 12, cores: 6, missing: [] }),
+      disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+    }),
+    // another maker's card and processor, Windows 10, a few things that fall short
+    shouldMore: compat('should', {
+      gpu: NV,
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
+      cpu: row('cpu', 'ok', ['intel-emulated'], { name: '13th Gen Intel(R) Core(TM) i7-13700K', vendor: 'GenuineIntel', threads: 24, cores: 16, missing: [] }),
+      os: row('os', 'ok', ['win10-untested'], { build: 19045, product: 'Windows 10 Pro', displayVersion: '22H2', win11: false, is64: true }),
+      disk: row('disk', 'warn', ['disk-low'], { freeGb: 31.6, cacheFreeGb: 31.6, kept: false }),
+    }),
+    // the tested card and processor, too little memory
+    shouldWarn: compat('should', { ram: row('ram', 'warn', ['ram-low'], { gb: 16 }) }),
+    cant: compat('cant', {
+      gpu: gpu('fail', ['no-sm66', 'no-tier3', 'no-mesh', 'no-waveops', 'no-barriers'], 'NVIDIA GeForce GTX 760', '0x10de', '0x1187',
+               { shaderModel: '6.5', featureLevel: '11_0', barriers: false, rtTier: 0 }),
+      vram: row('vram', 'warn', ['vram-low'], { gb: 2 }),
+      cpu: row('cpu', 'fail', ['no-avx2', 'few-threads', 'intel-emulated'], { name: 'Intel(R) Pentium(R) Gold G5400 CPU @ 3.70GHz', vendor: 'GenuineIntel', threads: 4, cores: 2,
+                                                         missing: ['AVX', 'AVX2', 'BMI1', 'BMI2', 'FMA'] }),
+      ram: row('ram', 'warn', ['ram-low'], { gb: 16 }),
+      os: row('os', 'ok', ['win10-untested'], { build: 19045, product: 'Windows 10 Home', displayVersion: '22H2', win11: false, is64: true }),
+      disk: row('disk', 'ok', [], { freeGb: 212.0, cacheFreeGb: 212.0, kept: false }),
+    }),
+    fixable: compat('cant', {
+      vcrt: row('vcrt', 'fail', ['vcrt-missing'], { missing: ['msvcp140.dll', 'vcruntime140_1.dll'] }),
+      disk: row('disk', 'fail', ['disk-full'], { freeGb: 3.2, cacheFreeGb: 3.2, kept: false }),
+    }),
+    // another maker's card and processor, 12 GB of card memory, Windows 11 24H2
+    shouldMock: compat('should', {
+      gpu: NV, cpu: INTEL,
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
+      disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+    }),
+    // the same PC with two cards and Smart App Control on
+    extras: compat('should', {
+      gpu: gpu('ok', ['wave32', 'two-cards'], 'NVIDIA GeForce RTX 4070', '0x10de', '0x2786', { others: ['Intel(R) UHD Graphics 770'] }),
+      cpu: INTEL,
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
+      disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+      sac: row('sac', 'warn', ['sac-on'], { state: 1 }),
+    }),
+    // the same PC, the Visual C++ runtime missing: fixable here
+    fixableVc: compat('cant', {
+      gpu: NV, cpu: INTEL,
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
+      disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+      vcrt: row('vcrt', 'fail', ['vcrt-missing'], { missing: ['msvcp140.dll', 'vcruntime140_1.dll'] }),
+    }),
+    // an AMD card and processor not tried, 8 GB of memory, Windows 10: can't run
+    win10: compat('cant', {
+      gpu: gpu('warn', ['rdna2-hang', 'rdna-untested'], 'AMD Radeon RX 6600', '0x1002', '0x73ff'),
+      vram: row('vram', 'warn', ['vram-low'], { gb: 8 }),
+      cpu: row('cpu', 'ok', [], { name: 'AMD Ryzen 5 5600 6-Core Processor', vendor: 'AuthenticAMD', threads: 12, cores: 6, missing: [] }),
+      ram: row('ram', 'fail', ['ram-tiny'], { gb: 8 }),
+      os: row('os', 'ok', ['win10-untested'], { build: 19045, product: 'Windows 10 Home', displayVersion: '22H2', win11: false, is64: true }),
+      disk: row('disk', 'ok', [], { freeGb: 98.5, cacheFreeGb: 98.5, kept: false }),
+    }),
+    // the known problems of two AMD generations
+    rdna2: compat('should', {
+      gpu: gpu('warn', ['rdna2-hang', 'rdna-untested'], 'AMD Radeon RX 6800 XT', '0x1002', '0x73bf'),
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 16 }),
+      disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+    }),
+    rdna4: compat('should', {
+      gpu: gpu('warn', ['rdna4-crash', 'rdna-untested'], 'AMD Radeon RX 9070 XT', '0x1002', '0x7550'),
+      vram: row('vram', 'warn', ['vram-mid'], { gb: 16 }),
+      disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+    }),
+    // larp's files not beside it; larp.exe itself not beside the launcher
+    files: compat('cant', { files: row('files', 'fail', ['files-missing'], { missing: ['D3D12\\D3D12Core.dll', 'shader-replace'] }) }),
+    nolarp: compat('cant', { files: row('files', 'fail', ['larp-missing'], { missing: [] }) }),
+    // the card and the processor not read: the host still says "should" (it never sends no verdict once done)
+    unknown: compat('should', {
+      gpu: row('gpu', 'unknown', [], { oldWindows: false }), vram: row('vram', 'unknown', []), cpu: row('cpu', 'unknown', [], { missing: [] }),
+    }),
+    checking: { state: 'checking', at: null, verdict: null, untested: [], rows: [], facts: null, reference: REFERENCE },
+  };
+
+  // ---- the sessions: figures as SessionStats makes them (larp's release build gives no memory figures) ----
+  function figures(play, fps, at30, median, p99, longest, dropped, pct) {
+    return { playSeconds: play, fpsAvg: fps, at30Pct: at30, median: median, p99: p99, longest: longest, droppedMax: dropped, droppedPct: pct,
+             frames: Math.round(play * fps), cardMbPeak: null, sharedMbPeak: null, card: 'AMD Radeon RX 7900 XTX' };
+  }
+  var stats = figures(2650, 29.4, 71.2, 33.4, 48.9, 118.2, 372, 4.1);
+  var stats2 = figures(3870, 28.6, 64.8, 33.6, 52.3, 160.4, 410, 5.2);
+  var stats3 = figures(720, 27.9, 61.0, 33.8, 55.0, 201.7, 512, 6.3);
+
+  // a cause's line as larp.exe writes it; reason and module as SessionStats takes them from it
+  var GPU_WHAT = 'a command allocator did not reset (The GPU device instance has been suspended. Use GetDeviceRemovedReason to determine the appropriate action. (0x887A0005)); ' +
+                 'device removed: The GPU will not respond to more commands, most likely because of an invalid command passed by the calling application. (0x887A0006); ' +
+                 'no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and VKD3D_DEBUG=err)';
+  var CAUSES = {
+    'cpu': { code: '0xC000001D', seconds: 2, cause: { id: 'cpu', line: null, reason: null, module: null } },
+    'vcrt': { code: '0xC0000135', seconds: 1, cause: { id: 'vcrt', line: null, reason: null, module: null } },
+    'os': { code: '0xC0000139', seconds: 1, cause: { id: 'os', line: null, reason: null, module: null } },
+    'gpu-removed': { code: '0x887A0005', seconds: 754, cause: { id: 'gpu-removed', line: 'larp: host GPU failure: ' + GPU_WHAT, reason: '0x887A0006', module: null } },
+    'commit': { code: '0xC0000005', seconds: 1310,
+                cause: { id: 'commit', line: 'larp: Windows commit limit reached while committing 65536 bytes of physical pages: The paging file is too small for this operation to complete. (os error 1455).',
+                         reason: null, module: null } },
+    'version': { code: '1', seconds: 3, cause: { id: 'version', line: 'Error: no table of the pieces\' functions for this build (pieces): streamed buffers cannot be bound', reason: null, module: null } },
+    'files': { code: '1', seconds: 1,
+               cause: { id: 'files', line: 'Error: no replacement shaders: none of these folders exists: <folder>\\LARPSLOP\\shader-replace, <folder>\\shader-replace (LARP_SHADER_REPLACE=<folder> names another)',
+                        reason: null, module: null } },
+    'driver': { code: '0xC0000005', seconds: 1932,
+                cause: { id: 'driver', line: 'larp: unhandled exception 0xc0000005 at amdxc64.dll+0x1a2b3c (read 0x10: nothing mapped there)', reason: '0xc0000005', module: 'amdxc64.dll' } },
+    'title': { code: '0xC0000005', seconds: 2210,
+               cause: { id: 'title', line: 'larp: unhandled exception 0xc0000005 at larp-image-0123456789abcdef.dll+0x23cf683 (write 0x0: nothing mapped there)', reason: '0xc0000005',
+                        module: 'larp-image-0123456789abcdef.dll' } },
+    'self': { code: '0xC0000094', seconds: 402, cause: { id: 'self', line: 'larp: unhandled exception 0xc0000094 at larp.exe+0x1234 (code f7 f9)', reason: '0xc0000094', module: 'larp.exe' } },
+    'panic': { code: '101', seconds: 87, cause: { id: 'panic', line: 'thread \'larp-pipelines-progress\' panicked at crates\\larp-gpu\\src\\pipeline\\make.rs:10:5:', reason: null, module: null } },
+    'abort': { code: '3', seconds: 611,
+               cause: { id: 'abort', line: 'host abort (the process exits with code 3) on thread ThreadId(12) (larp-title-3): larp.exe+0x1234 < larp.exe+0x5678', reason: null, module: null } },
+    'oldgpu': { code: '0xC0000005', seconds: 2,
+                cause: { id: 'oldgpu', line: 'host device: no D3D12 device; command lists will not run error=the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which the layer requires',
+                         reason: null, module: null } },
+    'nodevice': { code: '0xC0000005', seconds: 2, cause: { id: 'nodevice', line: 'host device: no D3D12 device; command lists will not run error=No such interface supported (0x80004002)', reason: null, module: null } },
+    'nomesh': { code: '0xC0000005', seconds: 3, cause: { id: 'nomesh', line: 'host device: mesh shaders supported=false', reason: null, module: null } },
+    'error': { code: '1', seconds: 2, cause: { id: 'error', line: 'Error: creating <folder>: Access is denied.', reason: null, module: null } },
+  };
+
+  var sessions = [
+    { id: stamp(26 * 3600), kind: 'game', start: ago(26 * 3600), bytes: 3.1e6, how: 'closed', seconds: 2710, code: '0', stats: stats, cause: null },
+    { id: stamp(50 * 3600), kind: 'game', start: ago(50 * 3600), bytes: 1.2e6, how: 'crashed', seconds: 754, code: '0x887A0005', stats: stats3, cause: CAUSES['gpu-removed'].cause },
+    { id: stamp(74 * 3600), kind: 'game', start: ago(74 * 3600), bytes: 4.4e6, how: 'stopped', seconds: 3905, code: '1', stats: stats2, cause: null },
+    { id: stamp(98 * 3600), kind: 'game', start: ago(98 * 3600), bytes: 0.01e6, how: 'crashed', seconds: 1, code: '0xC0000135', stats: null, cause: CAUSES.vcrt.cause },
+    { id: stamp(146 * 3600), kind: 'game', start: ago(146 * 3600), bytes: 2.0e6, how: 'unknown', seconds: 1840, code: null, stats: null, cause: null },
+    // the first start: its pipelines compiled at the game's menu
+    { id: stamp(170 * 3600), kind: 'game', start: ago(170 * 3600), bytes: 1.6e6, how: 'closed', seconds: 1460, code: '0', first: true, stats: figures(410, 29.1, 66.4, 33.7, 51.2, 140.3, 2210, 9.8), cause: null },
+  ];
+
+  var state = {
+    version: '0.1',
+    firstStart: false,
+    release: true,
+    missing: [],
+    game: { set: true, version: '1.0.2.1', dir: 'D:\\Games\\SeriesX\\Copy', offered: false },
+    paths: { cache: '%LOCALAPPDATA%\\larp\\cache', cacheFree: 812e9, cacheCustom: false },
+    caches: { pipelines: null, shaders: null, measuring: false, kept: true, error: '' },
+    save: { bundled: true, earlier: false },
+    lastSession: null,
+    busy: null,
+    settings: { perfPanel: false, resolution: '', extra: '', lastTab: 'play' },
+    shortcut: { exists: true },
+    compat: PCS.tested,
+    extraNote: '',
+    setupError: '',
+    sessions: sessions,
+    runningLog: null,
+  };
+
+  // ---- the states ----
+  var drawerOf = {}, drawerOpts = {};
+  if (hash.indexOf('settings') === 0) {
+    drawerOf[hash] = 'settings';
+    var cat = hash.split('-')[1] || 'game';
+    drawerOpts = { cat: cat === 'earlier' ? 'game' : cat };
+  }
+  if (hash.indexOf('log') === 0) drawerOf[hash] = 'log';
+  if (hash === 'log-crash') drawerOpts = { id: sessions[1].id };
+  if (hash.indexOf('pc-') === 0) drawerOf[hash] = 'pc';
+  var running = null;
+  if (hash === 'settings-earlier') state.save = { bundled: true, earlier: true };
+  if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
+  if (hash === 'settings-advanced-note') {
+    state.settings.extra = '# for a driver crash before the menu\nLARP_PIPELINE_WORKERS=1\nLARP_FRAME_RATE=60\nLARP_SHADER_OPT=3';
+    state.extraNote = 'Not passed on: LARP_FRAME_RATE: the frame rate stays at 30 fps or under. LARP_SHADER_OPT changes the shader cache: ' +
+                      'the next start compiles every pipeline again (about 15 min).';
+  }
+  if (hash === 'log-empty') state.sessions = [];
+
+  if (hash.indexOf('first') === 0) {
+    state.firstStart = true;
+    state.shortcut.exists = false;
+    state.sessions = [];
+    state.compat = PCS.should;
+    state.caches.kept = false;
+    state.save = { bundled: true, earlier: hash === 'first-offered' };
+    if (hash === 'first-start' || hash === 'first-wrong') state.game = { set: false, offered: false };
+    // (the game an earlier launcher ran, offered: another can be chosen before it is kept)
+    if (hash === 'first-offered') state.game.offered = true;
+    if (hash === 'first-wrong') state.setupError = 'The game\u2019s executable is not in that folder or the two levels under it.';
+  }
+  if (hash === 'checking' || hash === 'pc-checking') state.compat = PCS.checking;
+  if (hash === 'rechecking') { state.compat = JSON.parse(JSON.stringify(PCS.should)); state.compat.state = 'checking'; }
+  if (hash === 'cant-run' || hash === 'pc-cant') state.compat = PCS.cant;
+  if (hash === 'cant-fixable') state.compat = PCS.fixable;
+  if (hash === 'should') state.compat = PCS.should;
+  if (hash === 'pc-should' || hash === 'pc-should-1024') state.compat = PCS.shouldMock;
+  if (hash === 'pc-more') {
+    state.compat = JSON.parse(JSON.stringify(PCS.shouldMore));
+    state.compat.rows.splice(state.compat.rows.length - 1, 0, row('commit', 'warn', ['pagefile-small'], { commitGb: 40, managed: false }));
+    var os = state.compat.rows.filter(function (r) { return r.id === 'os'; })[0];
+    os.status = 'warn'; os.reason = 'no-media'; os.reasons = ['no-media', 'win10-untested'];
+  }
+  if (hash === 'pc-extras') state.compat = PCS.extras;
+  if (hash === 'pc-fixable') state.compat = PCS.fixableVc;
+  if (hash === 'pc-fixable-two') state.compat = PCS.fixable;
+  if (hash === 'pc-win10') state.compat = PCS.win10;
+  if (hash === 'pc-rdna2') state.compat = PCS.rdna2;
+  if (hash === 'pc-rdna4') state.compat = PCS.rdna4;
+  if (hash === 'pc-files') { state.compat = PCS.files; state.missing = ['D3D12\\D3D12Core.dll', 'shader-replace']; }
+  if (hash === 'pc-rechecking') { state.compat = JSON.parse(JSON.stringify(PCS.shouldMock)); state.compat.state = 'checking'; }
+  // a PC other than the tested one, the way it is the first time: nothing played, no pipelines kept yet
+  if (hash.indexOf('pc-') === 0 && hash !== 'pc-tested') { state.sessions = []; state.caches.kept = false; }
+  if (hash === 'should-warn') state.compat = PCS.shouldWarn;
+  if (hash === 'pc-unknown') state.compat = PCS.unknown;
+  if (hash === 'norelease') {
+    state.release = false; state.compat = PCS.nolarp;
+    state.lastSession = { ok: false, how: 'norelease', text: 'larp.exe is not beside this launcher', missing: null, at: ago(2), stats: null, cause: null };
+  }
+  if (hash === 'nofiles') {
+    state.missing = ['D3D12\\D3D12Core.dll', 'shader-replace']; state.compat = PCS.files;
+    state.lastSession = { ok: false, how: 'nofiles', text: 'not beside larp.exe: D3D12\\D3D12Core.dll, shader-replace', missing: state.missing, at: ago(2), stats: null, cause: null };
+  }
+  if (hash === 'larptree') {
+    state.paths = { cache: 'D:\\src\\larp\\target\\cache', cacheFree: 412e9, cacheCustom: true };
+    state.lastSession = { ok: false, how: 'larptree', text: 'the cache or data folder is inside larp\'s source folder D:\\src\\larp', missing: null, at: ago(2), stats: null, cause: null };
+  }
+  if (hash === 'clearing') state.busy = { stage: 'clearing', since: ago(2), what: 'pipelines' };
+
+  // the game on its way: larp.exe started, its count of pipelines (Progress in the host), the title's input
+  function live(since, first) {
+    running = stamp(since);
+    state.runningLog = running;
+    state.sessions = [{ id: running, kind: 'game', start: ago(since), bytes: 0.2e6, how: 'running' }].concat(sessions);
+    return { since: ago(since), first: first, log: running };
+  }
+  if (hash === 'starting' || hash === 'starting-first') {
+    state.busy = live(3, hash === 'starting-first');
+    state.busy.stage = 'starting';
+    if (hash === 'starting-first') state.caches.kept = false;
+  }
+  // the first start: the title creates its pipelines in its first seconds, the count climbs, no rate yet
+  if (hash === 'compiling-early') {
+    state.caches.kept = false;
+    state.busy = live(9, true);
+    state.busy.stage = 'compiling';
+    state.busy.compile = { made: 312, of: 41877, held: true, began: ago(4), at: ago(0.4), rate: null };
+  }
+  if (hash === 'compiling' || hash === 'log-compiling') {
+    state.caches.kept = false;
+    state.busy = live(250, true);
+    state.busy.stage = 'compiling';
+    state.busy.compile = { made: 21400, of: 58003, held: true, began: ago(238), at: ago(0.5), rate: 89.6 };
+  }
+  // the title has its input; after Start, the batch of its render phases on the loading screen (the launcher is minimised)
+  if (hash === 'second-batch') {
+    state.caches.kept = false;
+    state.busy = live(760, true);
+    state.busy.stage = 'running';
+    state.busy.since = ago(110);
+    state.busy.compile = { made: 9800, of: 23512, held: false, began: ago(108), at: ago(0.4), rate: 89.1 };
+  }
+  if (hash === 'running' || hash === 'log-following' || hash === 'settings-caches-running' || hash === 'stop') {
+    state.busy = live(42 * 60, false);
+    state.busy.stage = 'running';
+    state.busy.since = ago(42 * 60 - 31);
+  }
+  if (hash === 'ended') state.lastSession = { ok: true, how: 'closed', code: '0', seconds: 2710, log: sessions[0].id, at: ago(20), stats: stats, cause: null };
+  var crash = hash === 'crash' ? 'gpu-removed' : hash.indexOf('crash-') === 0 ? hash.slice(6) : null;
+  if (crash && CAUSES[crash]) {
+    // (the list's crashed session is this one, so its log says the same)
+    var c = CAUSES[crash];
+    sessions[1].code = c.code; sessions[1].seconds = c.seconds; sessions[1].cause = c.cause; sessions[1].stats = c.seconds >= 600 ? stats3 : null;
+    state.lastSession = { ok: false, how: 'crashed', code: c.code, seconds: c.seconds, log: sessions[1].id, at: ago(20), stats: sessions[1].stats, cause: c.cause };
+  }
+  if (crash === 'code') state.lastSession = { ok: false, how: 'crashed', code: '0xC0000005', seconds: 1388, log: sessions[1].id, at: ago(20), stats: stats3, cause: null };
+  if (hash === 'failed') {
+    state.lastSession = { ok: false, how: 'failed', text: 'the game could not be started: The system cannot find the file specified', missing: null, at: ago(20), stats: null, cause: null };
+  }
+
+  // ---- a made-up log for each session, of the size and the kinds of lines a real one has, in larp.exe's formats ----
+  var FIRST = 58003, SECOND = 23512, KEPT = FIRST + SECOND;
+  function fakeLog(id) {
+    var x = sessions.filter(function (s) { return s.id === id; })[0] || state.sessions.filter(function (s) { return s.id === id; })[0] || { how: 'running', seconds: 2520 };
+    var t0 = Date.parse(x.start || ago(42 * 60));
+    var b = state.busy && state.busy.log === id ? state.busy : null;
+    var first = b ? !!b.first : !!x.first;
+    function at(s) { return new Date(t0 + s * 1000).toISOString().replace('Z', '123Z'); }
+    // tracing's format: the time, the level in five places, the target, the message, then the fields
+    function ln(s, lv, target, msg) { return at(s) + ' ' + ('     ' + lv).slice(-5) + ' ' + target + ': ' + msg; }
+    var make = 'larp_gpu::pipeline::make', host = 'larp_gpu::host';
+    var lines = ['# LARPSLOP launcher 0.1; switches: LARP_FRAME_RATE=30 LARP_LOG=info LARP_PIPELINE_PROGRESS=1 LARP_PLAIN_SAVES=1' +
+                   (hash === 'settings-advanced-note' ? ' LARP_PIPELINE_WORKERS=1' : ''),
+                 '> larp.exe run "D:\\Games\\SeriesX\\Copy\\game.exe" --execute --console series-x   (' + at(0).slice(0, 19).replace('T', ' ') + ')'];
+    // (stopped by Windows' loader before larp.exe said anything)
+    if (x.cause && /^(vcrt|os)$/.test(x.cause.id)) return lines.concat([endLine(x, t0)]);
+    lines.push('title          7952987A, storage %LOCALAPPDATA%\\larpslop\\data\\7952987A\\storage (2048 MB)');
+    if (b && b.stage === 'starting') return lines;
+    lines.push('bound          game.exe: 1214 hle, 352 host, 18 title, 0 missing');
+    lines.push(ln(0.8, 'INFO', host, 'host device: wave lanes min=32 max=64'));
+    lines.push(ln(0.9, 'INFO', host, 'host device: D3D12 device made'));
+    lines.push(ln(1.1, 'INFO', host, 'host device: mesh shaders supported=true'));
+    var t = 2;
+    if (first) {
+      // the first start: the title creates its pipelines at its menu in its first seconds, held there until every one
+      // is made (about 15 min on the tested PC)
+      var upto = b && b.stage === 'compiling' ? b.compile.made : FIRST, step = 450;
+      for (var m = 0; m < upto; m += step) {
+        lines.push(ln(t, 'INFO', make, 'pipelines: ' + m + ' of ' + (m === 0 ? 14200 : FIRST) + ' made, the title held at its menu'));
+        t += step / 89.6;
+      }
+      if (b && b.stage === 'compiling') return lines;
+      lines.push(ln(t, 'INFO', make, 'pipelines: every queued one is made, the title gets its input made=' + FIRST));
+      // after Start: the batch of its render phases on the loading screen
+      var upto2 = b && b.stage === 'running' && b.compile ? b.compile.made : SECOND;
+      for (var n = 1200; n < upto2; n += 1200) { t += 1200 / 89.1; lines.push(ln(t, 'INFO', make, 'pipelines: ' + n + ' of ' + SECOND + ' made')); }
+      if (b && b.compile) return lines;
+      lines.push(ln(t + 2, 'INFO', make, 'pipelines: ' + SECOND + ' of ' + SECOND + ' made, the batch is done'));
+      lines.push(ln(t + 2.1, 'INFO', make, 'pipelines: the title\'s render phases are built, it was held until every queued pipeline was made queued_at_its_start=' + SECOND +
+                                         ' ms=264000'));
+      t += 3;
+    } else {
+      lines.push(ln(1.6, 'INFO', make, 'pipelines: those of the title\'s creations in earlier runs are queued listed=' + KEPT + ' queued=' + KEPT +
+                                       ' quad_mask_variants=6924 their_target_sets=2 without_a_stored_shader=0 ms=812'));
+      lines.push(ln(4.2, 'INFO', make, 'pipelines: every queued one is made, the title gets its input made=' + KEPT));
+      t = 5;
+    }
+    if (x.cause && /^(oldgpu|nodevice|nomesh|version|files|error)$/.test(x.cause.id)) {
+      lines.splice(4);
+      if (x.cause.id === 'oldgpu' || x.cause.id === 'nodevice') lines.push(ln(0.9, 'ERROR', host, x.cause.line));
+      else if (x.cause.id === 'nomesh') lines.push(ln(1.1, 'INFO', host, x.cause.line));
+      else lines.push(x.cause.line);
+      return lines.concat([endLine(x, t0)]);
+    }
+    // (a frame line every 5 s, the last before the end)
+    var count = x.how === 'running' ? 500 : Math.max(0, Math.min(500, Math.floor(((x.seconds || 600) - t - 2) / 5)));
+    for (var i = 0; i < count; i++) {
+      var s = t + 5 * i, slow = i % 37 === 5;
+      var fps = slow ? 24.8 : 29.6 + (i % 3) * 0.2, ms = 1000 / fps;
+      lines.push(ln(s, 'INFO', host, fps.toFixed(1) + ' fps, ' + ms.toFixed(1) + ' ms/frame (17.8 ms preparing: copies 9.8 ms 25.9 MB; 0.2 ms on the GPU; 3.3 ms copying back 0.3 MB), ' +
+                                     (5100 + (i * 131) % 4300) + ' draws/frame; dropped per frame: ' + (slow ? 214 : 0) + ' without a host pipeline (0 being made), 0 indirect executions'));
+      lines.push(ln(s + 0.0001, 'INFO', host, 'times between presents over ' + Math.round(fps * 5) + ' frames: shortest 30.1 ms, median ' + (slow ? '36.4' : '33.4') + ', 95th percentile ' +
+                                             (slow ? '58.2' : '40.2') + ', 99th ' + (slow ? '88.1' : '48.6') + ', longest ' + (slow ? '140.3' : '51.0') +
+                                             '; change from one to the next: median 0.4 ms, 95th percentile 6.1, largest 30.2'));
+      if (i === 3) lines.push(ln(s + 0.2, 'WARN', 'larp_hle::modules::gameinput', 'input: reading callbacks are never called'));
+    }
+    if (x.how === 'crashed' && x.cause) {
+      if (x.cause.id === 'gpu-removed') lines.push(ln(x.seconds - 1, 'ERROR', host, GPU_WHAT));
+      if (x.cause.line) lines.push(x.cause.line);
+      if (x.cause.id === 'panic') lines.push('index out of bounds: the len is 4 but the index is 4');
+    }
+    if (x.how === 'closed') lines.push('title exited with 0');
+    if (x.how !== 'running' && x.how !== 'unknown') lines.push(endLine(x, t0));
+    return lines;
+  }
+  // the launcher's end line (Sessions.Footer)
+  function endLine(x, t0) {
+    var f = x.stats, c = x.cause;
+    var tail = f ? '; play ' + f.playSeconds + '; fps ' + f.fpsAvg + '; at30 ' + f.at30Pct + '; median ' + f.median + '; p99 ' + f.p99 + '; longest ' + f.longest +
+                   '; dropped ' + f.droppedMax + '; dropped-pct ' + f.droppedPct + '; frames ' + f.frames + '; card ' + f.card : '; stats none';
+    tail += c ? '; cause ' + c.id + (c.reason ? '; reason ' + c.reason : '') + (c.module ? '; module ' + c.module : '') + (c.line ? '; line ' + c.line : '') : '; cause none';
+    return '# LARPSLOP: ended ' + new Date(t0 + x.seconds * 1000).toISOString() + ' after ' + x.seconds + ' s, code ' + x.code + ', ' + x.how + tail;
+  }
+
+  function post(m) { setTimeout(function () { window.LarpSlop.receive(JSON.parse(JSON.stringify(m))); }, 0); }
+  function push() { post({ type: 'state', state: state }); }
+
+  window.LarpSlop.attachPreview(function (msg) {
+    switch (msg.cmd) {
+      case 'ready':
+        push();
+        var SB = window.LarpSlop;
+        // (opened as by a click: no focus ring, as a mouse leaves none)
+        if (drawerOf[hash]) setTimeout(function () { SB.openDrawer(drawerOf[hash], drawerOpts, true); }, 40);
+        parts.forEach(function (x) {
+          var m = /^focus=(.+)$/.exec(x);
+          if (!m) return;
+          setTimeout(function () { var el = document.querySelector('[data-key="' + m[1] + '"]'); if (el) el.focus(); }, 200);
+        });
+        if (hash === 'settings-controls-keys') setTimeout(function () { document.querySelector('[data-act="keys"]').click(); }, 80);
+        if (hash === 'log-filtered') setTimeout(function () { SB.logView.filter('warn'); SB.logView.search('input'); }, 200);
+        if (hash === 'clear' || hash === 'clear-shaders') setTimeout(function () { SB.confirm('clearShaders'); }, 60);
+        if (hash === 'clear-pipelines') setTimeout(function () { SB.confirm('clearPipelines'); }, 60);
+        if (hash === 'stop') setTimeout(function () { SB.confirm('stopGame'); }, 60);
+        if (hash === 'export' || hash === 'export-failed') setTimeout(function () { SB.exportLog(sessions[1].id); }, 60);
+        if (hash === 'export-failed') setTimeout(function () { document.getElementById('dlg-yes').click(); }, 120);
+        if (hash === 'export-wait') setTimeout(function () { SB.receive({ type: 'exporting' }); }, 60);
+        if (hash === 'export-done') setTimeout(function () {
+          SB.receive({ type: 'exported', ok: true, name: 'larpslop-log-20261202-2146.zip', folder: '%USERPROFILE%\\Desktop\\bug reports', bytes: 418304, hidden: true });
+        }, 60);
+        break;
+      case 'logWatch': post({ type: 'log', id: msg.id, reset: true, end: true, lines: fakeLog(msg.id) }); break;
+      case 'sessions': push(); break;
+      case 'shortcut': state.shortcut.exists = !!msg.make; push(); break;
+      case 'pickCache': state.paths = { cache: 'E:\\LarpCache', cacheFree: 1.62e12, cacheCustom: true }; state.caches.kept = false; push(); break;
+      case 'defaultCache': state.paths = { cache: '%LOCALAPPDATA%\\larp\\cache', cacheFree: 812e9, cacheCustom: false }; state.caches.kept = true; push(); break;
+      case 'sizes':
+        if (state.caches.pipelines != null) break;
+        state.caches.measuring = true; push();
+        setTimeout(function () { state.caches.measuring = false; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; push(); }, 700);
+        break;
+      case 'clearPipelines': case 'clearShaders':
+        if (!msg.confirmed) break;
+        var what = msg.cmd === 'clearPipelines' ? 'pipelines' : 'shaders';
+        state.busy = { stage: 'clearing', since: new Date().toISOString(), what: what }; push();
+        setTimeout(function () { state.busy = null; state.caches[what] = 0; if (what === 'pipelines') state.caches.kept = false; push(); }, 1200);
+        break;
+      case 'pickGame':
+        state.game = { set: true, version: '1.0.2.1', dir: 'D:\\Games\\SeriesX\\Copy', offered: false }; state.setupError = '';
+        push(); break;
+      case 'finishSetup': state.firstStart = false; state.shortcut.exists = !!msg.shortcut; push(); break;
+      case 'checkPc':
+        var was = state.compat;
+        state.compat = JSON.parse(JSON.stringify(was)); state.compat.state = 'checking'; push();
+        setTimeout(function () { state.compat = was.verdict ? was : PCS.tested; push(); }, 1800);
+        break;
+      case 'set': if (msg.key !== 'lastTab') { state.settings[msg.key] = msg.value; push(); } break;
+      case 'play': play(); break;
+      case 'stopGame':
+        state.busy = null;
+        state.runningLog = null;
+        state.lastSession = { ok: true, how: 'stopped', code: '1', seconds: 2520, log: running || sessions[0].id, at: new Date().toISOString(), stats: stats, cause: null };
+        push(); break;
+      case 'export':
+        if (hash === 'export-failed') { post({ type: 'exported', ok: false, error: 'Access to the path is denied.' }); break; }
+        post({ type: 'exporting' });
+        setTimeout(function () { post({ type: 'exported', ok: true, name: 'larpslop-log-20261202-2146.zip', folder: '%USERPROFILE%\\Desktop', bytes: 418304, hidden: msg.hide }); }, 600);
+        break;
+      default: break;
+    }
+  });
+
+  // A short pretend start, so the bar can be seen moving in a browser: larp.exe starting, its count of pipelines
+  // at the game's menu when none are kept (the count climbs fast in the first seconds), the title's input.
+  function play() {
+    var first = !state.caches.kept, of = 0, made = 0, began = new Date().toISOString();
+    state.lastSession = null;
+    var b = live(0, first);
+    b.stage = 'starting';
+    state.busy = b;
+    push();
+    var ticks = 0;
+    var timer = setInterval(function () {
+      if (!state.busy || state.busy !== b) return clearInterval(timer);
+      ticks++;
+      if (first && made < FIRST) {
+        of = Math.min(FIRST, of + (ticks < 4 ? 19000 : 0));
+        made = Math.min(of, made + (ticks < 4 ? 300 : 4000));
+        b.stage = 'compiling';
+        b.compile = { made: made, of: of, held: true, began: began, at: new Date().toISOString(), rate: ticks >= 3 ? 89.6 : null };
+        push();
+        return;
+      }
+      clearInterval(timer);
+      delete b.compile;
+      b.stage = 'running';
+      b.since = new Date().toISOString();
+      state.caches.kept = true;
+      push();
+    }, 400);
+  }
+})();

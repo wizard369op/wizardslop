@@ -1,0 +1,879 @@
+// LARPSLOP launcher: where things are, what is remembered, and how larp.exe is started and followed.
+// Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
+//
+// The game runs as `larp.exe run "<game dir>\game_scarlett_master.exe" --execute --console series-x`, in larp.exe's
+// folder. Switches.ForRun writes its environment: the launcher's settings as larp's LARP_ switches (larp lists every
+// one in crates\larp-gpu\src\catalog.rs), then the Extra switches. Run reads both of larp's pipes to their end (a
+// reader that stops would stall the title) and follows a larp.exe that starts itself again: the title can restart
+// itself, and larp then starts a new larp.exe that inherits the pipes and ends the old one with code 0
+// (crates\larp-hle\src\modules\lifecycle.rs, relaunch).
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Xml;
+
+namespace LarpSlop
+{
+    static class Places
+    {
+        public static readonly string LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        public static readonly string Home = Path.Combine(LocalAppData, "larpslop");
+        public static readonly string SettingsFile = Path.Combine(Home, "settings.json");
+        public static readonly string Logs = Path.Combine(Home, "logs");
+        public static readonly string WebViewData = Path.Combine(Home, "webview");                // the page's browser data
+        public static readonly string Data = Path.Combine(Home, "data");                          // LARP_DATA_DIR
+        // larp's own default for LARP_CACHE_DIR (crates\larp-core\src\config.rs, default_dir)
+        public static readonly string DefaultCache = Path.Combine(LocalAppData, @"larp\cache");
+        // the game's title id: larp keeps its saves in <data>\<title id>\saves and its crash log in <data>\<title id>
+        public const string TitleId = "7952987A";
+        public static readonly string Saves = Path.Combine(Data, TitleId + @"\saves");
+
+        // A path as the window shows it: %LOCALAPPDATA% and %USERPROFILE% in place of the folders they name, so a
+        // screenshot in a bug report carries no user name.
+        public static string Short(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (path.StartsWith(LocalAppData, StringComparison.OrdinalIgnoreCase)) return "%LOCALAPPDATA%" + path.Substring(LocalAppData.Length);
+            if (profile.Length > 0 && path.StartsWith(profile, StringComparison.OrdinalIgnoreCase)) return "%USERPROFILE%" + path.Substring(profile.Length);
+            return path;
+        }
+
+        public static long FreeBytes(string path)
+        {
+            try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))).AvailableFreeSpace; }
+            catch (Exception) { return -1; }
+        }
+
+        // larp refuses to write inside its own source tree: a folder with a `.larp-root` file in it or in any folder
+        // above it (crates\larp-core\src\policy.rs). The folder with that file, or null.
+        public static string LarpTree(string path)
+        {
+            try
+            {
+                string at = Path.GetFullPath(path);
+                while (!string.IsNullOrEmpty(at))
+                {
+                    if (File.Exists(Path.Combine(at, ".larp-root"))) return at;
+                    string up = Path.GetDirectoryName(at);
+                    if (up == null || up == at) break;
+                    at = up;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        // The bytes of every file under a folder (0 when it is not there).
+        public static long Size(string dir)
+        {
+            long all = 0;
+            try
+            {
+                if (!Directory.Exists(dir)) return 0;
+                foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    try { all += new FileInfo(f).Length; } catch (Exception) { }
+            }
+            catch (Exception) { }
+            return all;
+        }
+
+        // Whether a folder exists and holds anything.
+        public static bool HasAny(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return false;
+                using (IEnumerator<string> e = Directory.EnumerateFileSystemEntries(dir).GetEnumerator()) return e.MoveNext();
+            }
+            catch (Exception) { return false; }
+        }
+    }
+
+    // What an earlier launcher of the game left in %LOCALAPPDATA%\victory: the player's saves and the game's
+    // executable. Read only: nothing there is moved or changed.
+    static class Earlier
+    {
+        public static readonly string Home = Path.Combine(Places.LocalAppData, "victory");
+        public static readonly string Saves = Path.Combine(Home, @"wizardalpha-data\" + Places.TitleId + @"\saves");
+        static readonly string GameFile = Path.Combine(Home, "wizardalpha.json");
+
+        // The game's executable that launcher ran ({"exe": ...}), when it still exists; else null.
+        public static string GameExe()
+        {
+            try
+            {
+                if (!File.Exists(GameFile)) return null;
+                object exe;
+                string path = Json.Read(File.ReadAllText(GameFile, Encoding.UTF8)).TryGetValue("exe", out exe) ? exe as string : null;
+                return !string.IsNullOrEmpty(path) && File.Exists(path) ? path : null;
+            }
+            catch (Exception) { return null; }
+        }
+    }
+
+    static class Json
+    {
+        static readonly JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 64 };
+        public static string Write(object o) { return serializer.Serialize(o); }
+        public static Dictionary<string, object> Read(string text)
+        {
+            try { return serializer.Deserialize<Dictionary<string, object>>(text) ?? new Dictionary<string, object>(); }
+            catch (Exception) { return new Dictionary<string, object>(); }
+        }
+    }
+
+    // The launcher's settings (settings.json), the game's executable among them.
+    class Store
+    {
+        Dictionary<string, object> values = new Dictionary<string, object>();
+
+        public static Store Load()
+        {
+            Store s = new Store();
+            try { if (File.Exists(Places.SettingsFile)) s.values = Json.Read(File.ReadAllText(Places.SettingsFile, Encoding.UTF8)); }
+            catch (IOException) { }
+            return s;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(Places.Home);
+                string tmp = Places.SettingsFile + ".tmp";
+                File.WriteAllText(tmp, Json.Write(values), new UTF8Encoding(false));
+                if (File.Exists(Places.SettingsFile)) File.Replace(tmp, Places.SettingsFile, null);
+                else File.Move(tmp, Places.SettingsFile);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        public object Raw(string key) { object v; return values.TryGetValue(key, out v) ? v : null; }
+        public string Text(string key, string otherwise) { object v = Raw(key); return v == null ? otherwise : Convert.ToString(v, CultureInfo.InvariantCulture); }
+        public bool Flag(string key, bool otherwise) { object v = Raw(key); return v is bool ? (bool)v : otherwise; }
+        public double Number(string key, double otherwise)
+        {
+            object v = Raw(key);
+            if (v == null) return otherwise;
+            try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch (Exception) { return otherwise; }
+        }
+        public void Set(string key, object value) { if (value == null) values.Remove(key); else values[key] = value; }
+
+        // The game's executable (the store's "exe"), or null.
+        public string GameExe() { string exe = Text("exe", ""); return exe.Length > 0 ? exe : null; }
+    }
+
+    // The release's files: larpslop.exe beside larp.exe (a staged LARPSLOP folder), or in <target>\launcher beside
+    // <target>\release\larp.exe (built from the source). A save shipped with the release is in `saves` beside the
+    // launcher.
+    class Release
+    {
+        public string Root, Larp, Saves;          // larp.exe's folder, larp.exe, the shipped save's folder
+
+        public static Release Find(string here)
+        {
+            string[] tries = {
+                Path.Combine(here, "larp.exe"),
+                Path.GetFullPath(Path.Combine(here, @"..\release\larp.exe")),
+            };
+            foreach (string t in tries)
+            {
+                if (!File.Exists(t)) continue;
+                Release r = new Release();
+                r.Larp = t;
+                r.Root = Path.GetDirectoryName(t);
+                r.Saves = Path.Combine(here, "saves");
+                return r;
+            }
+            return null;
+        }
+
+        // The Agility SDK runtime larp's device is made with: D3D12\D3D12Core.dll beside larp.exe
+        // (apps\larp\src\agility.rs: D3D12SDKPath ".\D3D12\"). Without it larp makes no device.
+        public string D3D12Core { get { return Path.Combine(Root, @"D3D12\D3D12Core.dll"); } }
+
+        // larp's own search for the replacement shaders (crates\larp-gpu\src\shader_replace.rs, folder): the folder
+        // LARP_SHADER_REPLACE names (the launcher passes its own on), else the first that exists of
+        // <larp's folder>\shader-replace and <larp's folder>\..\..\shader-replace. Null when there is none.
+        public string ShaderReplace()
+        {
+            string named = Environment.GetEnvironmentVariable("LARP_SHADER_REPLACE");
+            if (!string.IsNullOrEmpty(named)) return Directory.Exists(named) ? named : null;
+            string beside = Path.Combine(Root, "shader-replace");
+            if (Directory.Exists(beside)) return beside;
+            DirectoryInfo up = Directory.GetParent(Root);
+            if (up != null && up.Parent != null)
+            {
+                string tree = Path.Combine(up.Parent.FullName, "shader-replace");
+                if (Directory.Exists(tree)) return tree;
+            }
+            return null;
+        }
+
+        // What larp needs beside it that is not there: "D3D12\D3D12Core.dll", "shader-replace".
+        public List<string> Missing()
+        {
+            List<string> missing = new List<string>();
+            if (!File.Exists(D3D12Core)) missing.Add(@"D3D12\D3D12Core.dll");
+            if (ShaderReplace() == null) missing.Add("shader-replace");
+            return missing;
+        }
+
+        // Switches this build of larp.exe knows (an older build may lack one): their names are in the program.
+        public Dictionary<string, bool> Knows(params string[] names)
+        {
+            Dictionary<string, bool> found = new Dictionary<string, bool>();
+            foreach (string n in names) found[n] = false;
+            try
+            {
+                byte[][] needles = new byte[names.Length][];
+                for (int i = 0; i < names.Length; i++) needles[i] = Encoding.ASCII.GetBytes(names[i]);
+                byte[] buf = new byte[4 << 20];
+                int keep = 64, have = 0;
+                using (FileStream f = File.OpenRead(Larp))
+                {
+                    while (true)
+                    {
+                        int got = f.Read(buf, have, buf.Length - have);
+                        if (got <= 0) break;
+                        int end = have + got;
+                        for (int i = 0; i < names.Length; i++) if (!found[names[i]] && IndexOf(buf, end, needles[i]) >= 0) found[names[i]] = true;
+                        have = Math.Min(keep, end);
+                        Buffer.BlockCopy(buf, end - have, buf, 0, have);
+                    }
+                }
+            }
+            catch (IOException) { }
+            return found;
+        }
+
+        static int IndexOf(byte[] hay, int length, byte[] needle)
+        {
+            for (int i = 0; i + needle.Length <= length; i++)
+            {
+                if (hay[i] != needle[0]) continue;
+                int j = 1;
+                while (j < needle.Length && hay[i + j] == needle[j]) j++;
+                if (j == needle.Length) return i;
+            }
+            return -1;
+        }
+    }
+
+    // The player's copy: its folder, and its version from its own MicrosoftGame.Config. Nothing of it is shipped, and
+    // the launcher reads no title, text or picture from it.
+    class GameInfo
+    {
+        public string Exe, Dir, Version = "";
+
+        public static string FindExe(string folder)
+        {
+            if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return null;
+            string here = Path.Combine(folder, "game_scarlett_master.exe");
+            if (File.Exists(here)) return here;
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(folder))
+                {
+                    string one = Path.Combine(sub, "game_scarlett_master.exe");
+                    if (File.Exists(one)) return one;
+                }
+                foreach (string sub in Directory.GetDirectories(folder))
+                    foreach (string sub2 in Directory.GetDirectories(sub))
+                    {
+                        string two = Path.Combine(sub2, "game_scarlett_master.exe");
+                        if (File.Exists(two)) return two;
+                    }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        public static GameInfo Read(string exe)
+        {
+            if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return null;
+            GameInfo g = new GameInfo();
+            g.Exe = exe;
+            g.Dir = Path.GetDirectoryName(exe);
+            try
+            {
+                string config = Path.Combine(g.Dir, "MicrosoftGame.Config");
+                if (File.Exists(config))
+                {
+                    XmlDocument doc = new XmlDocument();
+                    doc.XmlResolver = null;
+                    doc.Load(config);
+                    foreach (XmlElement e in doc.GetElementsByTagName("*"))
+                        if (e.LocalName == "Identity" && g.Version.Length == 0) g.Version = e.GetAttribute("Version");
+                }
+            }
+            catch (Exception) { }
+            // "1.0.2.0" style versions: the last part is the package's revision, shown as given.
+            return g;
+        }
+    }
+
+    static class Switches
+    {
+        // Kept from the launcher's own environment: where files larp loads are (catalog.rs: SHADER_REPLACE, SDL_PATH,
+        // FSR_PATH, DLSS_PATH). Every other LARP_ switch the launcher was started with is left out of the run.
+        public static readonly string[] Kept = { "LARP_SHADER_REPLACE", "LARP_SDL_PATH", "LARP_FSR_PATH", "LARP_DLSS_PATH" };
+
+        // The count of pipelines made said in the log once a second (make.rs, says_progress): what the launcher's
+        // "Compiling pipelines" bar reads. Set only for a larp.exe that has the name in it.
+        public const string Progress = "LARP_PIPELINE_PROGRESS";
+
+        // The output sizes larp takes for LARP_RESOLUTION besides the title's own 3840x2160 (crates\larp-game\src\
+        // settings.rs, the resolution setting); the launcher sets it only for one of these.
+        public static readonly string[] Resolutions = { "2560x1440", "1920x1080", "1664x936", "1280x720" };
+
+        // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
+        // every pipeline again.
+        public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_LOOP_LIMIT_KEEP", "LARP_LOOP_REPORT", "LARP_MESH_EDGE_FLAGS",
+                                                     "LARP_RDNA_FLOAT", "LARP_SHADER_LOOP_LIMIT", "LARP_SHADER_OPT", "LARP_HOST_MAX_WAVE" };
+        public const string CacheKeyNote = "changes the shader cache: the next start compiles every pipeline again (about 15 min)";
+
+        // What the Extra switches box says under it: the lines not passed on, and the switches that change the shader
+        // cache (CacheKeyNote's verb, "changes", is "change" after more than one).
+        public static string Note(string extra)
+        {
+            List<string> refused = new List<string>(), warned = new List<string>();
+            Further(extra, refused, warned);
+            List<string> say = new List<string>();
+            if (refused.Count > 0) say.Add("Not passed on: " + string.Join("; ", refused.ToArray()) + ".");
+            if (warned.Count > 0)
+                say.Add(string.Join(", ", warned.ToArray()) + " " + (warned.Count == 1 ? CacheKeyNote : "change" + CacheKeyNote.Substring("changes".Length)) + ".");
+            return string.Join(" ", say.ToArray());
+        }
+
+        // The run's switches: the launcher's own, then the Extra switches. `refused`: Extra lines not passed on, and
+        // why; `warned`: the switches passed on that change the shader cache (CacheKey).
+        public static Dictionary<string, string> ForRun(Store store, Dictionary<string, bool> knows, string cacheDir, List<string> refused, List<string> warned)
+        {
+            Dictionary<string, string> e = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            e["LARP_LOG"] = "info";
+            bool known;
+            if (knows != null && knows.TryGetValue(Progress, out known) && known) e[Progress] = "1";
+            // plain saves in a data folder of their own (plain and encrypted saves do not read each other)
+            e["LARP_DATA_DIR"] = Places.Data;
+            e["LARP_PLAIN_SAVES"] = "1";
+            e["LARP_FRAME_RATE"] = "30";
+            if (cacheDir != null) e["LARP_CACHE_DIR"] = cacheDir;
+            if (store.Flag("perf_panel", false)) e["LARP_PERF_OVERLAY"] = "1";
+            string size = store.Text("resolution", "");
+            if (Array.IndexOf(Resolutions, size) >= 0) e["LARP_RESOLUTION"] = size;
+            foreach (KeyValuePair<string, string> p in Further(store.Text("extra", ""), refused, warned)) e[p.Key] = p.Value;
+            return e;
+        }
+
+        // The Extra switches: NAME=value lines for LARP_ switches, # for a comment. Not passed on: the folders the
+        // launcher sets; plain saves (the data folder holds plain saves only, and encrypted and plain saves do not read
+        // each other); the log's level and the progress lines (the launcher reads larp's INFO lines: the pipeline count,
+        // when the title gets its input, the frame lines); larp's own relaunch handle; and a frame rate that is not a
+        // whole number from 1 to 30 (larp takes whole numbers only, crates\larp-game\src\settings.rs).
+        public static List<KeyValuePair<string, string>> Further(string text, List<string> refused, List<string> warned)
+        {
+            List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                int eq = line.IndexOf('=');
+                string name = eq > 0 ? line.Substring(0, eq).Trim().ToUpperInvariant() : line.ToUpperInvariant();
+                string value = eq > 0 ? line.Substring(eq + 1).Trim() : "";
+                if (eq <= 0 || !Regex.IsMatch(name, "^LARP_[A-Z0-9_]+$")) { Add(refused, line + ": not a NAME=value line for a LARP_ switch"); continue; }
+                if (name == "LARP_DATA_DIR" || name == "LARP_CACHE_DIR" || name == "LARP_GAME_DIR" || name == "LARP_PLAIN_SAVES" ||
+                    name == "LARP_LOG" || name == "LARP_PIPELINE_PROGRESS") { Add(refused, name + ": set by the launcher"); continue; }
+                if (name == "LARP_RELAUNCHED_FROM") { Add(refused, name + ": larp's own"); continue; }
+                if (name == "LARP_FRAME_RATE")
+                {
+                    int fps;
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out fps) || fps < 1 || fps > 30)
+                    {
+                        Add(refused, name + ": the frame rate stays at 30 fps or under");
+                        continue;
+                    }
+                }
+                if (Array.IndexOf(CacheKey, name) >= 0 && (warned == null || !warned.Contains(name))) Add(warned, name);
+                list.Add(new KeyValuePair<string, string>(name, value));
+            }
+            return list;
+        }
+
+        static void Add(List<string> to, string what) { if (to != null) to.Add(what); }
+
+        // The tests (--selftest): the Extra switches' rules and the run's own switches.
+        public static int SelfTest(List<string> failures, out int total)
+        {
+            int passed = 0, count = 0;
+            Action<string, bool, string> check = delegate (string name, bool ok, string seen)
+            {
+                count++;
+                if (ok) passed++; else failures.Add("switches " + name + (seen != null ? ": got " + seen : ""));
+            };
+            List<string> refused = new List<string>(), warned = new List<string>();
+            List<KeyValuePair<string, string>> got = Further(
+                "# a comment\n" +
+                "LARP_PIPELINE_WORKERS=1\n" +
+                "  larp_perf_overlay = 1  \n" +
+                "LARP_DATA_DIR=D:\\x\n" +
+                "LARP_CACHE_DIR=D:\\y\n" +
+                "LARP_GAME_DIR=D:\\z\n" +
+                "LARP_RELAUNCHED_FROM=1234\n" +
+                "LARP_PLAIN_SAVES=0\n" +
+                "larp_log=warn\n" +
+                "LARP_PIPELINE_PROGRESS=0\n" +
+                "LARP_FRAME_RATE=60\n" +
+                "LARP_FRAME_RATE=thirty\n" +
+                "LARP_FRAME_RATE=29.5\n" +
+                "LARP_FRAME_RATE=0\n" +
+                "LARP_FRAME_RATE=30\n" +
+                "LARP_EARLY_DEPTH=0\n" +
+                "LARP_SHADER_OPT=3\n" +
+                "RUST_LOG=info\n" +
+                "LARP_LOG\n" +
+                "LARP_A-B=1\n", refused, warned);
+            string names = string.Join(",", got.ConvertAll(delegate (KeyValuePair<string, string> p) { return p.Key + "=" + p.Value; }).ToArray());
+            check("passed on", names == "LARP_PIPELINE_WORKERS=1,LARP_PERF_OVERLAY=1,LARP_FRAME_RATE=30,LARP_EARLY_DEPTH=0,LARP_SHADER_OPT=3", names);
+            check("refused", refused.Count == 14, string.Join(" | ", refused.ToArray()));
+            check("refused: folders", refused.Contains("LARP_DATA_DIR: set by the launcher") && refused.Contains("LARP_CACHE_DIR: set by the launcher") &&
+                  refused.Contains("LARP_GAME_DIR: set by the launcher"), null);
+            check("refused: saves, log, progress", refused.Contains("LARP_PLAIN_SAVES: set by the launcher") && refused.Contains("LARP_LOG: set by the launcher") &&
+                  refused.Contains("LARP_PIPELINE_PROGRESS: set by the launcher"), null);
+            check("refused: relaunch", refused.Contains("LARP_RELAUNCHED_FROM: larp's own"), null);
+            check("refused: frame rate", refused.FindAll(delegate (string r) { return r == "LARP_FRAME_RATE: the frame rate stays at 30 fps or under"; }).Count == 4, null);
+            check("refused: not a switch", refused.Contains("RUST_LOG=info: not a NAME=value line for a LARP_ switch") &&
+                  refused.Contains("LARP_LOG: not a NAME=value line for a LARP_ switch") && refused.Contains("LARP_A-B=1: not a NAME=value line for a LARP_ switch"), null);
+            check("warned: cache key", warned.Count == 2 && warned[0] == "LARP_EARLY_DEPTH" && warned[1] == "LARP_SHADER_OPT", string.Join(" | ", warned.ToArray()));
+            string note = Note("LARP_SHADER_OPT=3");
+            check("note: one", note == "LARP_SHADER_OPT changes the shader cache: the next start compiles every pipeline again (about 15 min).", note);
+            note = Note("LARP_DATA_DIR=D:\\x\nLARP_EARLY_DEPTH=0\nLARP_SHADER_OPT=3");
+            check("note: refused and two", note == "Not passed on: LARP_DATA_DIR: set by the launcher. LARP_EARLY_DEPTH, LARP_SHADER_OPT change the shader cache: " +
+                  "the next start compiles every pipeline again (about 15 min).", note);
+            note = Note("LARP_PIPELINE_WORKERS=1\n# a comment");
+            check("note: none", note == "", note);
+
+            Store s = new Store();
+            s.Set("perf_panel", true);
+            s.Set("resolution", "1920x1080");
+            s.Set("extra", "LARP_LOG=debug\nLARP_DATA_DIR=D:\\x");
+            Dictionary<string, bool> knows = new Dictionary<string, bool>();
+            knows[Progress] = true;
+            Dictionary<string, string> run = ForRun(s, knows, null, new List<string>(), new List<string>());
+            check("run", Get(run, "LARP_PIPELINE_PROGRESS") == "1" && Get(run, "LARP_DATA_DIR") == Places.Data && Get(run, "LARP_PLAIN_SAVES") == "1" &&
+                  Get(run, "LARP_FRAME_RATE") == "30" && Get(run, "LARP_PERF_OVERLAY") == "1" && Get(run, "LARP_RESOLUTION") == "1920x1080" &&
+                  Get(run, "LARP_LOG") == "info" && !run.ContainsKey("LARP_CACHE_DIR"), Json.Write(run));
+            s.Set("perf_panel", false);
+            s.Set("resolution", "3840x2160");
+            knows[Progress] = false;
+            run = ForRun(s, knows, @"D:\caches", null, null);
+            check("run, defaults", !run.ContainsKey("LARP_PIPELINE_PROGRESS") && !run.ContainsKey("LARP_PERF_OVERLAY") && !run.ContainsKey("LARP_RESOLUTION") &&
+                  Get(run, "LARP_CACHE_DIR") == @"D:\caches", Json.Write(run));
+
+            // what Run.Info keeps of the launcher's own environment
+            ProcessStartInfo i = new ProcessStartInfo("x.exe");
+            i.UseShellExecute = false;
+            i.EnvironmentVariables["LARP_SHADER_REPLACE"] = @"D:\sr";
+            i.EnvironmentVariables["LARP_SDL_PATH"] = @"D:\sdl";
+            i.EnvironmentVariables["LARP_D3D12_DEBUG"] = "1";
+            i.EnvironmentVariables["RUST_LOG"] = "trace";
+            Run.Clean(i);
+            check("environment", i.EnvironmentVariables["LARP_SHADER_REPLACE"] == @"D:\sr" && i.EnvironmentVariables["LARP_SDL_PATH"] == @"D:\sdl" &&
+                  !i.EnvironmentVariables.ContainsKey("LARP_D3D12_DEBUG") && !i.EnvironmentVariables.ContainsKey("RUST_LOG") &&
+                  i.EnvironmentVariables["NO_COLOR"] == "1", null);
+
+            // larp's source tree is refused for a cache (a made-up tree in the temp folder)
+            string root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string tree = Path.Combine(root, "tree"), other = Path.Combine(root, "other");
+                Directory.CreateDirectory(Path.Combine(tree, @"a\b"));
+                Directory.CreateDirectory(other);
+                File.WriteAllText(Path.Combine(tree, ".larp-root"), "");
+                check(".larp-root refused", Places.LarpTree(Path.Combine(tree, @"a\b\cache")) == tree && Places.LarpTree(tree) == tree, Places.LarpTree(Path.Combine(tree, @"a\b\cache")));
+                check(".larp-root elsewhere", Places.LarpTree(Path.Combine(other, "cache")) == null, Places.LarpTree(Path.Combine(other, "cache")));
+            }
+            catch (Exception e) { check(".larp-root", false, e.Message); }
+            finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+
+            // where larp.exe and what it needs are looked for: a staged folder (scripts\stage-larpslop.ps1) and a
+            // development one (<target>\launcher beside <target>\release), made up in the temp folder; the launcher's
+            // own LARP_SHADER_REPLACE is set aside meanwhile
+            root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+            string shaders = Environment.GetEnvironmentVariable("LARP_SHADER_REPLACE");
+            try
+            {
+                Environment.SetEnvironmentVariable("LARP_SHADER_REPLACE", null);
+                string stage = Path.Combine(root, "LARPSLOP");
+                Directory.CreateDirectory(Path.Combine(stage, "D3D12"));
+                Directory.CreateDirectory(Path.Combine(stage, "shader-replace"));
+                File.WriteAllText(Path.Combine(stage, "larp.exe"), "");
+                Release r = Release.Find(stage);
+                check("release: staged", r != null && r.Larp == Path.Combine(stage, "larp.exe") && r.Root == stage && r.Saves == Path.Combine(stage, "saves"),
+                      r == null ? "none" : r.Larp);
+                check("release: no D3D12Core.dll", r != null && string.Join(",", r.Missing().ToArray()) == @"D3D12\D3D12Core.dll",
+                      r == null ? null : string.Join(",", r.Missing().ToArray()));
+                File.WriteAllText(Path.Combine(stage, @"D3D12\D3D12Core.dll"), "");
+                check("release: nothing missing", r != null && r.Missing().Count == 0, r == null ? null : string.Join(",", r.Missing().ToArray()));
+                Directory.Delete(Path.Combine(stage, "shader-replace"));
+                check("release: no shader-replace", r != null && string.Join(",", r.Missing().ToArray()) == "shader-replace",
+                      r == null ? null : string.Join(",", r.Missing().ToArray()));
+                string target = Path.Combine(root, "target"), launcher = Path.Combine(target, "launcher");
+                Directory.CreateDirectory(launcher);
+                Directory.CreateDirectory(Path.Combine(target, "release"));
+                check("release: none", Release.Find(launcher) == null, null);
+                File.WriteAllText(Path.Combine(target, @"release\larp.exe"), "");
+                r = Release.Find(launcher);
+                check("release: development", r != null && r.Larp == Path.Combine(target, @"release\larp.exe") && r.Saves == Path.Combine(launcher, "saves"),
+                      r == null ? "none" : r.Larp);
+            }
+            catch (Exception e) { check("release", false, e.Message); }
+            finally
+            {
+                Environment.SetEnvironmentVariable("LARP_SHADER_REPLACE", shaders);
+                try { Directory.Delete(root, true); } catch (Exception) { }
+            }
+
+            total = count;
+            return passed;
+        }
+
+        static string Get(Dictionary<string, string> d, string key) { string v; return d.TryGetValue(key, out v) ? v : null; }
+    }
+
+    // larp's lines the launcher acts on while the game runs: the count of pipelines made (crates\larp-gpu\src\pipeline\
+    // make.rs, progress), the end of a batch, the title getting its input, and a relaunch (lifecycle.rs).
+    static class EngineLines
+    {
+        public enum Kind { None, Count, BatchDone, Input, NotHeld, Relaunch }
+
+        // "pipelines: 41200 of 58003 made" (+ ", the title held at its menu" while it is); "pipelines: 58003 of 58003
+        // made, the batch is done"
+        static readonly Regex CountRx = new Regex(@"\bpipelines: (\d+) of (\d+) made(, the title held at its menu|, the batch is done)?\s*$", RegexOptions.CultureInvariant);
+        // "pipelines: every queued one is made, the title gets its input made=58003"
+        public const string InputText = "pipelines: every queued one is made, the title gets its input";
+        // "pipelines: no thread for their progress, the title is not held at its menu error=..."
+        const string NotHeldText = "pipelines: no thread for their progress, the title is not held at its menu";
+        // "relaunch: started pid=1234 args=[...]"
+        static readonly Regex RelaunchRx = new Regex(@"\brelaunch: started pid=(\d+)", RegexOptions.CultureInvariant);
+
+        public static Kind Read(string line, out long made, out long of, out bool held)
+        {
+            made = of = -1;
+            held = false;
+            if (string.IsNullOrEmpty(line)) return Kind.None;
+            string s = line.IndexOf('\x1B') >= 0 ? SessionStats.Plain(line) : line;
+            int at = s.IndexOf("pipelines: ", StringComparison.Ordinal);
+            if (at >= 0)
+            {
+                if (s.IndexOf(InputText, at, StringComparison.Ordinal) >= 0) return Kind.Input;
+                if (s.IndexOf(NotHeldText, at, StringComparison.Ordinal) >= 0) return Kind.NotHeld;
+                Match m = CountRx.Match(s);
+                if (!m.Success) return Kind.None;
+                made = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                of = long.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                if (m.Groups[3].Value == ", the batch is done") return Kind.BatchDone;
+                held = m.Groups[3].Value.Length > 0;
+                return Kind.Count;
+            }
+            Match r = s.IndexOf("relaunch: started", StringComparison.Ordinal) >= 0 ? RelaunchRx.Match(s) : Match.Empty;
+            if (r.Success) { made = long.Parse(r.Groups[1].Value, CultureInfo.InvariantCulture); return Kind.Relaunch; }
+            return Kind.None;
+        }
+
+        // The process id a relaunch line names, or 0.
+        public static int RelaunchPid(string line)
+        {
+            if (line == null || line.IndexOf("relaunch: started", StringComparison.Ordinal) < 0) return 0;
+            long pid, of; bool held;
+            return Read(line, out pid, out of, out held) == Kind.Relaunch && pid > 0 && pid <= int.MaxValue ? (int)pid : 0;
+        }
+
+        // The tests (--selftest): the lines as larp writes them (tracing's format, its target, the fields after the
+        // message), and lines that only look like them.
+        public static int SelfTest(List<string> failures, out int total)
+        {
+            object[][] cases = {
+                // line, kind, made (or the pid), of, held
+                new object[] { "2026-12-05T14:10:05.123456Z  INFO larp_gpu::pipeline::make: pipelines: 41200 of 58003 made, the title held at its menu", Kind.Count, 41200L, 58003L, true },
+                new object[] { "2026-12-05T14:10:05.123456Z  INFO larp_gpu::pipeline::make: pipelines: 0 of 0 made, the title held at its menu", Kind.Count, 0L, 0L, true },
+                new object[] { "2026-12-05T14:30:11.000001Z  INFO larp_gpu::pipeline::make: pipelines: 1200 of 23512 made", Kind.Count, 1200L, 23512L, false },
+                new object[] { "2026-12-05T14:31:40.5Z  INFO larp_gpu::pipeline::make: pipelines: 23512 of 23512 made, the batch is done", Kind.BatchDone, 23512L, 23512L, false },
+                new object[] { "2026-12-05T14:25:00.5Z  INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input made=58003", Kind.Input, -1L, -1L, false },
+                new object[] { "2026-12-05T14:09:58.5Z  WARN larp_gpu::pipeline::make: pipelines: no thread for their progress, the title is not held at its menu error=out of memory", Kind.NotHeld, -1L, -1L, false },
+                new object[] { "2026-12-05T15:00:00.5Z  INFO larp_hle::modules::lifecycle: relaunch: started pid=4242 args=[\"run\", \"D:\\\\g\\\\game.exe\", \"--execute\"]", Kind.Relaunch, 4242L, -1L, false },
+                new object[] { "\x1B[2m2026-12-05T14:10:05.1Z\x1B[0m \x1B[32m INFO\x1B[0m \x1B[2mlarp_gpu::pipeline::make\x1B[0m\x1B[2m:\x1B[0m pipelines: 7 of 9 made", Kind.Count, 7L, 9L, false },
+                new object[] { "2026-12-05T14:09:58.9Z  INFO larp_gpu::pipeline::make: pipelines: those of the title's creations in earlier runs are queued listed=81515 queued=81515 quad_mask_variants=6924 their_target_sets=2 without_a_stored_shader=0 ms=812", Kind.None, -1L, -1L, false },
+                new object[] { "2026-12-05T14:31:40.6Z  INFO larp_gpu::pipeline::make: pipelines: the title's render phases are built, it was held until every queued pipeline was made queued_at_its_start=23512 ms=88000", Kind.None, -1L, -1L, false },
+                new object[] { "2026-12-05T15:00:00.5Z  WARN larp_hle::modules::lifecycle: relaunch: failed, the title just ends e=access denied", Kind.None, -1L, -1L, false },
+                new object[] { "pipelines: 5 of 9 made in a sentence of other words", Kind.None, -1L, -1L, false },
+            };
+            int passed = 0;
+            foreach (object[] c in cases)
+            {
+                long made, of; bool held;
+                Kind k = Read((string)c[0], out made, out of, out held);
+                bool ok = k == (Kind)c[1] && made == (long)c[2] && (k == Kind.Relaunch || of == (long)c[3]) && held == (bool)c[4];
+                if (ok) passed++; else failures.Add("engine line \"" + c[0] + "\" gave " + k + " " + made + " " + of + " " + held);
+            }
+            int pid = RelaunchPid((string)cases[6][0]), none = RelaunchPid((string)cases[10][0]) + RelaunchPid((string)cases[0][0]) + RelaunchPid(null);
+            if (pid == 4242 && none == 0) passed++; else failures.Add("relaunch pid: " + pid + ", from lines without one " + none);
+            total = cases.Length + 1;
+            return passed;
+        }
+    }
+
+    // larp.exe as the game: its output to a log (and to `line`), stoppable, and followed through a relaunch.
+    class Run
+    {
+        public Action Started;                   // (called on the waiting thread once the process is up)
+        public Action<int> Followed;             // (a relaunched larp.exe is now the one followed: its process id)
+        volatile bool stopped;
+        public bool Stopped { get { return stopped; } }
+        // A relaunch line named a larp.exe that ended before it could be followed: how the game ended is not known.
+        public bool Lost { get { lock (gate) return named.Exists(delegate (int pid) { return !followed.Contains(pid); }); } }
+        readonly object gate = new object();
+        Process first;
+        IntPtr current = IntPtr.Zero;            // the relaunched larp.exe followed now, or zero
+        // under gate: the ids relaunch lines named, those processes opened as each line came (while the larp.exe that
+        // started one still waits to end, so one that fails at once keeps its exit code), and the ids followed so far
+        readonly List<int> named = new List<int>();
+        readonly Queue<KeyValuePair<int, IntPtr>> opened = new Queue<KeyValuePair<int, IntPtr>>();
+        readonly List<int> followed = new List<int>();
+        int ends;                                // the pipes that reached their end (2: no larp.exe holds them now)
+        readonly ManualResetEvent piped = new ManualResetEvent(false);
+
+        public static ProcessStartInfo Info(string larp, string root, string arguments, Dictionary<string, string> env)
+        {
+            ProcessStartInfo i = new ProcessStartInfo(larp, arguments);
+            i.UseShellExecute = false;
+            i.CreateNoWindow = true;
+            i.RedirectStandardOutput = true;
+            i.RedirectStandardError = true;
+            i.StandardOutputEncoding = Encoding.UTF8;
+            i.StandardErrorEncoding = Encoding.UTF8;
+            i.WorkingDirectory = root;
+            Clean(i);
+            foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
+            return i;
+        }
+
+        // The launcher's own environment, as the run gets it: no LARP_ switch but the folders Switches.Kept names, no
+        // RUST_LOG (larp's filter falls back to it), and NO_COLOR, so tracing writes no colour codes into the pipe.
+        public static void Clean(ProcessStartInfo i)
+        {
+            List<string> old = new List<string>();
+            foreach (System.Collections.DictionaryEntry d in i.EnvironmentVariables)
+            {
+                string k = d.Key.ToString(), up = k.ToUpperInvariant();
+                if ((up.StartsWith("LARP_", StringComparison.Ordinal) && Array.IndexOf(Switches.Kept, up) < 0) || up == "RUST_LOG") old.Add(k);
+            }
+            foreach (string k in old) i.EnvironmentVariables.Remove(k);
+            i.EnvironmentVariables["NO_COLOR"] = "1";
+        }
+
+        // Runs to the end of the last larp.exe; its exit code (-1 when it could not start).
+        public int Wait(ProcessStartInfo info, string logFile, bool append, Action<string> line)
+        {
+            object writing = new object();
+            Directory.CreateDirectory(Path.GetDirectoryName(logFile));
+            using (StreamWriter w = new StreamWriter(logFile, append, new UTF8Encoding(false)))
+            {
+                w.AutoFlush = true;
+                lock (writing) { w.WriteLine("> larp.exe " + info.Arguments + "   (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + ")"); }
+                DataReceivedEventHandler on = delegate (object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) { if (Interlocked.Increment(ref ends) == 2) piped.Set(); return; }
+                    lock (writing) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
+                    int relaunched = EngineLines.RelaunchPid(e.Data);
+                    if (relaunched > 0) Named(relaunched);
+                    if (line != null) line(e.Data);
+                };
+                try
+                {
+                    using (Process p = new Process())
+                    {
+                        p.StartInfo = info;
+                        p.OutputDataReceived += on;
+                        p.ErrorDataReceived += on;
+                        p.Start();
+                        lock (gate) first = p;
+                        if (stopped) Kill(p);
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                        try { if (Started != null) Started(); }
+                        catch (Exception e) { LauncherLog.Write("the game's start could not be shown: " + e.Message); }
+                        while (!p.WaitForExit(1000)) { }
+                        int code = p.ExitCode;
+                        // A relaunch: the new larp.exe (a child of the one that ended) is the game now.
+                        int pid = p.Id;
+                        DateTime born = Born(p.Handle);
+                        while (true)
+                        {
+                            int childPid;
+                            IntPtr child = Next(pid, born, out childPid);
+                            // its relaunch line may still be on its way through the pipe: wait for it, or for the pipes
+                            // to end (no larp.exe holds them, so none runs)
+                            for (Stopwatch late = Stopwatch.StartNew(); child == IntPtr.Zero && late.ElapsedMilliseconds < 3000; )
+                            {
+                                bool ended = piped.WaitOne(50);
+                                child = Next(pid, born, out childPid);
+                                if (ended) break;
+                            }
+                            if (child == IntPtr.Zero) break;
+                            lock (gate) { current = child; followed.Add(childPid); }
+                            if (stopped) TerminateProcess(child, 1);
+                            lock (writing) { try { w.WriteLine("# LARPSLOP: larp.exe started itself again as process " + childPid + "; the session goes on with it"); } catch (ObjectDisposedException) { } }
+                            if (Followed != null) Followed(childPid);
+                            WaitForSingleObject(child, 0xFFFFFFFF);
+                            uint c;
+                            code = GetExitCodeProcess(child, out c) ? unchecked((int)c) : code;
+                            born = Born(child);
+                            lock (gate) current = IntPtr.Zero;
+                            CloseHandle(child);
+                            pid = childPid;
+                        }
+                        // both pipes read to their end (every larp.exe that held them has ended)
+                        p.WaitForExit();
+                        lock (gate) first = null;
+                        return code;
+                    }
+                }
+                catch (Exception e)
+                {
+                    lock (writing) { w.WriteLine("The launcher could not start it: " + e.Message); }
+                    return -1;
+                }
+            }
+        }
+
+        // Ends it: the first larp.exe, or the one a relaunch started.
+        public void Stop()
+        {
+            stopped = true;
+            lock (gate)
+            {
+                Kill(first);
+                if (current != IntPtr.Zero) TerminateProcess(current, 1);
+                foreach (KeyValuePair<int, IntPtr> c in opened) TerminateProcess(c.Value, 1);
+            }
+        }
+
+        // A relaunch line named this process: opened now, to be followed once the one that started it ends.
+        void Named(int pid)
+        {
+            IntPtr h = OpenProcess(0x00100000 /* SYNCHRONIZE */ | 0x1000 /* QUERY_LIMITED_INFORMATION */ | 0x0001 /* TERMINATE */, false, (uint)pid);
+            lock (gate)
+            {
+                if (named.Contains(pid)) { if (h != IntPtr.Zero) CloseHandle(h); return; }
+                named.Add(pid);
+                if (h == IntPtr.Zero) return;
+                if (stopped) TerminateProcess(h, 1);
+                opened.Enqueue(new KeyValuePair<int, IntPtr>(pid, h));
+            }
+        }
+
+        // The larp.exe that `parent` (started at `born`) relaunched: the one its line named, else one found as its child.
+        IntPtr Next(int parent, DateTime born, out int childPid)
+        {
+            lock (gate)
+            {
+                while (opened.Count > 0)
+                {
+                    KeyValuePair<int, IntPtr> c = opened.Dequeue();
+                    if (followed.Contains(c.Key) || Born(c.Value) < born) { CloseHandle(c.Value); continue; }
+                    childPid = c.Key;
+                    return c.Value;
+                }
+            }
+            IntPtr found = Child(parent, born, "larp.exe", out childPid);
+            lock (gate) if (found != IntPtr.Zero && followed.Contains(childPid)) { CloseHandle(found); found = IntPtr.Zero; childPid = 0; }
+            return found;
+        }
+
+        static void Kill(Process p)
+        {
+            if (p == null) return;
+            try { if (!p.HasExited) p.Kill(); } catch (Exception) { }
+        }
+
+        // A process named `name` that `parent` started (after `born`, so not an older process that got the same id),
+        // opened to wait for it, read its exit code and end it; zero when there is none.
+        static IntPtr Child(int parent, DateTime born, string name, out int childPid)
+        {
+            childPid = 0;
+            IntPtr snap = CreateToolhelp32Snapshot(2 /* TH32CS_SNAPPROCESS */, 0);
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return IntPtr.Zero;
+            try
+            {
+                ProcessEntry e = new ProcessEntry();
+                e.Size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
+                for (bool more = Process32FirstW(snap, ref e); more; more = Process32NextW(snap, ref e))
+                {
+                    if (e.ParentId != (uint)parent || !string.Equals(e.ExeFile, name, StringComparison.OrdinalIgnoreCase)) continue;
+                    IntPtr h = OpenProcess(0x00100000 /* SYNCHRONIZE */ | 0x1000 /* QUERY_LIMITED_INFORMATION */ | 0x0001 /* TERMINATE */, false, e.ProcessId);
+                    if (h == IntPtr.Zero) continue;
+                    if (Born(h) >= born) { childPid = (int)e.ProcessId; return h; }
+                    CloseHandle(h);
+                }
+            }
+            finally { CloseHandle(snap); }
+            return IntPtr.Zero;
+        }
+
+        static DateTime Born(IntPtr process)
+        {
+            long created, exited, kernel, user;
+            return GetProcessTimes(process, out created, out exited, out kernel, out user) ? DateTime.FromFileTimeUtc(created) : DateTime.MinValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct ProcessEntry
+        {
+            public uint Size, Usage, ProcessId;
+            public IntPtr DefaultHeapId;
+            public uint ModuleId, Threads, ParentId;
+            public int PriorityBase;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint process);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snap, ref ProcessEntry e);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snap, ref ProcessEntry e);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
+        [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+        [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+        [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
+        [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+        // The tests (--selftest, once the page is up): the search a relaunch is followed by finds the page's browser,
+        // a child of this launcher started after it, and no larp.exe.
+        public static int SelfTest(List<string> failures, out int total)
+        {
+            total = 2;
+            int passed = 0;
+            using (Process me = Process.GetCurrentProcess())
+            {
+                DateTime born = Born(me.Handle);
+                int pid;
+                IntPtr view = Child(me.Id, born, "msedgewebview2.exe", out pid);
+                if (view != IntPtr.Zero && pid > 0) passed++; else failures.Add("run: the page's browser was not found as a child of the launcher");
+                if (view != IntPtr.Zero) CloseHandle(view);
+                IntPtr larp = Child(me.Id, born, "larp.exe", out pid);
+                if (larp == IntPtr.Zero) passed++; else { CloseHandle(larp); failures.Add("run: a larp.exe child was found where there is none"); }
+            }
+            return passed;
+        }
+    }
+}

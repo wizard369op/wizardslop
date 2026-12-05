@@ -1,0 +1,1197 @@
+// LARPSLOP launcher: the window. One page (ui\index.html, built into the program) shows everything; this file
+// answers it: first start, Play (larp.exe with the game), the caches, the settings, "Check this PC", the logs.
+//
+//   larpslop.exe                      the window
+//   larpslop.exe --selftest <file>    the tests, then the page made in a window that is never shown and checked; the
+//                                      result written. No game, no larp.exe (for the build's own check)
+//   larpslop.exe --pc <file.json>     the PC check (Compat) written as JSON; no window, no WebView2
+//
+// Copyright (C) 2026 the LARPSLOP contributors.
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
+// later version. It is distributed WITHOUT ANY WARRANTY; see the LICENSE file of the repository.
+//
+// Modelled on the foxhound launcher (github.com/readmet3xt-lab/foxhound, launcher\Launcher.cs, GPL-3.0): the first
+// start that asks for the game folder once and puts a shortcut on the desktop, and the optional cache folder. The code
+// is this project's own.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("LARPSLOP")]
+[assembly: AssemblyProduct("LARPSLOP")]
+[assembly: AssemblyDescription("LARPSLOP: settings and start")]
+[assembly: AssemblyCompany("The LARPSLOP contributors")]
+[assembly: AssemblyCopyright("GPL-3.0-or-later")]
+[assembly: ComVisible(false)]
+
+namespace LarpSlop
+{
+    static class Program
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessageW(string name);
+        [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+        public static readonly int ShowMe = RegisterWindowMessageW("LarpSlop.Launcher.Show");
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            // --pc <file.json>: the PC check written to a file, before any window or WebView2 (Compat.Cli)
+            for (int i = 0; i + 1 < args.Length; i++) if (args[i] == "--pc") return Compat.Cli(args[i + 1]);
+            string selftest = null;
+            for (int i = 0; i < args.Length; i++) if (args[i] == "--selftest" && i + 1 < args.Length) selftest = args[++i];
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Crash.Quiet = selftest != null;
+            Crash.Install();      // our log and our dialog for an error, never .NET's
+            if (selftest != null)
+            {
+                MainForm hidden = new MainForm(selftest);
+                hidden.StartHidden();
+                Application.Run();
+                return hidden.ExitCode;
+            }
+            bool first;
+            using (Mutex one = new Mutex(true, "LarpSlop.Launcher", out first))
+            {
+                if (!first)
+                {
+                    PostMessageW((IntPtr)0xffff /* HWND_BROADCAST */, ShowMe, IntPtr.Zero, IntPtr.Zero);
+                    return 0;
+                }
+                LauncherLog.Write("LARPSLOP launcher " + Build.Version + " started");
+                Application.Run(new MainForm(null));
+                LauncherLog.Write("LARPSLOP launcher closed");
+            }
+            return 0;
+        }
+    }
+
+    class MainForm : Form
+    {
+        // the page's ground (app.css --ground), painted before the page draws
+        static readonly Color Ground = Color.FromArgb(0x08, 0x09, 0x18), Ink = Color.FromArgb(0xf4, 0xf1, 0xec);
+        // Microsoft's page for the Visual C++ Redistributable: "Get it" in the PC check opens this, never a URL from the page
+        const string VcRedistUrl = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
+
+        readonly string selftest;
+        public int ExitCode = 3;
+        readonly Store store = Store.Load();
+        readonly Release release = Release.Find(Path.GetDirectoryName(Application.ExecutablePath));
+        GameInfo game;
+        bool offered;                            // `game` is the one an earlier launcher ran: offered at the first start, kept once accepted
+        Dictionary<string, bool> knows = new Dictionary<string, bool>();   // what this larp.exe has in it (Release.Knows)
+        List<string> missing = new List<string>();                         // what larp.exe needs beside it and lacks (Release.Missing)
+        bool bundledSave, earlierSaves;          // a save shipped beside the launcher; saves an earlier launcher kept
+        List<DateTime> remade = new List<DateTime>();   // when the page's view was made again (a dead controller)
+        WebView web;
+
+        // what is going on
+        Run gameRun;
+        bool quitAfterGame;                      // the window was closed while the game ran: hidden, quits when it ends
+        Dictionary<string, object> busy;
+        Dictionary<string, object> lastSession;
+        string lastLog;
+        string setupError, cacheError;
+        Dictionary<string, object> sizes;        // the caches' sizes, measured when Settings opens (null before)
+        bool measuring, pipelinesKept;
+        DateTime lastPush;
+        bool pushQueued;
+        // the logs
+        List<object> sessions = new List<object>();
+        string runningLog;                       // the session that is on now (its file name)
+        Tail tail;                               // the log the LOG tab follows
+        System.Windows.Forms.Timer tailTimer;
+        string lastExport;
+        // the PC check (Compat): the last facts and what the page is told of them; a probe on its way; the first one
+        // started; a setting the check reads changed while it ran (check again)
+        Compat.Facts pcFacts;
+        Dictionary<string, object> pcCheck;
+        bool pcProbing, pcStarted, pcAgain;
+
+        public MainForm(string selftest)
+        {
+            this.selftest = selftest;
+            Text = "LARPSLOP";
+            BackColor = Ground;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
+            float scale;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            // 1024 x 700 at the least, but never more than the screen (200 % on a 1080p screen)
+            MinimumSize = new Size(Math.Min((int)(1024 * scale), area.Width), Math.Min((int)(700 * scale), area.Height));
+            Size want = new Size(Math.Min((int)(1280 * scale), area.Width * 9 / 10), Math.Min((int)(800 * scale), area.Height * 9 / 10));
+            StartPosition = FormStartPosition.Manual;
+            Bounds = new Rectangle(area.Left + (area.Width - want.Width) / 2, area.Top + (area.Height - want.Height) / 2, want.Width, want.Height);
+            RestoreBounds_();
+            game = GameInfo.Read(store.GameExe());
+            if (store.GameExe() == null)
+            {
+                // No game chosen yet: the one an earlier launcher ran, offered (the first start keeps it once accepted).
+                game = GameInfo.Read(Earlier.GameExe());
+                offered = game != null;
+            }
+            // The PC check, off the window's thread, as soon as the window has a handle to hand its answer to (not in
+            // the self-test: it makes D3D12 devices).
+            if (selftest == null) HandleCreated += delegate { if (!pcStarted) { pcStarted = true; PcProbe(); } };
+            // What this larp.exe has in it and lacks beside it, and the saves there are to place, off the window's thread.
+            string cacheAt = CacheDir(), partial = Partial();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool bundled = release != null && Places.HasAny(release.Saves), earlier = Places.HasAny(Earlier.Saves);
+                bool kept = Kept(cacheAt, partial);
+                if (release != null)
+                {
+                    Dictionary<string, bool> k = release.Knows(Switches.Progress, EngineLines.InputText);
+                    List<string> lack = release.Missing();
+                    if (selftest == null)
+                        LauncherLog.Write("larp.exe: " + Places.Short(release.Larp) + (k[Switches.Progress] ? "" : "; it has no " + Switches.Progress) +
+                                          (k[EngineLines.InputText] ? "" : "; it does not say when the title gets its input") +
+                                          (lack.Count > 0 ? "; not beside it: " + string.Join(", ", lack.ToArray()) : ""));
+                    Ui(delegate { knows = k; missing = lack; PcJudge(); Push(); });
+                }
+                else if (selftest == null) LauncherLog.Write("larp.exe: not beside the launcher, nor in ..\\release");
+                List<object> list = Sessions.List(null);
+                Ui(delegate { sessions = list; bundledSave = bundled; earlierSaves = earlier; pipelinesKept = kept; Push(); });
+            });
+        }
+
+        // ---------------------------------------------------------------- the window
+
+        public void StartHidden()
+        {
+            IntPtr h = Handle;    // made, never shown
+            StartPage();
+            System.Windows.Forms.Timer limit = new System.Windows.Forms.Timer { Interval = 30000 };
+            limit.Tick += delegate { limit.Stop(); Result(2, "timeout: the page did not answer in 30 s"); };
+            limit.Start();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Shell.DarkTitleBar(Handle, Ground, Ink);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            StartPage();
+        }
+
+        void StartPage()
+        {
+            string html;
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("LarpSlop.page.html"))
+            using (StreamReader r = new StreamReader(s, Encoding.UTF8)) html = r.ReadToEnd();
+            // the page's ground from the first frame, so no white flash
+            Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", string.Format("FF{0:X2}{1:X2}{2:X2}", Ground.R, Ground.G, Ground.B));
+            WebView v = new WebView(Handle, html);
+            web = v;
+            v.Message += OnMessage;
+            v.Failed += NoRuntime;
+            v.Note += delegate (string text) { LauncherLog.Write("webview: " + text); };
+            v.Dead += delegate (string why) { Ui(delegate { Remake(v, why); }); };
+            v.Created += delegate
+            {
+                v.Resize(ClientSize.Width, ClientSize.Height);
+                v.Visible(WindowState != FormWindowState.Minimized);
+                if (WindowState != FormWindowState.Minimized && ActiveForm == this) v.Focus();
+            };
+            v.Create(Places.WebViewData);
+        }
+
+        // The page's view is gone (its browser process ended, while the game ran or after): a new one, with the page
+        // made again from the state. At most 3 times in 2 minutes; then LARPSLOP's dialog says so.
+        void Remake(WebView old, string why)
+        {
+            if (old != web || IsDisposed) return;
+            DateTime now = DateTime.Now;
+            remade.RemoveAll(delegate (DateTime t) { return (now - t).TotalMinutes > 2; });
+            web = null;
+            old.Close();
+            if (remade.Count >= 3)
+            {
+                LauncherLog.Write("webview: gone again (" + why + "); not made a 4th time in 2 minutes");
+                Crash.OnError(new InvalidOperationException("The window's page stopped 3 times in 2 minutes and was not made again (" + why + "). Close LARPSLOP and start it again."), false);
+                return;
+            }
+            remade.Add(now);
+            LauncherLog.Write("webview: making the view again (" + why + ")");
+            StartPage();
+        }
+
+        void NoRuntime(string why)
+        {
+            if (selftest != null) { Result(1, "fail: " + why); return; }
+            string text = "LARPSLOP's window needs the Microsoft Edge WebView2 Runtime, which is part of Windows 11 and comes with Edge on Windows 10.\n\n" +
+                why + "\n\nInstall it from Microsoft's page, then start LARPSLOP again.\n\nOpen Microsoft's page now?";
+            if (MessageBox.Show(this, text, "LARPSLOP", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                try { Process.Start("https://developer.microsoft.com/microsoft-edge/webview2/"); } catch (Exception) { }
+            Close();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (web == null) return;
+            // Minimized (while the game runs): the page is hidden and draws nothing.
+            web.Visible(WindowState != FormWindowState.Minimized);
+            if (WindowState != FormWindowState.Minimized) web.Resize(ClientSize.Width, ClientSize.Height);
+        }
+
+        protected override void OnMove(EventArgs e) { base.OnMove(e); if (web != null) web.Moved(); }
+
+        // The page takes the keyboard when the window does. (MoveFocus can throw an ArgumentException here; WebView.Focus
+        // lets every error go, and a minimized window is not asked.)
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (web != null && WindowState != FormWindowState.Minimized) web.Focus();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            try
+            {
+                if (m.Msg == 0x02E0)   // WM_DPICHANGED: the size Windows suggests for the new monitor
+                {
+                    Rect r = (Rect)Marshal.PtrToStructure(m.LParam, typeof(Rect));
+                    Bounds = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+                    return;
+                }
+                if (m.Msg == Program.ShowMe && selftest == null)
+                {
+                    if (!Visible) { quitAfterGame = false; Show(); LauncherLog.Write("the window is back (it was closed while the game ran)"); }
+                    if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                    Activate();
+                    return;
+                }
+            }
+            catch (Exception e) { LauncherLog.Write("window message 0x" + m.Msg.ToString("X4") + " failed and was let go: " + e); return; }
+            base.WndProc(ref m);      // (what the base's handlers throw goes to Crash, through Application.ThreadException)
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (selftest == null && Visible)
+            {
+                Rectangle b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                store.Set("window", string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3},{4}", b.X, b.Y, b.Width, b.Height, WindowState == FormWindowState.Maximized ? 1 : 0));
+                store.Save();
+            }
+            // A running game goes on, and so must the reading of its output: the launcher holds larp.exe's pipes, and
+            // larp writes some lines (the settings menu's changes, its crash notes) with Rust's print, which ends the
+            // process when the pipe is gone. So closing the window while larp.exe runs hides it; the launcher quits when
+            // the game ends (StartGame), or shows the window again when it is started once more (ShowMe).
+            if (selftest == null && gameRun != null && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                quitAfterGame = true;
+                Hide();
+                LauncherLog.Write("the window was closed while the game runs: hidden until the game ends");
+                return;
+            }
+            if (web != null) web.Close();
+            base.OnFormClosing(e);
+        }
+
+        void RestoreBounds_()
+        {
+            string[] p = store.Text("window", "").Split(',');
+            int x, y, w, h;
+            if (p.Length < 5 || !int.TryParse(p[0], out x) || !int.TryParse(p[1], out y) || !int.TryParse(p[2], out w) || !int.TryParse(p[3], out h)) return;
+            Rectangle r = new Rectangle(x, y, Math.Max(w, MinimumSize.Width), Math.Max(h, MinimumSize.Height));
+            foreach (Screen s in Screen.AllScreens)
+                if (s.WorkingArea.IntersectsWith(new Rectangle(r.X + 40, r.Y + 10, 200, 40))) { Bounds = r; if (p[4] == "1") WindowState = FormWindowState.Maximized; return; }
+        }
+
+        void Ui(MethodInvoker a)
+        {
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(a); } catch (InvalidOperationException) { }
+        }
+
+        void Result(int code, string text)
+        {
+            if (selftest == null) return;
+            try { File.WriteAllText(selftest, text + Environment.NewLine, new UTF8Encoding(false)); } catch (Exception) { }
+            ExitCode = code;
+            if (web != null) web.Close();
+            Application.ExitThread();
+        }
+
+        // ---------------------------------------------------------------- what the page is told
+
+        // The cache folder larp.exe gets: the one picked in Settings, else larp's own default (an LARP_CACHE_DIR the
+        // launcher was started with is not passed on).
+        string CacheDir()
+        {
+            string own = store.Text("cache_dir", "");
+            return own.Length > 0 ? own : Places.DefaultCache;
+        }
+
+        // Pipelines kept in the cache folder `dir`, and all made: a session that ended while the game's menu still waited
+        // on them leaves that folder named in settings.json ("pipelines_partial"), so the next start is a first start still.
+        static bool Kept(string dir, string partial)
+        {
+            return Places.HasAny(Path.Combine(dir, "pipelines")) && !SameDir(partial, dir);
+        }
+
+        static bool SameDir(string a, string b) { return string.Equals(a.TrimEnd('\\'), b.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+
+        string Partial() { return store.Text("pipelines_partial", ""); }
+
+        bool FirstStart { get { return game == null || !store.Flag("setup_done", false); } }
+
+        Dictionary<string, object> State()
+        {
+            Dictionary<string, object> s = new Dictionary<string, object>();
+            s["version"] = Build.Version;
+            s["firstStart"] = FirstStart;
+            Dictionary<string, object> g = new Dictionary<string, object>();
+            g["set"] = game != null;
+            if (game != null) { g["version"] = game.Version; g["dir"] = Places.Short(game.Dir); }
+            g["offered"] = offered;
+            s["game"] = g;
+            Dictionary<string, object> paths = new Dictionary<string, object>();
+            paths["cache"] = Places.Short(CacheDir());
+            long free = Places.FreeBytes(CacheDir());
+            paths["cacheFree"] = free < 0 ? null : (object)free;
+            paths["cacheCustom"] = store.Text("cache_dir", "").Length > 0;
+            s["paths"] = paths;
+            // the caches: sizes once measured (Settings), whether pipelines are kept from an earlier start
+            Dictionary<string, object> c = new Dictionary<string, object>();
+            c["pipelines"] = sizes != null ? sizes["pipelines"] : null;
+            c["shaders"] = sizes != null ? sizes["shaders"] : null;
+            c["measuring"] = measuring;
+            c["kept"] = pipelinesKept;
+            c["error"] = cacheError ?? "";
+            s["caches"] = c;
+            Dictionary<string, object> save = new Dictionary<string, object>();
+            save["bundled"] = bundledSave;
+            save["earlier"] = earlierSaves;
+            s["save"] = save;
+            s["lastSession"] = lastSession;
+            s["busy"] = busy;
+            Dictionary<string, object> set = new Dictionary<string, object>();
+            set["perfPanel"] = store.Flag("perf_panel", false);
+            set["resolution"] = store.Text("resolution", "");
+            set["extra"] = store.Text("extra", "");
+            set["lastTab"] = store.Text("last_tab", "play");
+            s["settings"] = set;
+            Dictionary<string, object> sc = new Dictionary<string, object>();
+            sc["exists"] = File.Exists(Shell.ShortcutPath);
+            s["shortcut"] = sc;
+            s["compat"] = PcState();
+            s["extraNote"] = Switches.Note(store.Text("extra", ""));
+            s["setupError"] = setupError ?? "";
+            s["release"] = release != null;
+            s["missing"] = missing;
+            s["sessions"] = sessions;
+            s["runningLog"] = runningLog;
+            return s;
+        }
+
+        // The state to the page; at most eight times a second while the game's count of pipelines moves.
+        void Push()
+        {
+            if (web == null || !web.Ready) return;
+            if ((DateTime.Now - lastPush).TotalMilliseconds < 120)
+            {
+                if (pushQueued) return;
+                pushQueued = true;
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 130 };
+                t.Tick += delegate { t.Stop(); t.Dispose(); pushQueued = false; Push(); };
+                t.Start();
+                return;
+            }
+            lastPush = DateTime.Now;
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            m["type"] = "state";
+            m["state"] = State();
+            web.Post(Json.Write(m));
+        }
+
+        // ---------------------------------------------------------------- what the page asks
+
+        static string Str(Dictionary<string, object> m, string key) { object v; return m.TryGetValue(key, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : ""; }
+
+        void OnMessage(string json)
+        {
+            string cmd = "";
+            try
+            {
+                Dictionary<string, object> m = Json.Read(json);
+                cmd = Str(m, "cmd");
+                switch (cmd)
+                {
+                    case "ready":
+                        Push();
+                        if (selftest != null) SelfCheck();
+                        break;
+                    case "pickGame": PickGame(); break;
+                    case "pickCache": PickCache(); break;
+                    case "defaultCache": UseCache(null); break;
+                    case "finishSetup":
+                        if (Str(m, "shortcut") == "True") Shell.MakeShortcut(Application.ExecutablePath);
+                        // (the game an earlier launcher ran, accepted)
+                        if (offered && game != null) { store.Set("exe", game.Exe); offered = false; }
+                        store.Set("setup_done", true);
+                        store.Save();
+                        Push();
+                        break;
+                    case "checkPc": PcProbe(); break;
+                    case "play": Play(); break;
+                    case "stopGame": if (gameRun != null) gameRun.Stop(); break;
+                    case "sizes": MeasureCaches(); break;
+                    // A cache is cleared only from its confirm in Settings (the page sends confirmed: true from the
+                    // dialog's yes and from nowhere else).
+                    case "clearPipelines": ClearCache("pipelines", Str(m, "confirmed") == "True"); break;
+                    case "clearShaders": ClearCache("shaders", Str(m, "confirmed") == "True"); break;
+                    case "set": Set(Str(m, "key"), m.ContainsKey("value") ? m["value"] : null); break;
+                    case "open": Open(Str(m, "what")); break;
+                    case "shortcut":
+                        if (Str(m, "make") == "True") Shell.MakeShortcut(Application.ExecutablePath); else Shell.RemoveShortcut();
+                        Push();
+                        break;
+                    case "sessions": RefreshSessions(); break;
+                    case "logWatch": Watch(Str(m, "id")); break;
+                    case "copy":
+                        string text = Str(m, "text");
+                        if (text.Length > 0) Clipboard.SetDataObject(text, true, 5, 100);
+                        break;
+                    case "export": ExportLog(Str(m, "id"), Str(m, "hide") != "False"); break;
+                }
+            }
+            catch (Exception e)
+            {
+                LauncherLog.Write("the page's \"" + cmd + "\" failed: " + e);
+                setupError = "Something went wrong: " + e.Message;
+                Push();
+            }
+        }
+
+        // The build's own check: every part's tests pass, and the page answered and shows what it was told.
+        void SelfCheck()
+        {
+            List<string> failures = new List<string>();
+            int passed = 0, total = 0;
+            Func<int, int, bool> add = delegate (int got, int of) { passed += got; total += of; return true; };
+            int t1, p1 = Redact.SelfTest(failures, out t1); add(p1, t1);
+            int t2, p2 = Switches.SelfTest(failures, out t2); add(p2, t2);
+            int t3, p3 = EngineLines.SelfTest(failures, out t3); add(p3, t3);
+            int t4, p4 = Run.SelfTest(failures, out t4); add(p4, t4);
+            int t5, p5 = HostSelfTest(failures, out t5); add(p5, t5);
+            int t6, p6 = SessionStats.SelfTest(failures, out t6); add(p6, t6);
+            int t7, p7 = Compat.SelfTest(failures, out t7); add(p7, t7);      // the PC check's rules on made-up PCs
+            string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 600 };
+            t.Tick += delegate
+            {
+                t.Stop();
+                // (the last two come from app.js: the drawers' headers it writes, the stage's buttons it draws from the
+                // state; a script that failed leaves them 0)
+                web.Run("[document.querySelector('#app').dataset.screen, document.querySelector('#wordmark').textContent, " +
+                        "getComputedStyle(document.body).backgroundColor, document.querySelectorAll('.drawer > .dh').length, " +
+                        "document.querySelectorAll('#s-actions button, #s-actions .play').length].join('|')",
+                    delegate (string result)
+                    {
+                        string ground = string.Format("rgb({0}, {1}, {2})", Ground.R, Ground.G, Ground.B);
+                        bool ok = result != null && result.Contains(ground + "|3|") && !result.EndsWith("|0") && passed == total;
+                        Result(ok ? 0 : 1, tests + " | page " + (result ?? "(no answer)") + " | runtime " + web.RuntimeVersion);
+                    });
+            };
+            t.Start();
+        }
+
+        // The host's own tests: a view with no controller takes every call (Focus first: an uncaught error there
+        // crashes the window), and our error dialog can be made.
+        static int HostSelfTest(List<string> failures, out int total)
+        {
+            int passed = 0; total = 0;
+            Action<string, Action> must = delegate (string name, Action act)
+            {
+                try { act(); passed++; } catch (Exception e) { failures.Add(name + " threw " + e.GetType().Name + ": " + e.Message); }
+            };
+            WebView none = new WebView(IntPtr.Zero, "");
+            total += 7;
+            must("Focus() with no controller", delegate { none.Focus(); });
+            must("Resize() with no controller", delegate { none.Resize(10, 10); });
+            must("Visible() with no controller", delegate { none.Visible(false); none.Visible(true); });
+            must("Moved() with no controller", delegate { none.Moved(); });
+            must("Post() with no controller", delegate { none.Post("{}"); });
+            must("Run() with no controller", delegate { string got = "x"; none.Run("1", delegate (string r) { got = r; }); if (got != null) throw new Exception("done not told"); });
+            must("Close() twice", delegate { none.Close(); none.Close(); });
+            total += 1;
+            must("our error dialog", delegate { using (ErrorBox b = new ErrorBox(new InvalidOperationException("self-test"), false)) { } });
+            return passed;
+        }
+
+        void Set(string key, object value)
+        {
+            switch (key)
+            {
+                case "perfPanel": store.Set("perf_panel", value is bool && (bool)value); break;
+                case "resolution":
+                    // (one of the sizes larp takes; anything else is the title's own)
+                    string size = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    store.Set("resolution", Array.IndexOf(Switches.Resolutions, size) >= 0 ? size : null);
+                    break;
+                case "extra": store.Set("extra", (Convert.ToString(value) ?? "").Replace("\r", "")); break;
+                case "lastTab":
+                    // (remembered for the next start of the launcher; the page needs no new state for it)
+                    string t = Convert.ToString(value);
+                    if (t == "play" || t == "settings" || t == "log") { store.Set("last_tab", t); store.Save(); }
+                    return;
+                default: return;
+            }
+            store.Save();
+            Push();
+        }
+
+        void PickGame()
+        {
+            string folder = Shell.PickFolder(Handle, "Choose the folder of your copy of the game", "Choose this folder", game != null ? game.Dir : null);
+            if (folder == null) return;
+            string exe = GameInfo.FindExe(folder);
+            if (exe == null) { setupError = "The game's executable is not in that folder or the two levels under it."; Push(); return; }
+            setupError = null;
+            store.Set("exe", exe);
+            store.Save();
+            game = GameInfo.Read(exe);
+            offered = false;
+            Push();
+            PcRecheck();      // (the "game" row is this copy's)
+        }
+
+        void PickCache()
+        {
+            string folder = Shell.PickFolder(Handle, "Choose the folder for the shader and pipeline caches", "Use this folder", CacheDir());
+            if (folder == null) return;
+            // larp writes nothing inside its own source tree (Places.LarpTree)
+            string tree = Places.LarpTree(folder);
+            if (tree != null)
+            {
+                cacheError = "larp.exe writes nothing inside its source folder (" + Places.Short(tree) + "). Choose a folder outside it.";
+                Push();
+                return;
+            }
+            bool isDefault = string.Equals(Path.GetFullPath(folder).TrimEnd('\\'), Places.DefaultCache.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+            UseCache(isDefault ? null : folder);
+        }
+
+        // A cache folder of the player's (null: larp's default): its sizes and the "disk" row are that folder's.
+        void UseCache(string folder)
+        {
+            store.Set("cache_dir", folder);
+            store.Save();
+            cacheError = null;
+            sizes = null;
+            pipelinesKept = Kept(CacheDir(), Partial());
+            Push();
+            PcRecheck();      // (the "disk" row is this folder's drive)
+            MeasureCaches();
+        }
+
+        void Open(string what)
+        {
+            if (what == "vcredist") { try { Process.Start(VcRedistUrl); } catch (Exception) { } return; }
+            string path = what == "cache" ? CacheDir() : what == "logs" ? Places.Logs : what == "export" ? lastExport : lastLog;
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                if (File.Exists(path)) Process.Start("explorer.exe", "/select,\"" + path + "\"");
+                else { Directory.CreateDirectory(path); Process.Start("explorer.exe", "\"" + path + "\""); }
+            }
+            catch (Exception) { }
+        }
+
+        // ---------------------------------------------------------------- "Check this PC"
+
+        // The PC check off the window's thread (it makes a D3D12 device; the launcher's log says how long it took),
+        // "checking" while it runs; "checkPc" (the PC check's Check again) asks for it. One at a time: asked again
+        // meanwhile, the running one answers.
+        void PcProbe()
+        {
+            if (pcProbing) return;
+            pcProbing = true;
+            Push();
+            string cache = CacheDir(), exe = game != null ? game.Exe : null;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Compat.Facts f = null;
+                Stopwatch took = Stopwatch.StartNew();
+                try { f = Compat.Probe(cache, exe); }
+                catch (Exception e)
+                {
+                    // (Probe catches each part's failure; should it throw anyway, every row is unknown rather than
+                    // the page waiting on "checking")
+                    LauncherLog.Write("the PC check failed: " + e);
+                    f = new Compat.Facts();
+                    f.At = DateTime.UtcNow;
+                }
+                long ms = took.ElapsedMilliseconds;
+                Ui(delegate
+                {
+                    pcProbing = false;
+                    if (f != null)
+                    {
+                        pcFacts = f;
+                        PcJudge();
+                        LauncherLog.Write("the PC check: " + (pcCheck != null ? pcCheck["verdict"] : "?") + ", card " +
+                                          (f.Gpu != null ? "\"" + f.Gpu.Name + "\"" : "none") + " of " + f.Adapters.Count + ", cpu " + f.CpuHow + ", " + ms + " ms");
+                    }
+                    Push();
+                    // a setting it reads changed while it ran: again with the new one
+                    if (pcAgain) { pcAgain = false; PcProbe(); }
+                });
+            });
+        }
+
+        // The game's copy or the cache folder changed: the PC check again (after the one that runs, if one does), so
+        // its rows are not the old settings'. Not before the first check starts (it reads the settings then), and
+        // never in the self-test (it makes D3D12 devices).
+        void PcRecheck()
+        {
+            if (selftest != null || !pcStarted) return;
+            if (pcProbing) { pcAgain = true; return; }
+            PcProbe();
+        }
+
+        // The facts judged again (facts new, or what larp.exe lacks beside it learnt).
+        void PcJudge()
+        {
+            if (pcFacts == null) return;
+            pcCheck = Compat.ToJson(pcFacts, Compat.Judge(pcFacts, release != null, missing));
+        }
+
+        // state.compat: {state: "checking" | "done", at, verdict, untested[], rows[], facts{}, reference{}}; while the
+        // first check runs at, verdict and facts are null and the lists empty; while a later one runs, the last one's
+        // with state "checking".
+        Dictionary<string, object> PcState()
+        {
+            Dictionary<string, object> c;
+            if (pcCheck != null) c = new Dictionary<string, object>(pcCheck);
+            else
+            {
+                c = new Dictionary<string, object>();
+                c["at"] = null; c["verdict"] = null; c["untested"] = new List<object>(); c["rows"] = new List<object>(); c["facts"] = null;
+            }
+            c["state"] = pcProbing || pcCheck == null ? "checking" : "done";
+            c["reference"] = Compat.Reference();
+            return c;
+        }
+
+        // ---------------------------------------------------------------- the game
+
+        void SetBusy(Dictionary<string, object> b) { Ui(delegate { busy = b; Push(); }); }
+
+        static Dictionary<string, object> Busy(string stage)
+        {
+            Dictionary<string, object> b = new Dictionary<string, object>();
+            b["stage"] = stage;
+            b["since"] = Now();
+            return b;
+        }
+
+        static string Now() { return DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture); }
+
+        // Play refused before anything starts: what is missing, said where the end of a session is said.
+        void Refuse(string how, string text, List<string> what)
+        {
+            LauncherLog.Write("Play: refused, " + text);
+            lastSession = new Dictionary<string, object>();
+            lastSession["ok"] = false;
+            lastSession["how"] = how;
+            lastSession["text"] = text;
+            lastSession["missing"] = what;
+            lastSession["at"] = Now();
+            lastSession["stats"] = null; lastSession["cause"] = null;      // (as a game session's: none here)
+            Push();
+        }
+
+        // Play: larp.exe with the game, straight away. Its first start compiles the game's pipelines at the game's menu;
+        // the launcher shows that count until the title gets its input, and then steps aside.
+        void Play()
+        {
+            if (busy != null) { LauncherLog.Write("Play: refused, " + Str(busy, "stage") + " is on"); return; }
+            lastSession = null;
+            if (release == null) { Refuse("norelease", "larp.exe is not beside this launcher", null); return; }
+            missing = release.Missing();
+            if (missing.Count > 0) { Refuse("nofiles", "not beside larp.exe: " + string.Join(", ", missing.ToArray()), missing); return; }
+            if (game == null) { PickGame(); if (game == null) return; }
+            if (knows.Count == 0) knows = release.Knows(Switches.Progress, EngineLines.InputText);    // (before the start-up's look answered)
+            string cache = CacheDir();
+            string tree = Places.LarpTree(cache) ?? Places.LarpTree(Places.Data);
+            if (tree != null) { Refuse("larptree", "the cache or data folder is inside larp's source folder " + Places.Short(tree), null); return; }
+            // the saves an earlier launcher kept are looked for until a Play has found them all placed (PlaceSaves)
+            bool lookEarlier = !store.Flag("saves_looked", false);
+            List<string> refused = new List<string>(), warned = new List<string>();
+            Dictionary<string, string> env = Switches.ForRun(store, knows, store.Text("cache_dir", "").Length > 0 ? cache : null, refused, warned);
+            bool first = !Kept(cache, Partial());
+            bool saysInput;
+            if (!knows.TryGetValue(EngineLines.InputText, out saysInput)) saysInput = false;
+            GameInfo g = game;
+            busy = Busy("starting");
+            busy["first"] = first;
+            Dictionary<string, object> starting = busy;
+            gameRun = new Run();
+            Run run = gameRun;
+            LauncherLog.Write("Play: larp.exe with the game" + (first ? ", no pipelines kept yet (the first start compiles them)" : "") +
+                              (saysInput ? "" : "; this larp.exe does not say when the title gets its input, the window steps aside after 2.5 s"));
+            Push();
+            Thread worker = new Thread(delegate ()
+            {
+                try { StartGame(run, g, env, refused, warned, lookEarlier, saysInput, starting); }
+                catch (Exception e)
+                {
+                    LauncherLog.Write("Play failed: " + e);
+                    Ui(delegate
+                    {
+                        busy = null;
+                        gameRun = null;
+                        runningLog = null;
+                        Refuse("failed", "the game could not be started: " + e.Message, null);
+                        RefreshSessions();
+                    });
+                }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        // On Play's thread: the saves placed, the session's log begun, larp.exe started and followed to its end, and
+        // the window brought back.
+        void StartGame(Run run, GameInfo g, Dictionary<string, string> env, List<string> refused, List<string> warned, bool lookEarlier, bool saysInput,
+                       Dictionary<string, object> starting)
+        {
+            string placed = PlaceSaves(lookEarlier);
+            Directory.CreateDirectory(Places.Logs);
+            string[] old = Directory.GetFiles(Places.Logs, Sessions.Prefix + "*.log");
+            Array.Sort(old, StringComparer.Ordinal);
+            for (int i = 0; i < old.Length - 7; i++) try { File.Delete(old[i]); } catch (IOException) { }
+            string id = Sessions.Prefix + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".log";
+            string log = Path.Combine(Places.Logs, id);
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, string> p in env) if (p.Key != "LARP_DATA_DIR" && p.Key != "LARP_CACHE_DIR") parts.Add(p.Key + "=" + p.Value);
+            parts.Sort(StringComparer.Ordinal);
+            File.WriteAllText(log, "# LARPSLOP launcher " + Build.Version + "; switches: " + string.Join(" ", parts.ToArray()) +
+                (refused.Count > 0 ? "; not passed on: " + string.Join("; ", refused.ToArray()) : "") +
+                (warned.Count > 0 ? "; changing the shader cache: " + string.Join(", ", warned.ToArray()) : "") + Environment.NewLine +
+                (placed != null ? "# LARPSLOP: " + placed + Environment.NewLine : ""), new UTF8Encoding(false));
+            Ui(delegate { lastLog = log; runningLog = id; RefreshSessions(); });
+            starting = new Dictionary<string, object>(starting);
+            starting["log"] = id;
+            SetBusy(starting);
+            Stopwatch played = Stopwatch.StartNew();
+            Progress progress = new Progress(this, starting, saysInput);
+            run.Started = progress.Started;
+            run.Followed = delegate (int pid) { LauncherLog.Write("larp.exe started itself again: process " + pid + " is the game now"); };
+            // every line of the game's output also goes to SessionStats (the figures and the first fatal cause) and to
+            // Progress (the stage on show); both pipes call this, so one line at a time
+            SessionStats stats = new SessionStats(Redact.Who.Here(g.Dir));
+            object one = new object();
+            int code = run.Wait(Run.Info(release.Larp, release.Root, "run \"" + g.Exe + "\" --execute --console series-x", env), log, true,
+                delegate (string line) { lock (one) { stats.Line(line); progress.Line(line); } });
+            progress.End();
+            bool stopped = run.Stopped;
+            // (lost: larp.exe started itself again and the new one ended before it could be followed, so its code is not known)
+            bool lost = !stopped && run.Lost;
+            string codeText = lost ? "?" : code >= 0 && code < 0x10000 ? code.ToString(CultureInfo.InvariantCulture) : "0x" + ((uint)code).ToString("X8");
+            string how = stopped ? "stopped" : lost ? "unknown" : code == 0 ? "closed" : code == -1 ? "failed" : "crashed";
+            if (lost) LauncherLog.Write("larp.exe started itself again, and the new one ended before it could be followed");
+            double seconds = played.Elapsed.TotalSeconds;
+            SessionFigures figures = null;
+            SessionCause cause = null;
+            try { figures = stats.Figures(); cause = stats.CauseOf(lost ? (int?)null : code, how); }
+            catch (Exception e) { LauncherLog.Write("the session's figures could not be made: " + e.Message); }
+            // larp's log does not name the card: the one the PC check found (the first card Windows lists, larp's)
+            Compat.Facts facts = pcFacts;
+            if (figures != null && facts != null && facts.Gpu != null && facts.Gpu.Name.Length > 0) figures.Card = facts.Gpu.Name;
+            try { File.AppendAllText(log, Sessions.Footer(seconds, codeText, how, figures, cause) + Environment.NewLine, new UTF8Encoding(false)); } catch (Exception) { }
+            bool? menuMade = progress.MenuMade;
+            Ui(delegate
+            {
+                busy = null;
+                gameRun = null;
+                runningLog = null;
+                // the pipelines the game's menu waited on: left unfinished, this cache folder's next start is a first
+                // start still; all made, it is not
+                string dir = CacheDir();
+                if (menuMade == false) { store.Set("pipelines_partial", dir); store.Save(); }
+                else if (menuMade == true && SameDir(Partial(), dir)) { store.Set("pipelines_partial", null); store.Save(); }
+                if (menuMade.HasValue) LauncherLog.Write("the pipelines the game's menu waited on: " + (menuMade.Value ? "all made" : "not all made, the next start compiles the rest"));
+                pipelinesKept = Kept(dir, Partial());
+                sizes = null;
+                lastSession = new Dictionary<string, object>();
+                lastSession["ok"] = how == "closed" || how == "stopped";
+                lastSession["how"] = how;
+                lastSession["code"] = codeText;
+                lastSession["seconds"] = seconds;
+                lastSession["log"] = id;
+                lastSession["at"] = Now();
+                lastSession["stats"] = figures != null ? figures.ToJson() : null;      // SessionFigures: null under 30 s of play
+                lastSession["cause"] = cause != null ? cause.ToJson() : null;          // SessionCause: {id, line, reason, module}
+                LauncherLog.Write("the game " + how + " after " + Math.Round(seconds) + " s, code " + codeText +
+                                  (figures != null ? string.Format(CultureInfo.InvariantCulture, ", {0:0.##} fps over {1} s", figures.FpsAvg, figures.PlaySeconds) : "") +
+                                  (cause != null ? ", cause " + cause.Id : "") + "; back to ready, nothing started");
+                if (quitAfterGame) { LauncherLog.Write("the window was closed during the game: the launcher quits"); Close(); return; }
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                Activate();
+                Push();
+                RefreshSessions();
+                // Only the PC check again when the end says the PC lacks something it judges (the runtime, Windows,
+                // the processor), so its verdict does not stay "Tested" beside that cause.
+                if (cause != null && (cause.Id == "vcrt" || cause.Id == "os" || cause.Id == "cpu")) PcRecheck();
+            });
+        }
+
+        // The window out of the way once the title has its input (a player who brings it back keeps it).
+        void StepAside()
+        {
+            Ui(delegate { if (busy != null && Str(busy, "stage") == "running" && WindowState != FormWindowState.Minimized) WindowState = FormWindowState.Minimized; });
+        }
+
+        // The stage on show while larp.exe runs, from its lines (EngineLines): "starting" until the first count of
+        // pipelines made, "compiling" while the title is held at its menu, "running" from when it gets its input (the
+        // window steps aside then, once). A count after that (the second batch of a first start, or a batch made in
+        // play) shows in the running view as `compile`, and goes when its batch is done. A larp.exe that never says
+        // when the title gets its input is "running" 2.5 s after its start.
+        class Progress
+        {
+            readonly MainForm form;
+            readonly bool saysInput;
+            readonly object gate = new object();
+            Dictionary<string, object> d;
+            bool done, input;
+            // the batch the game's menu waits on (the counts before the title gets its input): one was counted, and it
+            // was left unfinished
+            bool menuCounted, menuUnfinished;
+            long lastMade = -1;
+            DateTime began, start = DateTime.UtcNow;
+            readonly List<KeyValuePair<DateTime, long>> recent = new List<KeyValuePair<DateTime, long>>();
+            System.Threading.Timer fallback;
+
+            public Progress(MainForm form, Dictionary<string, object> first, bool saysInput) { this.form = form; d = first; this.saysInput = saysInput; }
+
+            // (on the waiting thread, larp.exe started)
+            public void Started()
+            {
+                lock (gate)
+                {
+                    start = DateTime.UtcNow;
+                    if (!saysInput) fallback = new System.Threading.Timer(delegate { lock (gate) Input(); }, null, 2500, Timeout.Infinite);
+                }
+            }
+
+            public void Line(string line)
+            {
+                long made, of;
+                bool held;
+                EngineLines.Kind k = EngineLines.Read(line, out made, out of, out held);
+                if (k == EngineLines.Kind.None) return;
+                lock (gate)
+                {
+                    if (done) return;
+                    switch (k)
+                    {
+                        case EngineLines.Kind.Count:
+                            if (!input) { menuCounted = true; menuUnfinished = made < of; }
+                            Count(made, of, held);
+                            break;
+                        case EngineLines.Kind.BatchDone:
+                            if (!input) { menuCounted = true; menuUnfinished = false; }
+                            recent.Clear();
+                            lastMade = -1;
+                            if (d.ContainsKey("compile")) Put("compile", null);
+                            break;
+                        case EngineLines.Kind.Input: menuCounted = true; menuUnfinished = false; Input(); break;
+                        case EngineLines.Kind.NotHeld: Input(); break;
+                        case EngineLines.Kind.Relaunch: LauncherLog.Write("larp.exe said it started itself again (process " + made + ")"); break;
+                    }
+                }
+            }
+
+            // A count: the batch's own (a smaller count than the last is a new batch), and its rate over the last 12 s.
+            void Count(long made, long of, bool held)
+            {
+                DateTime now = DateTime.UtcNow;
+                if (lastMade < 0 || made < lastMade) { recent.Clear(); began = now; }
+                lastMade = made;
+                recent.Add(new KeyValuePair<DateTime, long>(now, made));
+                while (recent.Count > 2 && (now - recent[0].Key).TotalSeconds > 12) recent.RemoveAt(0);
+                double span = (now - recent[0].Key).TotalSeconds;
+                Dictionary<string, object> c = new Dictionary<string, object>();
+                c["made"] = made;
+                c["of"] = of;
+                c["held"] = held;
+                c["began"] = Iso(began);
+                c["at"] = Iso(now);
+                // pipelines a second, once the samples span 5 s
+                c["rate"] = span >= 5 ? (object)Math.Round((made - recent[0].Value) / span, 1) : null;
+                if (input) Put("compile", c);
+                else Put("stage", "compiling", "compile", c);
+            }
+
+            void Input()
+            {
+                if (done || input) return;
+                input = true;
+                recent.Clear();
+                lastMade = -1;
+                LauncherLog.Write("the title got its input " + Math.Round((DateTime.UtcNow - start).TotalSeconds) + " s after larp.exe started" +
+                                  (d.ContainsKey("compile") ? ", " + Convert.ToString(((Dictionary<string, object>)d["compile"])["of"], CultureInfo.InvariantCulture) + " pipelines compiled at its menu" : ""));
+                Put("stage", "running", "since", Iso(DateTime.UtcNow), "compile", null);
+                form.StepAside();
+            }
+
+            // larp.exe has ended: nothing more is shown from here.
+            public void End()
+            {
+                lock (gate)
+                {
+                    done = true;
+                    if (fallback != null) fallback.Dispose();
+                }
+            }
+
+            // Whether the pipelines the game's menu waited on were all made: true, false (the session ended first), or
+            // null (no count said either way).
+            public bool? MenuMade { get { lock (gate) return menuCounted ? (bool?)!menuUnfinished : null; } }
+
+            void Put(params object[] pairs)
+            {
+                Dictionary<string, object> n = new Dictionary<string, object>(d);
+                for (int i = 0; i + 1 < pairs.Length; i += 2)
+                {
+                    if (pairs[i + 1] == null) n.Remove((string)pairs[i]);
+                    else n[(string)pairs[i]] = pairs[i + 1];
+                }
+                d = n;
+                form.SetBusy(n);
+            }
+
+            static string Iso(DateTime t) { return t.ToString("o", CultureInfo.InvariantCulture); }
+        }
+
+        // ---------------------------------------------------------------- the logs
+
+        void RefreshSessions()
+        {
+            string running = runningLog;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<object> list = Sessions.List(running);
+                Ui(delegate { sessions = list; Push(); });
+            });
+        }
+
+        // The LOG tab follows one log: all of it first (in parts), then what is added, four times a second.
+        void Watch(string id)
+        {
+            string path = Sessions.PathOf(id);
+            tail = path == null ? null : new Tail(id, path);
+            if (tail == null) return;
+            bool first = true;
+            bool more = true;
+            for (int parts = 0; more && parts < 60; parts++)     // (up to 300 000 lines at once)
+            {
+                List<string> lines = tail.Read(5000, out more);
+                PostLines(tail.Id, lines, first, !more);
+                first = false;
+            }
+            if (tailTimer == null)
+            {
+                tailTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                tailTimer.Tick += delegate
+                {
+                    if (tail == null) return;
+                    bool again = true;
+                    for (int parts = 0; again && parts < 4; parts++)
+                    {
+                        List<string> lines = tail.Read(5000, out again);
+                        if (lines.Count > 0) PostLines(tail.Id, lines, false, !again);
+                    }
+                };
+                tailTimer.Start();
+            }
+        }
+
+        void PostLines(string id, List<string> lines, bool reset, bool end)
+        {
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            m["type"] = "log";
+            m["id"] = id;
+            m["reset"] = reset;
+            m["end"] = end;
+            m["lines"] = lines;
+            if (web != null && web.Ready) web.Post(Json.Write(m));
+        }
+
+        // Export: the player picks where (the Desktop at first), the .zip is written off the window's thread.
+        void ExportLog(string id, bool hide)
+        {
+            string path = Sessions.PathOf(id);
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            m["type"] = "exported";
+            if (path == null || !File.Exists(path)) { m["ok"] = false; m["error"] = "That log is gone from the logs folder."; web.Post(Json.Write(m)); return; }
+            string name;
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Title = "Export the log";
+                d.Filter = "Zip archive (*.zip)|*.zip";
+                d.DefaultExt = "zip";
+                d.AddExtension = true;
+                d.OverwritePrompt = true;
+                string dir = store.Text("export_dir", "");
+                d.InitialDirectory = dir.Length > 0 && Directory.Exists(dir) ? dir : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                d.FileName = "larpslop-log-" + DateTime.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + ".zip";
+                if (d.ShowDialog(this) != DialogResult.OK) { m["cancelled"] = true; web.Post(Json.Write(m)); return; }
+                name = d.FileName;
+            }
+            store.Set("export_dir", Path.GetDirectoryName(name));
+            store.Save();
+            Dictionary<string, object> started = new Dictionary<string, object>();
+            started["type"] = "exporting";
+            web.Post(Json.Write(started));
+            GameInfo g = game;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                try { Export.Zip(name, path, "session.log", g, hide); }
+                catch (Exception e) { error = e.Message; }
+                Ui(delegate
+                {
+                    if (error == null)
+                    {
+                        lastExport = name;
+                        m["ok"] = true;
+                        m["name"] = Path.GetFileName(name);
+                        m["folder"] = Places.Short(Path.GetDirectoryName(name));
+                        try { m["bytes"] = new FileInfo(name).Length; } catch (Exception) { }
+                        m["hidden"] = hide;
+                    }
+                    else { m["ok"] = false; m["error"] = error; }
+                    web.Post(Json.Write(m));
+                });
+            });
+        }
+
+
+        // The player's saves, before the game starts. larp keeps them in <data>\<title id>\saves; while that holds none,
+        // the saves an earlier launcher kept are copied in (until a Play has placed them; their folder is left as it is),
+        // else a save shipped beside the launcher. What was placed, for the session's log, or null.
+        string PlaceSaves(bool lookEarlier)
+        {
+            // (the earlier launcher's saves are not looked for again once the data folder holds saves: copied whole, or
+            // the player's own)
+            if (Places.HasAny(Places.Saves)) { if (lookEarlier) Looked(); return null; }
+            string from = null, what = null;
+            if (lookEarlier && Places.HasAny(Earlier.Saves)) { from = Earlier.Saves; what = "the saves of the earlier launcher"; }
+            else if (release != null && Places.HasAny(release.Saves)) { from = release.Saves; what = "the save shipped with LARPSLOP"; }
+            if (from == null) { if (lookEarlier) Looked(); return null; }
+            // copied beside the saves folder, then put in its place: a copy that fails part-way leaves nothing placed,
+            // and the next Play tries again
+            string placing = Places.Saves.TrimEnd('\\') + ".placing";
+            try
+            {
+                if (Directory.Exists(placing)) Directory.Delete(placing, true);
+                int files = Copy(from, placing);
+                if (Directory.Exists(Places.Saves)) Directory.Delete(Places.Saves, false);      // (empty: HasAny said so)
+                Directory.Move(placing, Places.Saves);
+                if (lookEarlier) Looked();
+                LauncherLog.Write("saves: " + what + " copied into the data folder (" + files + " files)");
+                return what + " copied into the data folder (" + files + " files)";
+            }
+            catch (Exception e)
+            {
+                try { if (Directory.Exists(placing)) Directory.Delete(placing, true); } catch (Exception) { }
+                LauncherLog.Write("saves: " + what + " could not be copied, the next Play tries again: " + e.Message);
+                return what + " could not be copied (the next Play tries again): " + e.Message;
+            }
+        }
+
+        // (on Play's thread) the earlier launcher's saves need no more looking for
+        void Looked() { Ui(delegate { store.Set("saves_looked", true); store.Save(); }); }
+
+        static int Copy(string from, string to)
+        {
+            int files = 0;
+            Directory.CreateDirectory(to);
+            foreach (string f in Directory.GetFiles(from)) { File.Copy(f, Path.Combine(to, Path.GetFileName(f)), false); files++; }
+            foreach (string d in Directory.GetDirectories(from)) files += Copy(d, Path.Combine(to, Path.GetFileName(d)));
+            return files;
+        }
+
+        // ---------------------------------------------------------------- the caches
+
+        // The sizes of <cache>\pipelines and <cache>\shaders, off the window's thread (Settings asks when it opens).
+        void MeasureCaches()
+        {
+            if (measuring || selftest != null) return;
+            measuring = true;
+            Push();
+            string dir = CacheDir();
+            string partial = Partial();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                long pipelines = Places.Size(Path.Combine(dir, "pipelines")), shaders = Places.Size(Path.Combine(dir, "shaders"));
+                bool kept = Kept(dir, partial);
+                Ui(delegate
+                {
+                    measuring = false;
+                    if (dir == CacheDir())
+                    {
+                        sizes = new Dictionary<string, object>();
+                        sizes["pipelines"] = pipelines;
+                        sizes["shaders"] = shaders;
+                        pipelinesKept = kept;
+                    }
+                    Push();
+                });
+            });
+        }
+
+        // "Clear pipelines" (<cache>\pipelines) or "Clear shaders" (<cache>\shaders), after its confirm, while nothing
+        // runs; the next start compiles them again.
+        void ClearCache(string what, bool confirmed)
+        {
+            if (!confirmed) { LauncherLog.Write("clearing the " + what + " was asked without its confirm; nothing deleted"); return; }
+            if (busy != null) { LauncherLog.Write("clearing the " + what + ": refused, " + Str(busy, "stage") + " is on"); return; }
+            busy = Busy("clearing");
+            busy["what"] = what;
+            cacheError = null;
+            Push();
+            string cacheAt = CacheDir(), dir = Path.Combine(cacheAt, what);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+                catch (Exception e)
+                {
+                    LauncherLog.Write("clearing the " + what + " failed: " + e.Message);
+                    error = "Not all the " + what + " could be deleted. Is the game still running?";
+                }
+                LauncherLog.Write("cleared the " + what + (error != null ? ", not all of them" : "") + ": " + Places.Short(dir));
+                Ui(delegate
+                {
+                    busy = null;
+                    cacheError = error;
+                    sizes = null;
+                    // (no pipelines left there: none half made either)
+                    if (what == "pipelines" && error == null && SameDir(Partial(), cacheAt)) { store.Set("pipelines_partial", null); store.Save(); }
+                    Push();
+                    MeasureCaches();
+                });
+            });
+        }
+    }
+}

@@ -1483,6 +1483,24 @@ fn create() -> windows::core::Result<Host> {
                 None => o1.WaveLaneCountMax,
             };
             larp_shader::emit::set_host_max_wave(widest);
+            // An AMD card with waves of 32 and 64 is RDNA, the console's own kind of hardware
+            // (the vendor's older cards have waves of 64 alone): some of the console's float
+            // instructions are then written as the card's own (`LARP_RDNA_FLOAT`, on; `=0`
+            // spells them out as on every other host). By the card, whatever
+            // LARP_HOST_MAX_WAVE says. AMD port, from our AMD VIctory fork.
+            let amd = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|adapter| adapter.GetDesc1())
+                .is_ok_and(|desc| desc.VendorId == 0x1002);
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            larp_shader::emit::set_host_rdna(rdna);
+            if rdna {
+                tracing::info!(
+                    forms = larp_shader::emit::host_rdna_float(),
+                    "host device: an AMD RDNA card; float forms written as its own: {:#x} of 0xf (LARP_RDNA_FLOAT; 1 max and min, 2 legacy products, 4 medians, 8 fractions; 0 none)",
+                    larp_shader::emit::host_rdna_float()
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

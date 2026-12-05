@@ -1,0 +1,69 @@
+<!doctype html>
+<!-- LARPSLOP launcher, the window's page. Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
+     Look "Cinema": a painted night skyline over water fills the window (our own drawing on a canvas, no art of any
+     game), the wordmark lower left, one verdict line, a Play slab that becomes the progress bar, and drawers from the
+     right for the PC check, Settings and the Log. Windows' own fonts only (Segoe UI Variable, Cascadia Mono).
+     app.js builds every part from the host's state. The build (build-launcher.ps1) inlines app.css and app.js, drops
+     the preview block and adds the content security policy: no network, nothing loaded from outside. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LARPSLOP</title>
+<meta name="description" content="Play, the PC check, settings and logs for LARPSLOP, which runs your own Xbox Series X copy of the game on Windows.">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app" id="app" data-screen="home">
+  <div class="scene" aria-hidden="true">
+    <canvas class="far"></canvas>
+    <canvas class="near"></canvas>
+    <div class="layer scrim-l"></div>
+    <div class="layer scrim"></div>
+    <div class="layer vignette"></div>
+    <div class="layer grain"></div>
+  </div>
+
+  <header class="bar">
+    <div class="mark" id="mark" role="img" aria-label="LARPSLOP"></div>
+    <nav class="tools" aria-label="Tools">
+      <button class="ib" type="button" data-act="drawer" data-drawer="pc" aria-controls="d-pc" aria-expanded="false" aria-label="PC check"><span class="ib-ic" data-icon="monitor"></span><span class="pip" aria-hidden="true"></span><span class="tip" aria-hidden="true">PC check</span></button>
+      <button class="ib" type="button" data-act="drawer" data-drawer="settings" aria-controls="d-settings" aria-expanded="false" aria-label="Settings"><span class="ib-ic" data-icon="sliders"></span><span class="tip" aria-hidden="true">Settings</span></button>
+      <button class="ib" type="button" data-act="drawer" data-drawer="log" aria-controls="d-log" aria-expanded="false" aria-label="Log"><span class="ib-ic" data-icon="log"></span><span class="tip" aria-hidden="true">Log</span></button>
+    </nav>
+  </header>
+
+  <main class="stage" id="stage">
+    <h1 class="wordmark" id="wordmark" aria-label="LARPSLOP">LARP<span class="thin">SLOP</span></h1>
+    <div class="slot slot-verdict" id="s-verdict"></div>
+    <div class="slot slot-figure" id="s-figure"></div>
+    <div class="actions" id="s-actions"></div>
+    <div class="below" id="s-below"></div>
+  </main>
+
+  <div class="dim" data-act="close" aria-hidden="true"></div>
+  <!-- the drawers: app.js registers one spec per drawer (LarpSlop.drawer) and fills them -->
+  <aside class="drawer" id="d-pc" data-drawer-id="pc" role="dialog" aria-modal="true" aria-labelledby="d-pc-h" inert></aside>
+  <aside class="drawer" id="d-settings" data-drawer-id="settings" role="dialog" aria-modal="true" aria-labelledby="d-settings-h" inert></aside>
+  <aside class="drawer" id="d-log" data-drawer-id="log" role="dialog" aria-modal="true" aria-labelledby="d-log-h" inert></aside>
+</div>
+
+<!-- the one dialog: confirmations (stop the game, clear a cache) and the export -->
+<div class="modal" id="modal" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-h" aria-describedby="dlg-lead" tabindex="-1">
+    <h2 class="dlg-h" id="dlg-h"></h2>
+    <p class="dlg-lead" id="dlg-lead"></p>
+    <div class="dlg-body" id="dlg-body"></div>
+    <footer class="dlg-foot">
+      <button class="btn quiet" type="button" id="dlg-no"></button>
+      <button class="btn" type="button" id="dlg-yes"></button>
+    </footer>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<!--preview-->
+<script src="preview.js"></script>
+<!--/preview-->
+</body>
+</html>

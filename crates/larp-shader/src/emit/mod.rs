@@ -114,13 +114,15 @@ mod shader;
 mod threading;
 pub mod validator;
 mod wave;
+#[cfg(test)]
+mod amd_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_uses_wave32, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -171,6 +173,65 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// `LARP_EARLY_DEPTH=0` (on unless `=0`, as this translator was before the
+/// switch; read once, part of the translation and of the shader cache's key,
+/// [`crate::SWITCHES`]): whether a pixel program whose console word says its
+/// depth and stencil tests ran before it (`DB_SHADER_CONTROL` bit 12,
+/// `DEPTH_BEFORE_SHADER`, HLSL's `[earlydepthstencil]`) and that exports no
+/// depth, stencil or coverage declares `ShaderFlags.ForceEarlyDepthStencil`
+/// in its DXIL (`lower::early_depth`). With it the host tests depth and
+/// writes it before the shader, as the console did: hidden pixels do not run
+/// it and its unordered-view writes do not land for them. `=0` leaves the
+/// flag off every program (the host then tests after a program that writes
+/// unordered views or discards): the other half of a pair of runs that
+/// measures what the flag is worth on a card (our AMD VIctory fork
+/// measured -1 to -1.6 ms of card time on an RX 7900 XTX in a replay).
+pub fn early_depth_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`early_depth_on`].
+    pub(crate) static EARLY_DEPTH_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_LOOP_LIMIT_KEEP=1` (off by default; read once, part of the
+/// translation and of the shader cache's key, [`crate::SWITCHES`]): a pixel
+/// program's lane that reaches the loop limit ([`loop_limit`]; 128
+/// iterations in a pixel) leaves the program with no `discard`. The limit
+/// still ends the loop, so a loop over data the host has not got yet (a null
+/// view reads zeros) still cannot hang the card; the lane's exports are the
+/// ones it wrote before the limit, where a `discard` killed the pixel.
+///
+/// The rule, from Direct3D 12: a pixel program that contains a `discard`
+/// cannot have its depth and stencil tested before it runs unless it forces
+/// that test, because the test must know whether the pixel survives. The
+/// `discard` the limit adds is the only one in 3,536 of the title's 12,069
+/// pixel programs (counted in our AMD VIctory fork, c0ce7c2, which this is ported
+/// from; on by default there since 2 Dec 2026: the card's own time -0.4 to
+/// -0.9 ms on an RX 7900 XTX). Compute, vertex and mesh programs are the same
+/// with the switch either way.
+pub fn loop_limit_keep() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LOOP_KEEP_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOOP_LIMIT_KEEP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`loop_limit_keep`].
+    pub(crate) static LOOP_KEEP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -191,6 +252,64 @@ pub fn loop_report() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// On a host whose shaders run on the console's own kind of hardware (AMD
+/// RDNA, [`set_host_rdna`]): which of the console's float instructions are
+/// written as the one host operation the driver makes the same instruction
+/// of, instead of spelled out in operations every host agrees on.
+/// `LARP_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
+/// of them when it is unset, `0` none (spelled out as before). Nothing on
+/// other hosts, whatever it says.
+///
+/// AMD port, from our AMD VIctory fork. Measured there on an RX 7900 XTX
+/// (a frame replayed turn by turn with and without): the title's dispatches
+/// and draws 18.41 -> 17.58 ms, 0.4 of it without [`rdna::LEGACY`]; the
+/// picture the same (79 dB, where two replays of one set differ by 68).
+///
+/// Part of the translation: the shader cache keys on it (`larp-gpu`'s does,
+/// by the switch's value, [`crate::SWITCHES`], and by [`host_rdna_float`]).
+pub fn rdna_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var_os("LARP_RDNA_FLOAT");
+        parse_set(value.as_deref().and_then(std::ffi::OsStr::to_str), rdna::ALL, rdna::ALL)
+    })
+}
+
+/// The bits of [`rdna_float`] that count on this host (0 on a host that is
+/// no RDNA card, [`set_host_rdna`]): for the shader cache's key.
+pub fn host_rdna_float() -> u32 {
+    lower::host_rdna()
+}
+
+/// The bits of [`rdna_float`].
+pub mod rdna {
+    /// `v_max_f32` and the like: the host's FMax and FMin, without the code
+    /// that orders -0 below +0.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32` and the like (0 times anything is 0): a plain product
+    /// where no factor can be an infinity or no number where the other is 0,
+    /// and one comparison where it can. A zero may have the other sign.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` of a value between two ordered constants: a minimum of a
+    /// maximum.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: the host's Frc as it is.
+    pub const FRACT: u32 = 8;
+    pub const ALL: u32 = 15;
+}
+
+/// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
+/// testing.
+fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
+    let parsed = value
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+    parsed.map_or(unset, |n| n & all)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -329,13 +448,30 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // is translated once more in the 32-lane form, which NVIDIA runs and the replacement
     // shaders are written for (AMD port, 5 Dec 2026). Deterministic per program, so the
     // shader cache's key stays right.
+    WAVE32_FORM.set(None);
     match first {
-        Err(ShaderError::Unsupported { .. }) if lower::host_wave64() => match lower::with_wave32(|| translate_once(container)) {
-            Ok(shader) => Ok(shader),
+        Err(ShaderError::Unsupported { offset, what }) if lower::host_wave64() => match lower::with_wave32(|| translate_once(container)) {
+            Ok(shader) => {
+                WAVE32_FORM.set(Some((offset, what)));
+                Ok(shader)
+            }
             Err(_) => first,
         },
         other => other,
     }
+}
+
+thread_local! {
+    /// See [`wave32_form`].
+    static WAVE32_FORM: std::cell::Cell<Option<(usize, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Of this thread's last [`translate`], on a host that runs waves of 64: why the 64-lane
+/// form refused the program (where in its code, and what), if it was then translated in
+/// the form for waves of 32; `None` if the 64-lane form translated it or nothing did. For
+/// the offline tally of what the 64-lane form lacks (`larp translate`).
+pub fn wave32_form() -> Option<(usize, &'static str)> {
+    WAVE32_FORM.get()
 }
 
 fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {

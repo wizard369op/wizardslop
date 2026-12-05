@@ -84,6 +84,10 @@ struct Tally {
     lds_meetings: [usize; 2],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
+    /// With `LARP_TRANSLATE_RUN_PATH=1` on a host of 64-lane waves: reason → programs the
+    /// 64-lane form refused for it that the form for waves of 32 then translated
+    /// (`emit::wave32_form`), and the first one.
+    wave32: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
@@ -158,6 +162,9 @@ impl Tally {
         for (reason, (n, example)) in other.failed {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
+        for (reason, (n, example)) in other.wave32 {
+            self.wave32.entry(reason).or_insert((0, example)).0 += n;
+        }
     }
 }
 
@@ -181,6 +188,15 @@ pub fn run(
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
+    }
+    // `LARP_HOST_RDNA=1`: translate as for an AMD RDNA card (`LARP_RDNA_FLOAT`), which a run
+    // learns from its device; no device is made here.
+    if std::env::var_os("LARP_HOST_RDNA").is_some_and(|v| v == "1") {
+        larp_shader::emit::set_host_rdna(true);
+        println!(
+            "host         as an AMD RDNA card: float forms {:#x} of 0xf (LARP_RDNA_FLOAT)",
+            larp_shader::emit::host_rdna_float()
+        );
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -305,6 +321,25 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    if let (Some(made), Some(file)) = (made_hashes(), std::env::var_os("LARP_TRANSLATE_HASHES")) {
+        let mut made = std::mem::take(&mut *lock(made));
+        made.sort();
+        std::fs::write(&file, made.join("
+") + "
+")?;
+        println!("hashes       {} translations listed in {}", made.len(), Path::new(&file).display());
+    }
+    if !t.wave32.is_empty() {
+        println!(
+            "32-lane form {} programs the 64-lane form refuses, translated in the form for waves of 32, by the 64-lane form's reason:",
+            t.wave32.values().map(|w| w.0).sum::<usize>()
+        );
+        let mut wave32: Vec<_> = t.wave32.iter().collect();
+        wave32.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        for (reason, (n, example)) in wave32 {
+            println!("  {n:>7}  {reason}  (e.g. {example})");
+        }
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -353,7 +388,23 @@ fn translate(
         t.containers += 1;
         t.programs += 1;
         match emit::translate(&bytes) {
-            Ok(_) => t.translated += 1,
+            Ok(shader) => {
+                t.translated += 1;
+                // What the 64-lane form lacks: the programs only the 32-lane form translates.
+                if let Some((offset, what)) = emit::wave32_form() {
+                    let e = format!("{} #{hash} {:?} at {offset:#x}", example(), shader.stage);
+                    if t.list {
+                        t.lines.push(format!("{e}  in the 32-lane form; the 64-lane form: {what}"));
+                    }
+                    t.wave32.entry(what.to_owned()).or_insert((0, e)).0 += 1;
+                }
+                // `LARP_TRANSLATE_HASHES=<file>`: what each container came out as, to tell
+                // which programs a switch changes (two runs' files compared).
+                if let Some(made) = made_hashes() {
+                    let dxil = blake3::hash(&shader.dxil).to_hex()[..16].to_owned();
+                    lock(made).push(format!("{hash} {:?} {dxil}", shader.stage));
+                }
+            }
             Err(e) => {
                 let why = e.to_string();
                 let why = why.split_once(": ").map_or(why.as_str(), |(_, w)| w).to_owned();
@@ -855,6 +906,15 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
             }
         }
     }
+}
+
+/// With `LARP_TRANSLATE_HASHES=<file>` and `LARP_TRANSLATE_RUN_PATH=1`: one line per
+/// container the run's path translates (its hash, its stage, the hash of the DXIL made),
+/// written sorted to the file at the end.
+fn made_hashes() -> Option<&'static Mutex<Vec<String>>> {
+    static MADE: std::sync::OnceLock<Option<Mutex<Vec<String>>>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| std::env::var_os("LARP_TRANSLATE_HASHES").map(|_| Mutex::new(Vec::new())))
+        .as_ref()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -1,0 +1,137 @@
+# Builds larpslop.exe, the LARPSLOP launcher, with the C# compiler of the .NET Framework that every Windows 10
+# and 11 has (C# 5). Nothing is downloaded, and nothing of Microsoft's WebView2 SDK is used (src\WebView2.cs).
+#
+#   .\launcher\build-launcher.ps1              ->  <target>\launcher\larpslop.exe
+#   .\launcher\build-launcher.ps1 -SelfTest    and then: the window's page made in a window that is never shown, checked
+#                                              that it answers (needs the WebView2 runtime; starts no game, no larp.exe)
+#
+# <target> is $env:CARGO_TARGET_DIR when it is set, else the repository's target folder, so a launcher built from the
+# source sits beside <target>\release\larp.exe. The version is the first line of launcher\VERSION.
+# scripts\stage-larpslop.ps1 puts larpslop.exe in one folder with larp.exe and the files larp needs.
+#
+# Fonts: the page is set in Windows' own Segoe UI Variable (Display for the large type, Text for the rest) and
+# Cascadia Mono. A font of your own (an OFL .woff2 and its OFL.txt) goes in launcher\ui\fonts with a fonts.css
+# that names it as url('<file>.woff2'), and it is built into the program.
+param([switch]$SelfTest, [string]$Version)
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$repo = Split-Path $here
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
+$out = Join-Path $target 'launcher'
+$obj = Join-Path $out 'obj'
+New-Item -ItemType Directory -Force $obj | Out-Null
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path $csc)) { throw "No C# compiler at $csc (the .NET Framework 4.x of Windows)." }
+if (-not $Version) {
+    $file = Join-Path $here 'VERSION'
+    $Version = if (Test-Path $file) { (Get-Content $file -TotalCount 1).Trim() } else { '0.0' }
+}
+$utf8 = New-Object System.Text.UTF8Encoding $false
+
+# ---- 1. The page: one file, app.css and app.js inlined, the preview parts left out, a strict content policy ----
+$ui = Join-Path $here 'ui'
+$html = [IO.File]::ReadAllText((Join-Path $ui 'index.html'), $utf8)
+$html = [regex]::Replace($html, '<!--preview-->.*?<!--/preview-->\r?\n?', '', 'Singleline')
+$css = [IO.File]::ReadAllText((Join-Path $ui 'app.css'), $utf8)
+$js = [IO.File]::ReadAllText((Join-Path $ui 'app.js'), $utf8)
+$fontsCss = ''
+$fontsDir = Join-Path $ui 'fonts'
+if (Test-Path (Join-Path $fontsDir 'fonts.css')) {
+    # fonts.css names its files as url('<file>.woff2'); each becomes a data: URL
+    $fontsCss = [IO.File]::ReadAllText((Join-Path $fontsDir 'fonts.css'), $utf8)
+    $fontsCss = [regex]::Replace($fontsCss, "url\('([^']+\.woff2)'\)", {
+        param($f)
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $fontsDir $f.Groups[1].Value))
+        "url('data:font/woff2;base64," + [Convert]::ToBase64String($bytes) + "')"
+    })
+}
+$csp = '<meta http-equiv="Content-Security-Policy" content="default-src ''none''; style-src ''unsafe-inline''; script-src ''unsafe-inline''; img-src data:; font-src data:">'
+$html = $html.Replace('<meta charset="utf-8">', "<meta charset=""utf-8"">`n$csp")
+$html = $html.Replace('<link rel="stylesheet" href="app.css">', "<style>`n$fontsCss`n$css`n</style>")
+$html = $html.Replace('<script src="app.js"></script>', "<script>`n$js`n</script>")
+if ($html.Contains('src="preview.js"') -or $html.Contains('fonts.googleapis')) { throw 'The page still loads a preview part.' }
+[IO.File]::WriteAllText((Join-Path $obj 'page.html'), $html, $utf8)
+
+# ---- 2. The version, from launcher\VERSION ----
+[IO.File]::WriteAllText((Join-Path $obj 'Version.cs'),
+    "namespace LarpSlop { static class Build { public const string Version = ""$Version""; } }`n", $utf8)
+
+# ---- 3. The icon: the mark (app.js MARK: a square with rounded corners, its top filled peach to pink and dripping)
+#      on the page's ground, 16 to 256 px. The mark is drawn on a 32-unit grid; its outline (2 units wide, round the
+#      26-unit square at 3,3) fills the icon, so one unit is a 28th of the icon. ----
+Add-Type -AssemblyName System.Drawing
+$sizes = 16, 20, 24, 32, 40, 48, 64, 256
+function Rounded([single]$x, [single]$y, [single]$size, [single]$r) {
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $d = 2 * $r
+    $p.AddArc($x, $y, $d, $d, 180, 90); $p.AddArc($x + $size - $d, $y, $d, $d, 270, 90)
+    $p.AddArc($x + $size - $d, $y + $size - $d, $d, $d, 0, 90); $p.AddArc($x, $y + $size - $d, $d, $d, 90, 90)
+    $p.CloseFigure()
+    , $p
+}
+$peach = [System.Drawing.Color]::FromArgb(255, 0xff, 0xc5, 0x8f)
+$pink = [System.Drawing.Color]::FromArgb(255, 0xff, 0x5c, 0x9a)
+$pngs = foreach ($s in $sizes) {
+    $bmp = New-Object System.Drawing.Bitmap $s, $s, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'; $g.PixelOffsetMode = 'HighQuality'
+    $u = [single]($s / 28.0)
+    # grid units to pixels: the outline's outer edge (unit 2) at the icon's edge
+    $at = { param($v) [single](($v - 2) * $u) }
+    $g.FillPath((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 0x08, 0x09, 0x18))), (Rounded 0 0 ([single]$s) ([single](9 * $u))))
+    $g.SetClip((Rounded (& $at 3) (& $at 3) ([single](26 * $u)) ([single](8 * $u))))
+    # the top and its two drips, each with the mark's gradient across its own box (as the svg's does)
+    foreach ($r in @(@(0, 0, 32, 12.5), @(9, 8, 5, 14.5), @(19, 8, 4.2, 9))) {
+        $box = New-Object System.Drawing.RectangleF (& $at $r[0]), (& $at $r[1]), ([single]($r[2] * $u)), ([single]($r[3] * $u))
+        $fill = New-Object System.Drawing.Drawing2D.LinearGradientBrush $box, $peach, $pink, ([System.Drawing.Drawing2D.LinearGradientMode]::ForwardDiagonal)
+        if ($r[1] -eq 0) { $g.FillRectangle($fill, $box) }
+        else {
+            # a drip: a bar with round ends (rx = half its width)
+            $w2 = [single]($r[2] * $u); $drip = New-Object System.Drawing.Drawing2D.GraphicsPath
+            $drip.AddArc($box.X, $box.Y, $w2, $w2, 180, 180); $drip.AddArc($box.X, $box.Bottom - $w2, $w2, $w2, 0, 180); $drip.CloseFigure()
+            $g.FillPath($fill, $drip)
+        }
+    }
+    $g.ResetClip()
+    $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 0xf4, 0xf1, 0xec)), ([single](2 * $u))
+    $g.DrawPath($pen, (Rounded (& $at 3) (& $at 3) ([single](26 * $u)) ([single](8 * $u))))
+    $g.Dispose()
+    $ms = New-Object System.IO.MemoryStream
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+    , $ms.ToArray()
+}
+$ico = New-Object System.IO.MemoryStream
+$w = New-Object System.IO.BinaryWriter $ico
+$w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$sizes.Count)
+$offset = 6 + 16 * $sizes.Count
+for ($i = 0; $i -lt $sizes.Count; $i++) {
+    $s = $sizes[$i]; $b = if ($s -ge 256) { 0 } else { $s }
+    $w.Write([byte]$b); $w.Write([byte]$b); $w.Write([byte]0); $w.Write([byte]0)
+    $w.Write([uint16]1); $w.Write([uint16]32); $w.Write([uint32]$pngs[$i].Length); $w.Write([uint32]$offset)
+    $offset += $pngs[$i].Length
+}
+foreach ($p in $pngs) { $w.Write($p) }
+$w.Flush()
+[IO.File]::WriteAllBytes((Join-Path $obj 'LarpSlop.ico'), $ico.ToArray())
+
+# ---- 4. The program ----
+$exe = Join-Path $out 'larpslop.exe'
+$sources = @(Get-ChildItem (Join-Path $here 'src') -Filter *.cs | ForEach-Object FullName) + (Join-Path $obj 'Version.cs')
+$args_ = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/debug-', '/utf8output', '/warn:4',
+    "/out:$exe", "/win32icon:$(Join-Path $obj 'LarpSlop.ico')", "/win32manifest:$(Join-Path $here 'app.manifest')",
+    "/resource:$(Join-Path $obj 'page.html'),LarpSlop.page.html",
+    '/r:System.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
+    '/r:System.Management.dll', '/r:System.Xml.dll', '/r:System.IO.Compression.dll') + $sources
+& $csc @args_
+if ($LASTEXITCODE -ne 0) { throw "csc ended with code $LASTEXITCODE" }
+Write-Host ("Built {0} ({1:N0} KB), LARPSLOP {2}" -f $exe, ((Get-Item $exe).Length / 1KB), $Version)
+
+# ---- 5. The self-test ----
+if ($SelfTest) {
+    $result = Join-Path $obj 'selftest.txt'
+    Remove-Item $result -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath $exe -ArgumentList '--selftest', "`"$result`"" -Wait -PassThru
+    $text = if (Test-Path $result) { (Get-Content $result -Raw).Trim() } else { '(no result written)' }
+    Write-Host "Self-test (exit $($p.ExitCode)): $text"
+    exit $p.ExitCode
+}

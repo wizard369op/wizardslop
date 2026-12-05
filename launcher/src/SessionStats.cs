@@ -1,0 +1,648 @@
+// LARPSLOP launcher: what a game session's output says about how it went and why it ended.
+//   SessionStats is fed every line of larp.exe's output while the game runs (Run.Wait's line callback), or a
+//   finished session's log (OfLog: a session whose log has no end line, the launcher having been closed).
+//   The figures come from the two lines larp prints every 5 s (crates\larp-gpu\src\host.rs: the frame rate and the
+//   times between presents); the card's memory from two debug lines (only a diagnostics build of larp prints them).
+//   The cause is the first fatal line, or an exit code, by the causes' table (Causes, CauseOf).
+// The host sends these as numbers and ids; the page writes every word.
+// Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace LarpSlop
+{
+    // How a session went (null when the world was on for less than SessionStats.ShortestPlay).
+    class SessionFigures
+    {
+        public long PlaySeconds;                 // from the first fps line with 1,000 draws or more to the last line
+        public long Frames;                      // frames counted (the frame-times lines after the first one)
+        public double FpsAvg;                    // Frames over the seconds those lines cover
+        public double At30Pct;                   // % of the fps lines (one every 5 s) at 29.5 fps or more
+        public double? Median;                   // ms between presents: the median of the lines' medians
+        public double? P99;                      // ms: the median of the lines' 99th percentiles
+        public double? Longest;                  // ms: the longest time between two presents
+        public long? DroppedMax;                 // the most draws a frame dropped for a missing pipeline, in one fps line
+        public double? DroppedPct;               // % of the fps lines that dropped any
+        public long? CardMbPeak, SharedMbPeak;   // MB in use at the most: the card's own, the PC's shared with it
+        public string Card;                      // the card the PC check found (larp's log does not name it)
+
+        public Dictionary<string, object> ToJson()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["playSeconds"] = PlaySeconds;
+            d["fpsAvg"] = FpsAvg;
+            d["at30Pct"] = At30Pct;
+            d["median"] = Median.HasValue ? (object)Median.Value : null;
+            d["p99"] = P99.HasValue ? (object)P99.Value : null;
+            d["longest"] = Longest.HasValue ? (object)Longest.Value : null;
+            d["droppedMax"] = DroppedMax.HasValue ? (object)DroppedMax.Value : null;
+            d["droppedPct"] = DroppedPct.HasValue ? (object)DroppedPct.Value : null;
+            d["frames"] = Frames;
+            d["cardMbPeak"] = CardMbPeak.HasValue ? (object)CardMbPeak.Value : null;
+            d["sharedMbPeak"] = SharedMbPeak.HasValue ? (object)SharedMbPeak.Value : null;
+            d["card"] = Card;
+            return d;
+        }
+    }
+
+    // Why a session ended: an id of the causes' table (cpu, vcrt, os, gpu-removed, commit, version, files, driver,
+    // title, self, panic, abort, error, oldgpu, nodevice, nomesh), the line that said so (redacted, at most 300
+    // characters; null when the exit code alone said it), the code in that line (the card's removal reason, an
+    // exception's code) and the module a crash was in.
+    class SessionCause
+    {
+        public string Id, Line, Reason, Module;
+
+        public Dictionary<string, object> ToJson()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["id"] = Id;
+            d["line"] = Line;
+            d["reason"] = Reason;
+            d["module"] = Module;
+            return d;
+        }
+    }
+
+    class SessionStats
+    {
+        public const int PlayDraws = 1000;       // playing starts at the first fps line with this many draws
+        public const double At30 = 29.5;         // an fps line counted as at the 30 fps cap
+        public const double ShortestPlay = 30;   // seconds of play under which there are no figures
+        public const int LongestLine = 300;      // a cause's line is cut to this (after the redaction)
+        const int KeptLine = 2000;               // a candidate line is kept this long until then
+
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        // ESC [ parameters, intermediates, a final letter (tracing's colours: ESC[2m, ESC[0m, ESC[32m ...)
+        static readonly Regex Ansi = new Regex(@"\x1B\[[0-?]*[ -/]*[@-~]", RegexOptions.CultureInvariant);
+        // tracing's time at the start of a line: 2026-12-05T14:10:05.123456Z
+        static readonly Regex StampRx = new Regex(@"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:Z|[+-]\d{2}:?\d{2})", RegexOptions.CultureInvariant);
+        // the frame rate, the draws and the draws dropped (host.rs, every 5 s)
+        static readonly Regex FpsRx = new Regex(@"(?:^|\s)(\d+(?:\.\d+)?) fps, (\d+(?:\.\d+)?) ms/frame\b.*?\b(\d+) draws/frame", RegexOptions.CultureInvariant);
+        static readonly Regex DroppedRx = new Regex(@"\bdropped per frame: (\d+) without a host pipeline", RegexOptions.CultureInvariant);
+        // the times between presents since the last such line (host.rs, every 5 s)
+        static readonly Regex FrameTimesRx = new Regex(@"times between presents over (\d+) frames: shortest (\d+(?:\.\d+)?) ms, median (\d+(?:\.\d+)?), " +
+                                                       @"95th percentile (\d+(?:\.\d+)?), 99th (\d+(?:\.\d+)?), longest (\d+(?:\.\d+)?)", RegexOptions.CultureInvariant);
+        // the card's memory in use (host.rs, debug lines)
+        static readonly Regex BudgetRx = new Regex(@"at the last look (\d+) MB of the card's and (\d+) MB of the PC's shared memory were in use", RegexOptions.CultureInvariant);
+        static readonly Regex VideoMemoryRx = new Regex(@"the card's own: budget \d+ MB, in use (\d+) MB.*?the PC's shared with the card: budget \d+ MB, in use (\d+) MB", RegexOptions.CultureInvariant);
+        // an import of the title's images nothing could bind, under its "bound" line (apps\larp\src\run.rs, on stdout)
+        static readonly Regex MissingRx = new Regex(@"^\s+missing\s+([^!\s]+)!", RegexOptions.CultureInvariant);
+        // an exception nothing handled (crates\larp-loader\src\crash.rs): its code and the module it was in
+        static readonly Regex UnhandledRx = new Regex(@"larp: unhandled exception (0x[0-9A-Fa-f]+) at ([^\s+]+)\+", RegexOptions.CultureInvariant);
+        // a host GPU failure's removal reason (crates\larp-gpu\src\host.rs, fail)
+        static readonly Regex RemovedRx = new Regex(@"device removed:[^;]*?\((0x[0-9A-Fa-f]{8})\)", RegexOptions.CultureInvariant);
+        static readonly Regex AnyDxgiRx = new Regex(@"\((0x887[Aa][0-9A-Fa-f]{4})\)", RegexOptions.CultureInvariant);
+        // a Rust panic, as the standard hook prints it: thread '<name>' panicked at <file>:<line>:<column>:
+        static readonly Regex PanicRx = new Regex(@"^thread '[^']*' panicked at ", RegexOptions.CultureInvariant);
+        // the title's storage (apps\larp\src\run.rs, on stdout)
+        static readonly Regex TitleRx = new Regex(@"^title\s+([0-9A-Fa-f]{8})\b", RegexOptions.CultureInvariant);
+
+        readonly object gate = new object();
+        readonly Redact.Who who;
+
+        // the clock: tracing's lines carry the time; println's do not, and take the last one seen
+        bool stamped;
+        long lastStamp;
+        // the figures
+        bool playing, anchored;
+        long playFrom, lastPlay, anchorAt, lastCounted;
+        long fpsLines, at30Lines, droppedLines, droppedMax = -1;
+        long frames, counted;
+        double longest = -1;
+        readonly List<double> medians = new List<double>(), p99s = new List<double>();
+        long cardPeak = -1, sharedPeak = -1;
+        // the causes, raw (cut to KeptLine; redacted when the cause is made)
+        string fatalId, fatalLine, fatalReason, fatalModule;
+        string panicLine, abortLine, errorLine, oldGpuLine, noDeviceLine, noMeshLine;
+
+        // `who`: the player to take out of a cause's line (Redact.Who.Here(<the game's folder>)).
+        public SessionStats(Redact.Who who) { this.who = who ?? Redact.Who.Here(null); }
+
+        // One line of the game's output (called from the output's and the errors' reader threads).
+        public void Line(string raw)
+        {
+            if (raw == null) return;
+            string s = raw.IndexOf('\x1B') >= 0 ? Plain(raw) : raw;
+            lock (gate)
+            {
+                try { Take(s); }
+                catch (Exception) { }               // a line that does not read as expected changes nothing
+            }
+        }
+
+        // A finished session's log, read while it may still be open for writing.
+        public static SessionStats OfLog(string path, Redact.Who who)
+        {
+            SessionStats s = new SessionStats(who);
+            try
+            {
+                using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader r = new StreamReader(f, Encoding.UTF8))
+                {
+                    string line;
+                    while ((line = r.ReadLine()) != null) s.Line(line);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return s;
+        }
+
+        // A line without its colour codes.
+        public static string Plain(string line)
+        {
+            return string.IsNullOrEmpty(line) || line.IndexOf('\x1B') < 0 ? line : Ansi.Replace(line, "");
+        }
+
+        // The title id of a session's "title          7952987A, storage ..." line, or null.
+        public static string TitleId(string line)
+        {
+            if (line == null || !line.StartsWith("title", StringComparison.Ordinal)) return null;
+            Match m = TitleRx.Match(Plain(line));
+            return m.Success ? m.Groups[1].Value.ToUpperInvariant() : null;
+        }
+
+        void Take(string s)
+        {
+            long at;
+            if (Stamp(s, out at)) { lastStamp = at; stamped = true; }
+            else at = lastStamp;
+            if (s.IndexOf(" ms/frame", StringComparison.Ordinal) > 0) { if (stamped) FpsLine(s, at); }
+            else if (s.IndexOf("times between presents over ", StringComparison.Ordinal) >= 0) { if (stamped) FrameTimes(s, at); }
+            else if (s.IndexOf(" MB of the card's and ", StringComparison.Ordinal) > 0) Memory(BudgetRx.Match(s));
+            else if (s.IndexOf("video memory as the system counts it", StringComparison.Ordinal) >= 0) Memory(VideoMemoryRx.Match(s));
+            if (fatalId == null) Causes(s);
+        }
+
+        void FpsLine(string s, long at)
+        {
+            Match m = FpsRx.Match(s);
+            if (!m.Success) return;
+            double fps = double.Parse(m.Groups[1].Value, Inv);
+            long draws = long.Parse(m.Groups[3].Value, Inv);
+            if (!playing)
+            {
+                if (draws < PlayDraws) return;
+                playing = true;
+                playFrom = at;
+            }
+            fpsLines++;
+            if (fps >= At30) at30Lines++;
+            Match d = DroppedRx.Match(s);
+            if (d.Success)
+            {
+                long dropped = long.Parse(d.Groups[1].Value, Inv);
+                if (dropped > droppedMax) droppedMax = dropped;
+                if (dropped > 0) droppedLines++;
+            }
+            if (at > lastPlay) lastPlay = at;
+        }
+
+        // Each frame-times line counts the frames since the one before. The first after playing starts counts
+        // frames from before it, so it only starts the clock; the frames of the ones after it are the session's.
+        void FrameTimes(string s, long at)
+        {
+            if (!playing) return;
+            Match m = FrameTimesRx.Match(s);
+            if (!m.Success) return;
+            if (at > lastPlay) lastPlay = at;
+            if (!anchored) { anchored = true; anchorAt = at; return; }
+            long n = long.Parse(m.Groups[1].Value, Inv);
+            frames += n;
+            if (n > 0)
+            {
+                medians.Add(double.Parse(m.Groups[3].Value, Inv));
+                p99s.Add(double.Parse(m.Groups[5].Value, Inv));
+                longest = Math.Max(longest, double.Parse(m.Groups[6].Value, Inv));
+            }
+            counted++;
+            lastCounted = at;
+        }
+
+        void Memory(Match m)
+        {
+            if (!m.Success) return;
+            long cardMb = long.Parse(m.Groups[1].Value, Inv), sharedMb = long.Parse(m.Groups[2].Value, Inv);
+            if (cardMb > cardPeak) cardPeak = cardMb;
+            if (sharedMb > sharedPeak) sharedPeak = sharedMb;
+        }
+
+        // The causes' table, the rows a line decides: the first that appears is the cause.
+        void Causes(string s)
+        {
+            Match m;
+            // the title's imports of the Visual C++ runtime go to the PC's (crates\larp-hle\src\host.rs): one missing,
+            // it is not installed (another import missing ends nothing by itself: the 'unimplemented import' row)
+            if (s.StartsWith("  missing", StringComparison.Ordinal) && (m = MissingRx.Match(s)).Success && VcRuntime(m.Groups[1].Value)) { Fatal("vcrt", s, null, null); return; }
+            if (s.IndexOf("larp: host GPU failure:", StringComparison.Ordinal) >= 0)
+            {
+                Match r = RemovedRx.Match(s);
+                if (!r.Success) r = AnyDxgiRx.Match(s);
+                Fatal("gpu-removed", s, r.Success ? "0x" + r.Groups[1].Value.Substring(2).ToUpperInvariant() : null, null);
+                return;
+            }
+            if (s.IndexOf("larp: Windows commit limit reached", StringComparison.Ordinal) >= 0) { Fatal("commit", s, null, null); return; }
+            // larp runs one build of the game: in another, the code it patches or binds is not where it looks
+            if (s.IndexOf("LARP_PLAIN_SAVES: unexpected code at title+", StringComparison.Ordinal) >= 0 ||
+                s.IndexOf("LARP_PLAIN_SAVES: the save-encryption function is not in the file", StringComparison.Ordinal) >= 0 ||
+                s.IndexOf("LARP_PLAIN_SAVES: the save-encryption function runs past the file", StringComparison.Ordinal) >= 0 ||
+                s.IndexOf("no table of the pieces' functions for this build", StringComparison.Ordinal) >= 0) { Fatal("version", s, null, null); return; }
+            // a folder of the release missing beside larp.exe
+            if (s.IndexOf("no replacement shaders: ", StringComparison.Ordinal) >= 0 ||
+                (s.IndexOf("the replacement shaders' folder ", StringComparison.Ordinal) >= 0 && s.IndexOf(" cannot be read: ", StringComparison.Ordinal) > 0)) { Fatal("files", s, null, null); return; }
+            if (s.IndexOf("larp: unhandled exception", StringComparison.Ordinal) >= 0 && (m = UnhandledRx.Match(s)).Success)
+            {
+                string module = m.Groups[2].Value, id = CrashIn(module);
+                if (id != null) { Fatal(id, s, m.Groups[1].Value.ToLowerInvariant(), module); return; }
+            }
+            // the rows that need an exit code too, and the ones that do not end a run by themselves
+            if (panicLine == null && PanicRx.IsMatch(s)) panicLine = Keep(s);
+            // (the trapping forms of an unimplemented import only: under the Zero policy larp also warns "called,
+            // returning 0", and that call ends nothing; crates\larp-loader\src\thunks.rs)
+            bool trapped = s.IndexOf("unimplemented import", StringComparison.Ordinal) >= 0 && s.IndexOf("returning", StringComparison.Ordinal) < 0;
+            if (trapped || s.IndexOf("memory allocation of", StringComparison.Ordinal) >= 0 ||
+                s.StartsWith("host abort (the process exits with code 3)", StringComparison.Ordinal)) abortLine = Keep(s);
+            if (s.StartsWith("Error: ", StringComparison.Ordinal)) errorLine = Keep(s);
+            if (s.IndexOf("host device: no D3D12 device; command lists will not run", StringComparison.Ordinal) >= 0)
+            {
+                // (the card, or the D3D12 its device was made with, lacks what larp requires: the error names it)
+                if (s.IndexOf("which the layer requires", StringComparison.Ordinal) >= 0) { if (oldGpuLine == null) oldGpuLine = Keep(s); }
+                else if (noDeviceLine == null) noDeviceLine = Keep(s);
+            }
+            if (noMeshLine == null && s.IndexOf("host device: mesh shaders", StringComparison.Ordinal) >= 0 && s.IndexOf("supported=false", StringComparison.Ordinal) > 0) noMeshLine = Keep(s);
+        }
+
+        static bool VcRuntime(string dll)
+        {
+            string d = dll.ToLowerInvariant();
+            return d.StartsWith("vcruntime140", StringComparison.Ordinal) || d.StartsWith("msvcp140", StringComparison.Ordinal);
+        }
+
+        // The module an unhandled exception was in: the graphics driver's (AMD, NVIDIA, Intel D3D12 user-mode
+        // drivers), the game's code (the images larp maps, larp-image-<hash>.dll: crates\larp-loader\src\prepare.rs),
+        // larp's own; else no row.
+        static string CrashIn(string module)
+        {
+            string m = module.ToLowerInvariant();
+            if (m.StartsWith("amdxc64", StringComparison.Ordinal) || m.StartsWith("nvwgf2um", StringComparison.Ordinal) || m.StartsWith("igd12um", StringComparison.Ordinal)) return "driver";
+            if (m.StartsWith("larp-image-", StringComparison.Ordinal)) return "title";
+            if (m == "larp.exe") return "self";
+            return null;
+        }
+
+        void Fatal(string id, string line, string reason, string module)
+        {
+            fatalId = id;
+            fatalLine = Keep(line);
+            fatalReason = reason;
+            fatalModule = module;
+        }
+
+        static string Keep(string s) { return s.Length > KeptLine ? s.Substring(0, KeptLine) : s; }
+
+        // Why the session ended, from its exit code (null: not known, the launcher was gone) and how it ended
+        // (closed, stopped, crashed, failed, unknown). Exit 0 and a stop by the player have no cause.
+        //   1. Exit codes the Windows loader or the first instruction gives (0xC000001D, 0xC0000135, 0xC0000139):
+        //      the process never ran, so no line can say more (the table's first three rows).
+        //   2. The first fatal line (an import of the VC++ runtime missing, a host GPU failure, the commit limit, another
+        //      version, a release folder missing, an unhandled exception in the driver, the game's code or larp's).
+        //   3. Exit 0x887A0005 (larp ended itself after a host GPU failure); a panic (its line, or exit 101); exit
+        //      0xC0000409 after an 'unimplemented import' or 'memory allocation of' line; exit 3 (the C runtime's
+        //      abort, whose handler prints the 'host abort' line: crates\larp-hle\src\modules\kernel.rs); exit 1 after
+        //      an 'Error: ' line.
+        //   4. A card larp cannot use, no device, no mesh shaders: they do not end a run, but explain a crash nothing
+        //      else explains.
+        public SessionCause CauseOf(int? exit, string how)
+        {
+            lock (gate)
+            {
+                if (how == "stopped" || how == "closed" || how == "running" || how == "failed") return null;
+                if (exit.HasValue && exit.Value == 0) return null;
+                bool known = exit.HasValue;
+                uint code = known ? unchecked((uint)exit.Value) : 0;
+                if (known && code == 0xC000001D) return Make("cpu", null, null, null);
+                if (known && code == 0xC0000135) return Make("vcrt", fatalId == "vcrt" ? fatalLine : null, null, null);
+                if (known && code == 0xC0000139) return Make("os", null, null, null);
+                if (fatalId != null) return Make(fatalId, fatalLine, fatalReason, fatalModule);
+                if (!known) return null;
+                if (code == 0x887A0005) return Make("gpu-removed", null, null, null);
+                if (panicLine != null || code == 101) return Make("panic", panicLine, null, null);
+                bool hostAbort = abortLine != null && abortLine.StartsWith("host abort", StringComparison.Ordinal);
+                if (code == 0xC0000409 && abortLine != null && !hostAbort) return Make("abort", abortLine, null, null);
+                if (code == 3) return Make("abort", hostAbort ? abortLine : null, null, null);
+                if (code == 1 && errorLine != null) return Make("error", errorLine, null, null);
+                if (oldGpuLine != null) return Make("oldgpu", oldGpuLine, null, null);
+                if (noDeviceLine != null) return Make("nodevice", noDeviceLine, null, null);
+                if (noMeshLine != null) return Make("nomesh", noMeshLine, null, null);
+                return null;
+            }
+        }
+
+        SessionCause Make(string id, string line, string reason, string module)
+        {
+            SessionCause c = new SessionCause();
+            c.Id = id;
+            c.Line = line == null ? null : Clip(OneLine(Redact.Text(line, who)), LongestLine);
+            c.Reason = reason;
+            c.Module = module;
+            return c;
+        }
+
+        // No control characters (the line goes into the log's end line).
+        static string OneLine(string s)
+        {
+            StringBuilder b = new StringBuilder(s.Length);
+            foreach (char c in s) b.Append(c < ' ' ? ' ' : c);
+            return b.ToString().Trim();
+        }
+
+        static string Clip(string s, int most) { return s.Length <= most ? s : s.Substring(0, most - 1) + "\u2026"; }
+
+        // The figures, or null when the world was on for less than ShortestPlay seconds. Rounded as the end line
+        // writes them, so the figures read back from it are the same numbers.
+        public SessionFigures Figures()
+        {
+            lock (gate)
+            {
+                if (!playing || counted == 0 || frames <= 0) return null;
+                double play = (lastPlay - playFrom) / (double)TimeSpan.TicksPerSecond;
+                double span = (lastCounted - anchorAt) / (double)TimeSpan.TicksPerSecond;
+                if (play < ShortestPlay || span <= 0) return null;
+                SessionFigures f = new SessionFigures();
+                f.PlaySeconds = (long)Math.Round(play);
+                f.Frames = frames;
+                f.FpsAvg = Fix(frames / span, "0.##");
+                f.At30Pct = fpsLines > 0 ? Fix(100.0 * at30Lines / fpsLines, "0.#") : 0;
+                if (medians.Count > 0) f.Median = Fix(Median(medians), "0.#");
+                if (p99s.Count > 0) f.P99 = Fix(Median(p99s), "0.#");
+                if (longest >= 0) f.Longest = Fix(longest, "0.#");
+                if (droppedMax >= 0) { f.DroppedMax = droppedMax; f.DroppedPct = fpsLines > 0 ? Fix(100.0 * droppedLines / fpsLines, "0.#") : 0; }
+                if (cardPeak >= 0) f.CardMbPeak = cardPeak;
+                if (sharedPeak >= 0) f.SharedMbPeak = sharedPeak;
+                return f;
+            }
+        }
+
+        // A number as the end line writes it ("0.##": 29.07), read back.
+        public static double Fix(double v, string format)
+        {
+            if (double.IsNaN(v) || double.IsInfinity(v)) return 0;
+            return double.Parse(v.ToString(format, Inv), Inv);
+        }
+
+        static double Median(List<double> values)
+        {
+            List<double> v = new List<double>(values);
+            v.Sort();
+            int n = v.Count;
+            return n % 2 == 1 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+        }
+
+        // tracing's time at the start of a line, in ticks (only the differences are used).
+        static bool Stamp(string s, out long ticks)
+        {
+            ticks = 0;
+            if (s.Length < 20 || s[4] != '-' || s[10] != 'T' || !char.IsDigit(s[0])) return false;
+            Match m = StampRx.Match(s);
+            if (!m.Success) return false;
+            try
+            {
+                DateTime t = new DateTime(int.Parse(m.Groups[1].Value, Inv), int.Parse(m.Groups[2].Value, Inv), int.Parse(m.Groups[3].Value, Inv),
+                                          int.Parse(m.Groups[4].Value, Inv), int.Parse(m.Groups[5].Value, Inv), int.Parse(m.Groups[6].Value, Inv), DateTimeKind.Utc);
+                string frac = m.Groups[7].Value;
+                long part = frac.Length == 0 ? 0 : long.Parse((frac + "0000000").Substring(0, 7), Inv);
+                ticks = t.Ticks + part;
+                return true;
+            }
+            catch (ArgumentException) { return false; }
+        }
+
+        // ---------------------------------------------------------------- the self-tests (--selftest)
+
+        // Made-up sessions in the formats larp.exe prints (some with tracing's colour codes around them), every row
+        // of the causes' table, the end line written and read back, the title id of the export.
+        public static int SelfTest(List<string> failures, out int total)
+        {
+            int passed = 0, count = 0;
+            Redact.Who avery = new Redact.Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"D:\Games\Copy One" };
+            Action<string, bool, string> check = delegate (string name, bool ok, string seen)
+            {
+                count++;
+                if (ok) passed++; else failures.Add("session " + name + (seen != null ? ": got " + seen : ""));
+            };
+
+            // colours stripped
+            check("ansi", Plain("\x1B[2mabc\x1B[0m def\x1B[31m") == "abc def", Plain("\x1B[2mabc\x1B[0m def\x1B[31m"));
+
+            // (1) a session with 60 s of play
+            SessionStats s = new SessionStats(avery);
+            foreach (string line in MadeUpSession(13)) s.Line(line);
+            SessionFigures f = s.Figures();
+            check("figures there", f != null, null);
+            if (f != null)
+            {
+                check("play seconds", f.PlaySeconds == 60, f.PlaySeconds.ToString(Inv));
+                check("frames", f.Frames == 1750, f.Frames.ToString(Inv));
+                check("fps", f.FpsAvg == 29.17, f.FpsAvg.ToString(Inv));
+                check("at30", f.At30Pct == 69.2, f.At30Pct.ToString(Inv));
+                check("median", f.Median == 34, Convert.ToString(f.Median, Inv));
+                check("99th", f.P99 == 49.5, Convert.ToString(f.P99, Inv));
+                check("longest", f.Longest == 120.4, Convert.ToString(f.Longest, Inv));
+                check("dropped", f.DroppedMax == 372 && f.DroppedPct == 15.4, f.DroppedMax + " " + f.DroppedPct);
+                check("card memory", f.CardMbPeak == 15973 && f.SharedMbPeak == 4906, f.CardMbPeak + " " + f.SharedMbPeak);
+                check("card", f.Card == null, f.Card);
+            }
+            check("closed: no cause", s.CauseOf(0, "closed") == null, null);
+
+            // (2) 20 s of play: no figures
+            SessionStats shortOne = new SessionStats(avery);
+            foreach (string line in MadeUpSession(5)) shortOne.Line(line);
+            check("short session", shortOne.Figures() == null, null);
+            // nothing ever drawn: no figures
+            SessionStats none = new SessionStats(avery);
+            none.Line("2026-12-05T10:00:05.000000Z  INFO larp_gpu::host: " + FpsText(7.4, 135.0, 707, 0));
+            check("no play", none.Figures() == null, null);
+
+            // (3) the causes' table, row by row
+            const string unhandledTitle = "larp: unhandled exception 0xc0000005 at larp-image-0123456789abcdef.dll+0x23cf683 (write 0x0: nothing mapped there)";
+            const string commitLine = "larp: Windows commit limit reached while committing 65536 bytes of physical pages: The paging file is too small for this operation to complete. (os error 1455).";
+            const string gpuWhat = "a command allocator did not reset (The GPU device instance has been suspended. Use GetDeviceRemovedReason to determine the appropriate action. (0x887A0005)); " +
+                                   "device removed: The GPU will not respond to more commands, most likely because of an invalid command passed by the calling application. (0x887A0006); " +
+                                   "no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and VKD3D_DEBUG=err)";
+            const string gpuFailure = "larp: host GPU failure: " + gpuWhat;
+            const string noDevice = "2026-12-05T10:00:00.5Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=No such interface supported (0x80004002)";
+            const string oldGpu = "2026-12-05T10:00:00.5Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run " +
+                                  "error=the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which the layer requires";
+            const string noMesh = "2026-12-05T10:00:00.5Z  INFO larp_gpu::host: host device: mesh shaders supported=false";
+            object[][] rows = {
+                // lines, exit code (null: not known), how, the id wanted (null: none), the reason wanted
+                new object[] { new string[0], unchecked((int)0xC000001D), "crashed", "cpu", null },
+                new object[] { new string[0], unchecked((int)0xC0000135), "crashed", "vcrt", null },
+                new object[] { new[] { "bound          game.exe: 1200 hle, 340 host, 12 title, 2 missing", "  missing      msvcp140.dll!f" }, unchecked((int)0xC0000409), "crashed", "vcrt", null },
+                new object[] { new[] { "bound          game.exe: 1200 hle, 340 host, 12 title, 0 missing" }, unchecked((int)0xC0000005), "crashed", null, null },
+                new object[] { new[] { "bound          game.exe: 1200 hle, 340 host, 12 title, 1 missing", "  missing      xgameruntime.dll!f" }, unchecked((int)0xC0000005), "crashed", null, null },
+                new object[] { new[] { "  missing      VCRUNTIME140_1.dll!__CxxFrameHandler4" }, unchecked((int)0xC0000005), "crashed", "vcrt", null },
+                new object[] { new string[0], unchecked((int)0xC0000139), "crashed", "os", null },
+                new object[] { new string[0], unchecked((int)0x887A0005), "crashed", "gpu-removed", null },
+                new object[] { new[] { "2026-12-05T10:00:00.1Z ERROR larp_gpu::host: " + gpuWhat, gpuFailure, "  [title] the last line it said" }, unchecked((int)0x887A0005), "crashed", "gpu-removed", "0x887A0006" },
+                new object[] { new[] { commitLine, "System commit: 120000 MiB of 120100 MiB in use.", unhandledTitle }, unchecked((int)0xC0000005), "crashed", "commit", null },
+                new object[] { new[] { "Error: LARP_PLAIN_SAVES: unexpected code at title+0x28d0d60 ([00, 01, 02]); not patching" }, 1, "crashed", "version", null },
+                new object[] { new[] { "Error: LARP_PLAIN_SAVES: the save-encryption function is not in the file" }, 1, "crashed", "version", null },
+                new object[] { new[] { "Error: LARP_PLAIN_SAVES: the save-encryption function runs past the file" }, 1, "crashed", "version", null },
+                new object[] { new[] { "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound" }, 1, "crashed", "version", null },
+                new object[] { new[] { "Error: no replacement shaders: none of these folders exists: C:\\Users\\avery\\LARPSLOP\\shader-replace, C:\\Users\\shader-replace (LARP_SHADER_REPLACE=<folder> names another)" }, 1, "crashed", "files", null },
+                new object[] { new[] { "Error: the replacement shaders' folder D:\\sr cannot be read: Access is denied. (os error 5)" }, 1, "crashed", "files", null },
+                new object[] { new[] { "larp: first-chance exception 0xc0000005 at amdxc64.dll+0x10 (read 0x0: nothing mapped there)",
+                                       "larp: unhandled exception 0xc0000005 at amdxc64.dll+0x1a2b3c (read 0x10: nothing mapped there)" }, unchecked((int)0xC0000005), "crashed", "driver", "0xc0000005" },
+                new object[] { new[] { "\x1B[31mlarp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x99 (read 0x0: nothing mapped there)\x1B[0m" }, unchecked((int)0xC0000005), "crashed", "driver", "0xc0000005" },
+                new object[] { new[] { "larp: unhandled exception 0xc0000005 at igd12umd64.dll+0x99 (read 0x0: nothing mapped there)" }, unchecked((int)0xC0000005), "crashed", "driver", "0xc0000005" },
+                new object[] { new[] { unhandledTitle }, unchecked((int)0xC0000005), "crashed", "title", "0xc0000005" },
+                new object[] { new[] { "larp: unhandled exception 0xc0000094 at larp.exe+0x1234 (code f7 f9)" }, unchecked((int)0xC0000094), "crashed", "self", "0xc0000094" },
+                new object[] { new[] { "larp: unhandled exception 0xc0000005 at ntdll.dll+0x1234 (read 0x0: nothing mapped there)" }, unchecked((int)0xC0000005), "crashed", null, null },
+                new object[] { new[] { "thread 'larp-pipelines-progress' panicked at crates\\larp-gpu\\src\\pipeline\\make.rs:10:5:", "index out of bounds" }, unchecked((int)0xC0000005), "crashed", "panic", null },
+                new object[] { new string[0], 101, "crashed", "panic", null },
+                new object[] { new[] { "2026-12-05T10:00:00.1Z ERROR larp_loader::thunks: unimplemented import: called dll=abc.dll symbol=f", "larp: unimplemented import abc.dll!f called" }, unchecked((int)0xC0000409), "crashed", "abort", null },
+                new object[] { new[] { "2026-12-05T10:00:00.1Z  WARN larp_loader::thunks: unimplemented import: called, returning 0 dll=abc.dll symbol=f" }, unchecked((int)0xC0000409), "crashed", null, null },
+                new object[] { new[] { "memory allocation of 1048576 bytes failed" }, unchecked((int)0xC0000409), "crashed", "abort", null },
+                new object[] { new[] { "host abort (the process exits with code 3) on thread ThreadId(12) (larp-title-3): larp.exe+0x1234 < larp.exe+0x5678" }, 3, "crashed", "abort", null },
+                new object[] { new[] { "host abort (the process exits with code 3) on thread ThreadId(12) (larp-title-3): larp.exe+0x1234" }, unchecked((int)0xC0000409), "crashed", null, null },
+                new object[] { new string[0], 3, "crashed", "abort", null },
+                new object[] { new[] { "Error: reading C:\\Users\\avery\\x.dll" }, 1, "crashed", "error", null },
+                new object[] { new[] { "Error: something else" }, 2, "crashed", null, null },
+                new object[] { new[] { oldGpu }, unchecked((int)0xC0000005), "crashed", "oldgpu", null },
+                new object[] { new[] { "\x1B[2m2026-12-05T10:00:00.5Z\x1B[0m \x1B[31mERROR\x1B[0m larp_gpu::host: host device: no D3D12 device; command lists will not run \x1B[3merror\x1B[0m=No such interface supported (0x80004002)" },
+                               unchecked((int)0xC0000005), "crashed", "nodevice", null },
+                new object[] { new[] { noDevice, oldGpu }, unchecked((int)0xC0000005), "crashed", "oldgpu", null },
+                new object[] { new[] { "2026-12-05T10:00:00.5Z  INFO larp_gpu::host: host device: mesh shaders \x1B[3msupported\x1B[0m\x1B[2m=\x1B[0mfalse" }, unchecked((int)0xC0000005), "crashed", "nomesh", null },
+                new object[] { new[] { noMesh, unhandledTitle }, unchecked((int)0xC0000005), "crashed", "title", "0xc0000005" },
+                new object[] { new[] { "2026-12-05T10:00:00.5Z  INFO larp_gpu::host: host device: mesh shaders supported=true" }, unchecked((int)0xC0000005), "crashed", null, null },
+                new object[] { new[] { commitLine }, 0, "closed", null, null },
+                new object[] { new[] { commitLine }, 1, "stopped", null, null },
+                new object[] { new string[0], -1, "failed", null, null },
+                new object[] { new[] { unhandledTitle }, null, "unknown", "title", "0xc0000005" },
+                new object[] { new[] { noMesh }, null, "unknown", null, null },
+            };
+            for (int i = 0; i < rows.Length; i++)
+            {
+                object[] r = rows[i];
+                SessionStats one = new SessionStats(avery);
+                foreach (string line in (string[])r[0]) one.Line(line);
+                SessionCause c = one.CauseOf(r[1] == null ? (int?)null : (int)r[1], (string)r[2]);
+                string want = (string)r[3], wantReason = (string)r[4];
+                bool ok = want == null ? c == null : c != null && c.Id == want && c.Reason == wantReason;
+                check("cause row " + i + " (" + (want ?? "none") + ")", ok, c == null ? "none" : c.Id + " " + c.Reason);
+            }
+            // the line kept: the one that matched, redacted, cut
+            SessionStats red = new SessionStats(avery);
+            red.Line("Error: creating C:\\Users\\avery\\x: Access is denied.");
+            SessionCause rc = red.CauseOf(1, "crashed");
+            check("cause line redacted", rc != null && rc.Line == "Error: creating <folder>: Access is denied.", rc == null ? null : rc.Line);
+            SessionStats gpu = new SessionStats(avery);
+            gpu.Line(gpuFailure);
+            SessionCause gc = gpu.CauseOf(unchecked((int)0x887A0005), "crashed");
+            check("cause line kept", gc != null && gc.Line != null && gc.Line.StartsWith("larp: host GPU failure:") && gc.Reason == "0x887A0006", gc == null ? null : gc.Line);
+            SessionStats module = new SessionStats(avery);
+            module.Line("larp: unhandled exception 0xc0000005 at amdxc64.dll+0x1a2b3c (read 0x10: nothing mapped there)");
+            SessionCause mc = module.CauseOf(unchecked((int)0xC0000005), "crashed");
+            check("cause module", mc != null && mc.Module == "amdxc64.dll", mc == null ? null : mc.Module);
+            SessionStats longOne = new SessionStats(avery);
+            longOne.Line(commitLine + new string('x', 600));
+            SessionCause lc = longOne.CauseOf(unchecked((int)0xC0000005), "crashed");
+            check("cause line cut", lc != null && lc.Line.Length == LongestLine, lc == null ? null : lc.Line.Length.ToString(Inv));
+
+            // (4) the end line: written, read back; one without figures; one without the figures' tail
+            SessionCause cause = new SessionCause { Id = "gpu-removed", Reason = "0x887A0006", Line = "larp: host GPU failure: a command allocator did not reset; device removed: hung. (0x887A0006); a; b" };
+            if (f != null) f.Card = "Test Card X1";
+            string end = Sessions.Footer(1800, "0x887A0005", "crashed", f, cause);
+            Sessions.End e = Sessions.ReadEnd(end);
+            check("end line read", e != null && e.Seconds == 1800 && e.Code == "0x887A0005" && e.How == "crashed" && e.Measured, end);
+            if (e != null && f != null)
+            {
+                check("end line figures", e.Figures != null && SameJson(e.Figures.ToJson(), f.ToJson()), e.Figures == null ? "none" : Json.Write(e.Figures.ToJson()));
+                check("end line cause", e.Cause != null && SameJson(e.Cause.ToJson(), cause.ToJson()), e.Cause == null ? "none" : Json.Write(e.Cause.ToJson()));
+            }
+            Sessions.End bare = Sessions.ReadEnd(Sessions.Footer(12, "0", "closed", null, null));
+            check("end line, no figures", bare != null && bare.Measured && bare.Figures == null && bare.Cause == null && bare.How == "closed", null);
+            Sessions.End plain = Sessions.ReadEnd("x\n# LARPSLOP: ended 2026-12-05T19:21:08.5118157Z after 169 s, code 0, closed\n");
+            check("end line without a tail", plain != null && !plain.Measured && plain.Seconds == 169 && plain.Code == "0" && plain.How == "closed", null);
+            check("code read", Sessions.CodeOf("0x887A0005") == unchecked((int)0x887A0005) && Sessions.CodeOf("1") == 1 && Sessions.CodeOf("x") == null, null);
+
+            // (5) the title id the export looks for
+            check("title id", TitleId("title          7952987A, storage C:\\Users\\avery\\AppData\\Local\\larpslop\\data\\7952987A\\storage (2048 MB)") == "7952987A", null);
+            check("not a title id", TitleId("title dll      abc.dll at 0x7ffcb9bf0000") == null && TitleId("title exited with 0") == null, null);
+
+            total = count;
+            return passed;
+        }
+
+        static bool SameJson(Dictionary<string, object> a, Dictionary<string, object> b) { return Json.Write(a) == Json.Write(b); }
+
+        // An fps line as host.rs writes it.
+        static string FpsText(double fps, double ms, long draws, long dropped)
+        {
+            return string.Format(Inv, "{0:0.0} fps, {1:0.0} ms/frame (17.8 ms preparing: copies 9.8 ms 25.9 MB; 0.2 ms on the GPU; 3.3 ms copying back 0.3 MB), " +
+                "{2} draws/frame; dropped per frame: {3} without a host pipeline (0 being made), 0 indirect executions", fps, ms, draws, dropped);
+        }
+
+        // A made-up session: the start, 2 fps lines while loading, then `playing` fps lines 5 s apart from 10:00:15,
+        // each with its frame-times line, and the end. Figures over 13 lines (60 s): frames 1750 in 60 s (the first
+        // frame-times line only starts the clock) = 29.17 fps; 9 of 13 fps lines at 29.5 or more = 69.2 %; median of
+        // the medians 34 ms, of the 99th percentiles 49.5 ms; longest 120.4 ms; dropped 372 at most, in 2 of 13 lines =
+        // 15.4 %; card memory 15973 MB at most, shared 4906 MB (debug lines).
+        static List<string> MadeUpSession(int playing)
+        {
+            double[] fps = { 30.0, 30.1, 29.4, 30.0, 29.9, 25.2, 29.5, 28.0, 29.6, 30.0, 30.0, 29.0, 30.0 };
+            long[] dropped = { 0, 0, 12, 0, 0, 372, 0, 0, 0, 0, 0, 0, 0 };
+            long[] n = { 120, 150, 150, 150, 150, 150, 150, 140, 140, 140, 140, 145, 145 };
+            double[] median = { 40, 33, 33, 34, 33, 34, 35, 36, 36, 34, 33, 33, 34 };
+            double[] p99 = { 62, 48, 45, 60, 47, 90, 70, 52, 50, 61, 44, 46, 49 };
+            double[] longest = { 201.0, 55.1, 49.0, 66.7, 50.2, 120.4, 88.0, 60.0, 58.3, 70.1, 47.9, 52.0, 51.5 };
+            List<string> lines = new List<string>();
+            DateTime t0 = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc);
+            Func<double, string, string, string> at = delegate (double sec, string level, string text)
+            {
+                string stamp = t0.AddSeconds(sec).ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", Inv);
+                // tracing's colours on every other line
+                return ((int)sec) % 2 == 0
+                    ? "\x1B[2m" + stamp + "\x1B[0m \x1B[32m" + level + "\x1B[0m \x1B[2mlarp_gpu::host\x1B[0m\x1B[2m:\x1B[0m " + text
+                    : stamp + " " + level + " larp_gpu::host: " + text;
+            };
+            Func<long, double, double, double, string> times = delegate (long frames, double med, double p, double max)
+            {
+                return string.Format(Inv, "times between presents over {0} frames: shortest 30.1 ms, median {1:0.0}, 95th percentile 40.2, 99th {2:0.0}, longest {3:0.0}; " +
+                    "change from one to the next: median 0.4 ms, 95th percentile 6.1, largest 30.2", frames, med, p, max);
+            };
+            lines.Add("# LARPSLOP launcher 0.1; switches: LARP_FRAME_RATE=30 LARP_LOG=info LARP_PIPELINE_PROGRESS=1 LARP_PLAIN_SAVES=1");
+            lines.Add("> larp.exe run \"D:\\Games\\Copy One\\game.exe\" --execute --console series-x   (2026-12-05 11:00:00)");
+            lines.Add("title          7952987A, storage C:\\Users\\avery\\AppData\\Local\\larpslop\\data\\7952987A\\storage (2048 MB)");
+            lines.Add("bound          game.exe: 1200 hle, 340 host, 12 title, 0 missing");
+            lines.Add(at(1, " INFO", "host device: D3D12 device made"));
+            lines.Add(at(1.5, " INFO", "host device: mesh shaders supported=true"));
+            lines.Add(at(2, "DEBUG", "video memory as the system counts it, at the swap chain: the card's own: budget 15000 MB, in use 2231 MB, 12002 MB could still be reserved, " +
+                                     "0 MB reserved; the PC's shared with the card: budget 15123 MB, in use 4906 MB, 7689 MB could still be reserved, 0 MB reserved"));
+            // loading: few draws, a slow frame rate, many dropped (none of it counts)
+            for (int i = 0; i < 2; i++)
+            {
+                double sec = 5 + 5 * i;
+                lines.Add(at(sec, " INFO", times(37, 135, 200, 201.2)));
+                lines.Add(at(sec + 0.0001, " INFO", FpsText(7.4, 135.0, 707, 5000)));
+            }
+            for (int i = 0; i < playing && i < fps.Length; i++)
+            {
+                double sec = 15 + 5 * i;
+                lines.Add(at(sec, " INFO", FpsText(fps[i], 1000.0 / fps[i], 2110 + 300 * i, dropped[i])));
+                lines.Add(at(sec + 0.0001, " INFO", times(n[i], median[i], p99[i], longest[i])));
+                if (i == 5)
+                    lines.Add(at(sec + 0.2, "DEBUG", "card memory: the system changed its budget from 23748 MB to 21356 MB (frame 2925); at the last look 15973 MB of the card's and " +
+                                                     "2515 MB of the PC's shared memory were in use"));
+            }
+            lines.Add("title exited with 0");
+            return lines;
+        }
+    }
+}

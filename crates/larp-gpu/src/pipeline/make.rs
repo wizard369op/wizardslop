@@ -960,6 +960,8 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        // When the count was last said in the log (`LARP_PIPELINE_PROGRESS`).
+        let mut said_at: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -976,6 +978,10 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
+                        if says_progress() {
+                            tracing::info!("pipelines: {made} of {made} made, the batch is done");
+                            said_at = None;
+                        }
                     }
                     continue;
                 }
@@ -985,6 +991,11 @@ fn progress() {
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
                 shown = Some((made, of));
                 crate::overlay::show_at_top(progress_panel(made, of));
+                if says_progress() && said_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    said_at = Some(Instant::now());
+                    let held = if hold { ", the title held at its menu" } else { "" };
+                    tracing::info!("pipelines: {made} of {of} made{held}");
+                }
             }
         }
     });
@@ -992,6 +1003,17 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
     }
+}
+
+/// `LARP_PIPELINE_PROGRESS=1`: the count the panel at the top shows is also
+/// said in the log, at most once a second while a batch is being made
+/// ("pipelines: 41200 of 58003 made", with ", the title held at its menu"
+/// while it is), and once more when the batch is done ("pipelines: 58003 of
+/// 58003 made, the batch is done"), for a launcher to show the same
+/// progress. Off: the panel alone, as before.
+fn says_progress() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_PROGRESS").is_some_and(|v| v == "1"))
 }
 
 /// The progress panel: the count, and a bar under it.

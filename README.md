@@ -17,6 +17,29 @@ developer or publisher.
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
 
+## LARPSLOP
+
+LARPSLOP is a launcher for larp (`launcher\`). Its zip on the Releases page
+holds larpslop.exe, larp.exe, the DirectX 12 runtime larp brings and the
+replacement shaders. Unzip it anywhere, start larpslop.exe and choose the
+folder of your own copy of the game.
+
+- Play starts larp.exe with the game. The first start translates the shaders
+  and compiles the pipelines for your card and driver (about 15 minutes on the
+  tested PC), and the launcher shows how many are made, out of how many, and
+  the time left. Both are kept for the next starts.
+- It checks the PC against what larp needs: a DirectX 12 card with shader
+  model 6.6, mesh shaders and wave operations, a processor with AVX2, 64-bit
+  Windows 10 1909 or newer, and 12 GB of memory or more.
+- Each session's log is kept, with its frame rate and, when the game ends with
+  an error, the cause larp's output names. A log can be exported as a zip,
+  with your Windows user name, PC name and folders taken out if you like.
+- Its saves, logs and settings live in `%LOCALAPPDATA%\larpslop`; the caches
+  stay in larp's own folder unless you choose another.
+- It needs the WebView2 runtime, which Windows 11 has. Build it with
+  `launcher\build-launcher.ps1` (the .NET Framework's own C# compiler, nothing
+  downloaded) and `scripts\stage-larpslop.ps1`.
+
 ## AMD
 
 This fork runs on AMD Radeon cards (tested on an RX 7900 XTX, RDNA3), which
@@ -26,6 +49,10 @@ run waves of 32 and 64 lanes:
   refuses is translated again in the 32-lane form, and the 16-bit wave sums
   work on partial 64-lane waves. `LARP_HOST_MAX_WAVE=32` translates every
   program in the 32-lane form.
+- On an AMD card with waves of 32 and 64, the console's float max and min,
+  legacy products, medians and fractions are translated as the card's own
+  instructions (`LARP_RDNA_FLOAT`, bits 1, 2, 4 and 8; `0` spells them all
+  out as before).
 - The view heaps hold 1,000,000 views on every card: the replacement shaders
   are built for that heap (AMD offers more, which moved their slots).
 - The title's idle and lowest threads run at below normal, so they are not
@@ -33,6 +60,8 @@ run waves of 32 and 64 lanes:
   title's priorities as asked; `LARP_TITLE_PRIORITY_CAP=1` also makes its
   above-normal and highest threads normal).
 - `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
+- `LARP_PIPELINE_PROGRESS=1` also writes the count shown while pipelines are
+  made to the log, once a second (LARPSLOP reads it).
 - Input scripts (`LARP_INPUT_SCRIPT`) can time a step from the end of the
   menu's pipeline hold (`h<seconds>`).
 - `larp translate` with `LARP_TRANSLATE_RUN_PATH=1` runs a whole archive

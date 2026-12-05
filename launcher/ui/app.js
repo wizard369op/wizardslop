@@ -1,0 +1,2230 @@
+// LARPSLOP launcher, the window's script. Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
+// The host (larpslop.exe) sends its state as raw facts; every word the window shows is written here.
+// To the host: chrome.webview.postMessage({cmd, ...}).
+// From it: {type: 'state' | 'tab' | 'log' | 'exporting' | 'exported', ...}.
+//
+// The page: a painted scene, the stage lower left (wordmark, verdict, one figure line, actions, one line under them)
+// and drawers from the right. Each drawer is a spec registered with LarpSlop.drawer(id, spec) (see "drawers" below);
+// the PC check, Settings and the Log are all this file's.
+(function () {
+  'use strict';
+
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.prototype.slice.call((r || document).querySelectorAll(s));
+  const webview = window.chrome && window.chrome.webview;
+  let preview = null;            // the stand-in host (preview.js), when there is no larpslop.exe
+  let S = null;                  // the last state
+  const app = $('#app');
+  const stage = $('#stage');
+
+  function send(cmd, data) {
+    const msg = Object.assign({ cmd: cmd }, data || {});
+    if (webview) webview.postMessage(msg);
+    else if (preview) preview(msg);
+  }
+
+  // ================================================================ words: numbers, times, names
+
+  const nf = new Intl.NumberFormat('en-US');
+  const n = (x) => (x == null || isNaN(x) ? '' : nf.format(x));
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const SEP = '<span class="sep">·</span>';
+  function joinAnd(list) {
+    if (list.length < 2) return list.join('');
+    return list.slice(0, -1).join(', ') + ' and ' + list[list.length - 1];
+  }
+  function plural(x, one, many) { return n(x) + ' ' + (x === 1 ? one : many); }
+  // a length of time in a few words: 40 s, 12 min, 1 h 5 min
+  function mins(s) {
+    if (s == null || isNaN(s)) return '';
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return s + ' s';
+    const m = Math.round(s / 60);
+    return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+  }
+  // a running clock: 4:07, 1:02:09
+  function clockText(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    const two = (x) => (x < 10 ? '0' : '') + x;
+    return h ? h + ':' + two(m) + ':' + two(r) : m + ':' + two(r);
+  }
+  function hhmm(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? '' : d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  }
+  function since(iso) { const t = Date.parse(iso); return isNaN(t) ? 0 : Math.max(0, (Date.now() - t) / 1000); }
+  function gbText(gb) { return gb == null ? '' : gb >= 1000 ? (gb / 1000).toFixed(1) + ' TB' : Math.round(gb) + ' GB'; }
+  function sizeText(bytes) {
+    if (bytes == null) return '';
+    if (bytes < 1048576) return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+    return (bytes / 1048576).toFixed(1) + ' MB';
+  }
+  // the names Windows gives, the way people say them
+  function cleanName(s) {
+    return String(s || '').replace(/\((R|TM|tm|r)\)/g, '').replace(/\s+CPU\b/, '').replace(/\s*@.*$/, '')
+      .replace(/\s+\d+-Core Processor/i, '').replace(/\s+with Radeon.*$/i, '').replace(/\s+Processor$/i, '').replace(/\s+/g, ' ').trim();
+  }
+  const noMaker = (s) => cleanName(s).replace(/^(AMD|NVIDIA|Intel)\s+/i, '');
+  function osName(r) {
+    const m = /^(Windows (?:10|11))\b/.exec(r.product || '');
+    const base = m ? m[1] : r.product || 'Windows';
+    return r.displayVersion ? base + ' ' + r.displayVersion : base;
+  }
+
+  // ================================================================ icons (own drawings, 24 grid, stroked)
+
+  const ICON = {
+    play: '<path d="M8.2 5.4v13.2a.9.9 0 0 0 1.37.77l10.3-6.6a.9.9 0 0 0 0-1.53L9.57 4.63A.9.9 0 0 0 8.2 5.4z" fill="currentColor" stroke="none"/>',
+    folder: '<path d="M3.5 7.2c0-.9.7-1.7 1.6-1.7h4l2.1 2.2h7.7c.9 0 1.6.7 1.6 1.6v7.9c0 .9-.7 1.6-1.6 1.6H5.1c-.9 0-1.6-.7-1.6-1.6z"/>',
+    check: '<path d="M5 12.6l4.4 4.4L19 7.4"/>',
+    x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+    chevR: '<path d="M9.5 6.5l5.5 5.5-5.5 5.5"/>',
+    chevD: '<path d="M6.5 9.5l5.5 5.5 5.5-5.5"/>',
+    sliders: '<path d="M4 7.5h9M17.5 7.5H20M4 16.5h3.5M12 16.5h8"/><circle cx="15.2" cy="7.5" r="2.2"/><circle cx="9.7" cy="16.5" r="2.2"/>',
+    log: '<rect x="4.5" y="3.5" width="15" height="17" rx="2"/><path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4"/>',
+    refresh: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.8 4.6v4.6h-4.6"/>',
+    lock: '<rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>',
+    disc: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.3"/>',
+    monitor: '<rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20h6M12 16.5V20"/>',
+    pad: '<path d="M7.6 7.5h8.8a4.6 4.6 0 0 1 4.5 5.4l-.5 2.7a2.7 2.7 0 0 1-4.7 1.3L14 15h-4l-1.7 1.9a2.7 2.7 0 0 1-4.7-1.3l-.5-2.7a4.6 4.6 0 0 1 4.5-5.4z"/><path d="M8.5 10.3v3M7 11.8h3"/><circle cx="15.6" cy="11.3" r=".6" fill="currentColor"/><circle cx="17" cy="12.8" r=".6" fill="currentColor"/>',
+    stack: '<ellipse cx="12" cy="6.2" rx="7" ry="2.7"/><path d="M5 6.2v5.6c0 1.5 3.1 2.7 7 2.7s7-1.2 7-2.7V6.2"/><path d="M5 11.8v5.9c0 1.5 3.1 2.7 7 2.7s7-1.2 7-2.7v-5.9"/>',
+    code: '<path d="M9 7.5L4.5 12 9 16.5M15 7.5l4.5 4.5-4.5 4.5"/>',
+    info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.2"/><path d="M12 7.9v.1" stroke-width="2.4"/>',
+    minus: '<path d="M6.5 12h11"/>',
+    bang: '<path d="M12 6.5v7"/><path d="M12 17.4v.1" stroke-width="2.6"/>',
+    spin: '<path d="M12 3.5a8.5 8.5 0 1 1-8.5 8.5"/>',
+    stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
+    down: '<path d="M12 4.5v10.5M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/>',
+    out: '<path d="M13.5 5.5h5v5M18.5 5.5l-7.5 7.5"/><path d="M16.5 13.5v4a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5V9.5A1.5 1.5 0 0 1 7 8h4"/>',
+    plus: '<path d="M12 6.5v11M6.5 12h11"/>',
+    chevU: '<path d="M6.5 14.5l5.5-5.5 5.5 5.5"/>',
+    search: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l4.5 4.5"/>',
+    copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.2a1.7 1.7 0 0 0-1.7-1.7H6.2a1.7 1.7 0 0 0-1.7 1.7v7.6a1.7 1.7 0 0 0 1.7 1.7h2.3"/>',
+    // the PC check's parts, one glyph each (card memory has none: it belongs to the card)
+    gpu: '<path d="M3 4.5v15"/><rect x="5.6" y="6.3" width="15.4" height="10.4" rx="1.8"/><circle cx="14.6" cy="11.5" r="2.9"/><path d="M8.6 9.4v4.2"/><path d="M8.4 16.7v2.6h6v-2.6"/>',
+    cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><rect x="9.7" y="9.7" width="4.6" height="4.6" rx=".8"/><path d="M9.8 3.6v2.9M14.2 3.6v2.9M9.8 17.5v2.9M14.2 17.5v2.9M3.6 9.8h2.9M3.6 14.2h2.9M17.5 9.8h2.9M17.5 14.2h2.9"/>',
+    ram: '<rect x="2.8" y="6.6" width="18.4" height="9" rx="1.6"/><path d="M6.8 9.6v3M10.3 9.6v3M13.7 9.6v3M17.2 9.6v3"/><path d="M5.6 15.6v2.8M8.6 15.6v2.8M15.4 15.6v2.8M18.4 15.6v2.8"/>',
+    win: '<rect x="3.2" y="4.6" width="17.6" height="14.8" rx="2.4"/><path d="M3.2 8.9h17.6"/><path d="M6.3 6.75h.01M8.7 6.75h.01" stroke-width="2.2"/>',
+    drive: '<rect x="3.2" y="6.4" width="17.6" height="11.2" rx="2.4"/><path d="M3.2 12.6h17.6"/><path d="M16.8 15.1h.01" stroke-width="2.4"/>',
+    pkg: '<path d="M12 3.6l7.6 4.1v8.6L12 20.4l-7.6-4.1V7.7z"/><path d="M4.6 7.8L12 11.9l7.4-4.1M12 11.9v8.4"/>',
+    bus: '<path d="M4 8.8h14.4M15.6 5.9l2.9 2.9-2.9 2.9"/><path d="M20 15.2H5.6M8.4 12.3l-2.9 2.9 2.9 2.9"/>',
+    page: '<path d="M6.5 3.6h7.4l3.6 3.6v13.2h-11z"/><path d="M13.6 3.6v3.9h3.9"/><path d="M9.2 12.2h5.6M9.2 15.6h5.6"/>',
+    shield: '<path d="M12 3.6l6.8 2.7v5.2c0 4.2-2.8 7.4-6.8 8.9-4-1.5-6.8-4.7-6.8-8.9V6.3z"/>',
+    ext: '<path d="M8.4 15.6l7.2-7.2M9.8 8.4h5.8v5.8"/>',
+  };
+  function icon(name, cls) {
+    return '<svg class="ic ' + (cls || '') + '" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + ICON[name] + '</svg>';
+  }
+  // the mark: a cream square that drips (build-launcher.ps1 draws the same for the exe's icon)
+  const MARK = '<svg viewBox="0 0 32 32" aria-hidden="true">' +
+    '<defs><linearGradient id="mk-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffc58f"/><stop offset="1" stop-color="#ff5c9a"/></linearGradient>' +
+    '<clipPath id="mk-c"><rect x="3" y="3" width="26" height="26" rx="8"/></clipPath></defs>' +
+    '<g clip-path="url(#mk-c)"><rect x="0" y="0" width="32" height="12.5" fill="url(#mk-g)"/>' +
+    '<rect x="9" y="8" width="5" height="14.5" rx="2.5" fill="url(#mk-g)"/><rect x="19" y="8" width="4.2" height="9" rx="2.1" fill="url(#mk-g)"/></g>' +
+    '<rect x="3" y="3" width="26" height="26" rx="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+
+  // ================================================================ the PC check, in words
+
+  // the tested PC and what larp measured on it (Compat.Reference); the host's state.compat.reference wins when it is there
+  const REF = { card: 'AMD Radeon RX 7900 XTX', cpu: 'AMD Ryzen 7 7800X3D', ram: 32, firstStartMin: 15, driveMin: 2, driveFps: 30, driveDrawsMax: 9700,
+                spinCap: 60, spinMs: 24.4, spinFps: 41 };
+  const PART = { gpu: 'graphics card', cpu: 'processor', vram: 'card memory', ram: 'memory', os: 'Windows version', vcrt: 'Visual C++ runtime',
+                 disk: 'free space', files: 'larp’s files', game: 'copy of the game', commit: 'page file', sac: 'Smart App Control' };
+  const TRY_WORD = { gpu: 'card', cpu: 'processor', os: 'Windows version' };
+  const HARD = ['gpu', 'cpu', 'ram', 'os'];                        // a fail here needs other hardware (or Windows)
+
+  function rowsOf(c) { const R = {}; ((c && c.rows) || []).forEach((r) => { R[r.id] = r; }); return R; }
+  const untried = (r) => !!r && r.status === 'ok' && (r.id === 'gpu' || r.id === 'cpu' || r.id === 'os');
+  const avxOff = (r) => { const m = (r && r.missing) || []; return m.length === 1 && m[0] === 'OS-AVX'; };
+  const vendorOf = (r) => (r && r.vendorId === '0x10de' ? 'NVIDIA' : r && r.vendorId === '0x8086' ? 'Intel' : '');
+
+  // what a processor lacks, by its most known name
+  const lacksName = (r) => { const m = ((r && r.missing) || []).filter((x) => x !== 'OS-AVX'); return m.indexOf('AVX2') >= 0 ? 'AVX2' : m[0] || 'instructions'; };
+
+  // the home line's tail for a part that falls short: "<part> <state>", like every other tail
+  function warnShort(r) {
+    switch (r.reason) {
+      case 'vram-mid': case 'vram-low': return 'only ' + r.gb + ' GB of card memory';
+      case 'ram-mid': case 'ram-low': return 'only ' + r.gb + ' GB of memory';
+      case 'few-threads': return 'only ' + r.threads + ' threads';
+      case 'no-v3': return avxOff(r) ? 'AVX off in Windows' : 'processor lacks ' + lacksName(r);
+      case 'rdna2-hang': case 'rdna4-crash': return 'a known card problem';
+      case 'no-rt11': return 'no ray tracing tier 1.1';
+      case 'disk-low': return 'only ' + gbText(r.freeGb) + ' free';
+      case 'pagefile-small': return 'small page file';
+      case 'sac-on': return 'Smart App Control on';
+      case 'no-media': return 'no Media Feature Pack';
+      case 'wave-other': return 'untried kind of card';
+      case 'no-barriers': return 'enhanced barriers not reported';
+      default: return PART[r.id] || r.id;
+    }
+  }
+  function warnLong(r) {
+    switch (r.reason) {
+      case 'vram-mid': case 'vram-low': return 'its ' + r.gb + ' GB of card memory';
+      case 'ram-mid': case 'ram-low': return 'its ' + r.gb + ' GB of memory';
+      case 'few-threads': return 'the processor’s ' + r.threads + ' threads';
+      case 'no-v3': return avxOff(r) ? 'AVX being off in Windows' : 'the processor’s missing ' + lacksName(r);
+      case 'rdna2-hang': case 'rdna4-crash': return 'a known problem of these cards';
+      case 'no-rt11': return 'the missing ray tracing tier 1.1';
+      case 'disk-low': return 'the free space';
+      case 'pagefile-small': return 'the small page file';
+      case 'sac-on': return 'Smart App Control';
+      case 'no-media': return 'the missing Media Feature Pack';
+      case 'wave-other': return 'this kind of graphics card';
+      case 'no-barriers': return 'the enhanced barriers Windows doesn’t report';
+      default: return 'the ' + (PART[r.id] || r.id);
+    }
+  }
+
+  // The verdict: {k, cls, word, reason (the home line's tail), title and say (the drawer's), again (a check runs)}.
+  function judge(c) {
+    const R = rowsOf(c);
+    const checking = !c || c.state === 'checking';
+    if (!c || !c.verdict) {
+      if (checking) return { k: 'checking', cls: 'is-wait', word: 'Checking your PC…', R: R };
+      return { k: 'none', cls: 'is-none', word: 'Not checked', reason: 'couldn’t read this PC', title: 'Couldn’t check this PC', say: 'You can still try Play.', R: R };
+    }
+    const rows = c.rows || [];
+    const v = { k: c.verdict, R: R, again: checking };
+    if (c.verdict === 'tested') {
+      return Object.assign(v, { cls: 'is-ok', word: 'Tested', reason: 'same card and processor', say: 'Same graphics card and processor as the PC it was tested on.' });
+    }
+    if (c.verdict === 'cant') {
+      const fails = rows.filter((r) => r.status === 'fail');
+      const hard = fails.filter((r) => HARD.indexOf(r.id) >= 0);
+      v.fails = fails;
+      v.cls = 'is-bad';
+      if (hard.length) {
+        v.word = 'Can’t run';
+        v.reason = hardShort(hard);
+        v.say = hardSay(hard);
+      } else {
+        v.fixable = true;
+        v.word = 'Can’t run yet';
+        v.reason = fails.length === 1 ? '1 thing to fix' : fails.length + ' things to fix';
+        v.say = fails.length === 1 ? 'Fix the thing below, then check again.' : 'Fix the ' + fails.length + ' things below, then check again.';
+      }
+      return v;
+    }
+    // The card or the processor couldn't be read (the host then says "should"): no verdict worth the name. It never
+    // blocks Play.
+    const lost = ['gpu', 'cpu'].filter((id) => !R[id] || R[id].status === 'unknown');
+    if (lost.length) {
+      return Object.assign(v, { k: 'none', cls: 'is-none', word: 'Not checked', reason: 'couldn’t read the ' + lost.map((id) => TRY_WORD[id]).join(' or '),
+        title: lost.length > 1 ? 'Couldn’t check this PC' : 'Couldn’t check the ' + PART[lost[0]], say: 'You can still try Play.' });
+    }
+    // should: say what is untried; else what falls short; else what could not be checked
+    v.cls = 'is-warn';
+    v.word = 'Should run';
+    const tried = rows.filter(untried);
+    const warns = rows.filter((r) => r.status === 'warn');
+    const unknown = rows.filter((r) => r.status === 'unknown' && !(r.id === 'vram' && R.gpu && R.gpu.status !== 'ok' && R.gpu.status !== 'tested'));
+    if (tried.length) {
+      const w = tried.map((r) => TRY_WORD[r.id]);
+      v.say = 'It has everything the game needs, but this ' + joinAnd(w) + (tried.length > 1 ? ' haven’t' : ' hasn’t') + ' been tried yet.';
+      v.reason = joinAnd(w) + ' untested';
+    } else if (warns.length) {
+      v.say = 'It has everything the game needs, but ' + warnLong(warns[0]) + ' may hold it back.';
+      v.reason = warnShort(warns[0]);
+    } else if (unknown.length) {
+      const w = unknown.map((r) => PART[r.id] || r.id);
+      v.say = 'It should run, but the ' + joinAnd(w) + ' couldn’t be checked.';
+      v.reason = unknown.length === 1 ? w[0] + ' not checked' : 'some parts not checked';
+    } else {
+      v.say = 'It has everything the game needs.';
+      v.reason = 'everything it needs';
+    }
+    return v;
+  }
+
+  // can't run, the home line's tail: "card and processor too old", "too little memory"; more than two kinds: the parts
+  function hardShort(hard) {
+    const old = [], other = [];
+    hard.forEach((r) => {
+      if (r.id === 'gpu') { if (r.reason === 'no-card') other.push('no usable card'); else old.push('card'); }
+      else if (r.id === 'cpu') other.push(avxOff(r) ? 'AVX off in Windows' : 'processor lacks AVX2');
+      else if (r.id === 'ram') other.push('too little memory');
+      else if (r.id === 'os') { if (r.reason === 'os-32bit') other.push('32-bit Windows'); else old.push('Windows'); }
+    });
+    const list = (old.length ? [joinAnd(old) + ' too old'] : []).concat(other);
+    if (list.length <= 2) return list.join(', ');
+    const SAY = { gpu: 'card', cpu: 'processor', ram: 'memory', os: 'Windows' };
+    return joinAnd(hard.map((r) => SAY[r.id])) + ' fall short';
+  }
+
+  // a processor that fails: the game's code uses AVX and AVX2 throughout
+  const cpuSay = (c) => (avxOff(c) ? 'Windows has AVX turned off, and the game needs it.' : 'The processor lacks AVX2, which the game needs.');
+  function hardSay(hard) {
+    const has = (id) => hard.filter((r) => r.id === id)[0];
+    const g = has('gpu'), c = has('cpu'), m = has('ram'), o = has('os');
+    const out = [];
+    if (g && g.reason === 'no-card') out.push('No graphics card the game can use was found.');
+    else if (g) out.push('The graphics card is too old for the game.');
+    if (c) out.push(cpuSay(c));
+    if (m) out.push('This PC has too little memory.');
+    if (o) out.push(o.reason === 'os-32bit' ? 'The game needs 64-bit Windows.' : 'This Windows is too old for the game.');
+    return out.slice(0, 2).join(' ');
+  }
+
+  // the free space the disk row means: the cache folder's drive alone when that one is too full (freeGb adds both
+  // drives when the caches are on two)
+  function freeOf(r) { return r.reason === 'disk-full' && r.cacheFreeGb != null ? r.cacheFreeGb : r.freeGb; }
+  // the reasons that stop the game; on a part that can't run, the only notes it keeps
+  const FAIL = { 'no-card': 1, 'no-avx2': 1, 'no-sm66': 1, 'no-tier3': 1, 'no-mesh': 1, 'no-waveops': 1, 'ram-tiny': 1, 'os-old': 1, 'os-32bit': 1,
+                 'vcrt-missing': 1, 'disk-full': 1, 'larp-missing': 1, 'files-missing': 1, 'game-missing': 1, 'game-version': 1, 'game-dlls': 1 };
+  // the reasons that say a part works by the rules but is not the tested one
+  const UNTRIED = { 'intel-emulated': 1, 'vendor-other': 1, 'rdna-untested': 1, 'wave32': 1, 'wave-other': 1, 'win10-untested': 1 };
+  // a card, processor or Windows not tried yet, also when it falls short as well (its row then shows the worse status)
+  const notTried = (r) => !!r && (r.status === 'ok' || r.status === 'warn') && (r.id === 'gpu' || r.id === 'cpu' || r.id === 'os') &&
+    (r.status === 'ok' || (r.reasons || []).some((x) => UNTRIED[x]) || (r.id === 'cpu' && !/7800X3D/i.test(r.name || '')));
+  // the warnings that cost speed (the others may get in the game's way)
+  const SLOW = { 'vram-mid': 1, 'vram-low': 1, 'ram-mid': 1, 'ram-low': 1, 'few-threads': 1 };
+
+  // ---------------------------------------------------------------- "Your PC": the parts, in words
+
+  // The parts in one fixed order (a status never moves a row): [row id, part glyph, label]. Card memory has no glyph:
+  // it belongs to the card (its size beside the name, or a sub-row under it when it falls short). Then the rows the
+  // host adds, each only when it has something to say.
+  const PARTS = [
+    ['gpu', 'gpu', 'Graphics card'], ['vram', null, 'Card memory'], ['cpu', 'cpu', 'Processor'], ['ram', 'ram', 'Memory'],
+    ['os', 'win', 'Windows'], ['disk', 'drive', 'Free space'],
+    ['vcrt', 'pkg', 'Runtime'], ['files', 'folder', 'larp’s files'], ['commit', 'page', 'Page file'], ['sac', 'shield', 'Smart App Control'],
+    ['game', 'disc', 'Your copy'],
+  ];
+  const MAIN = { gpu: 1, vram: 1, cpu: 1, ram: 1, os: 1, disk: 1 };
+
+  // a row's status on the page: tested, ok (fine), new (works by the rules, not tried yet), warn, bad, unk
+  function stOf(r) {
+    switch (r.status) {
+      case 'fail': return 'bad';
+      case 'warn': return 'warn';
+      case 'unknown': return 'unk';
+      case 'tested': return 'tested';
+      default: return r.id === 'gpu' || r.id === 'cpu' || r.id === 'os' ? 'new' : 'ok';
+    }
+  }
+
+  // the status word beside the glyph (none for a fine part: the glyph says it)
+  function tagOf(r, st) {
+    if (st === 'new') return 'Not tried yet';
+    if (st === 'unk') return 'Couldn’t check';
+    if (st === 'bad') {
+      switch (r.reason) {
+        case 'no-card': return 'Not usable';
+        case 'no-avx2': return avxOff(r) ? 'AVX off' : 'Lacks AVX2';
+        case 'ram-tiny': return 'Too little';
+        case 'os-32bit': return '32-bit';
+        case 'vcrt-missing': case 'larp-missing': case 'files-missing': return 'Missing';
+        case 'disk-full': return 'Full';
+        case 'game-missing': return 'Not found';
+        case 'game-dlls': return 'Incomplete';
+        case 'game-version': return 'Other version';
+        default: return 'Too old';
+      }
+    }
+    if (st === 'warn') {
+      switch (r.reason) {
+        case 'no-v3': return avxOff(r) ? 'AVX off' : 'Lacks ' + lacksName(r);
+        case 'rdna2-hang': case 'rdna4-crash': return 'Known problem';
+        case 'no-rt11': return 'No ray tracing';
+        case 'pagefile-small': return 'Small';
+        case 'sac-on': return 'May block it';
+        case 'no-media': return 'Missing';
+        case 'few-threads': return 'Few threads';
+        case 'wave-other': return 'Missing effects';
+        case 'no-barriers': return 'May not start';
+        case 'vram-mid': case 'vram-low': case 'ram-mid': case 'ram-low': case 'disk-low': return 'Low';
+        default: return 'Falls short';
+      }
+    }
+    return '';
+  }
+
+  // the cache folder's drive letter, when the free space is that one drive's
+  function driveOf(r, s) {
+    const m = /^([A-Za-z]):/.exec((s.paths && s.paths.cache) || '');
+    return m && (r.sameDrive === true || r.localFreeGb == null || r.reason === 'disk-full') ? m[1].toUpperCase() + ':' : '';
+  }
+
+  // what this PC has, in the value column
+  function valueOf(id, r, s) {
+    switch (id) {
+      case 'gpu': return r.name ? cleanName(r.name) : r.status === 'fail' ? 'None found' : '';
+      case 'cpu': return cleanName(r.name).replace(/^\d+(?:st|nd|rd|th) Gen\s+/i, '');      // (13th Gen Intel Core i5: Intel Core i5)
+      case 'vram': case 'ram': return r.gb != null ? r.gb + ' GB' : '';
+      case 'os': return r.product || r.displayVersion ? osName(r) : '';
+      case 'disk': { const f = freeOf(r), d = driveOf(r, s); return f != null ? gbText(f) + (d ? ' on ' + d : '') : ''; }
+      case 'vcrt': return 'Microsoft Visual C++';
+      case 'files': return r.reason === 'larp-missing' ? 'larp.exe' : joinAnd(r.missing || []);
+      case 'commit': return 'Fixed size';
+      case 'sac': return 'On';
+      case 'game': { const g = s.game || {}; return g.version ? 'Version ' + g.version : g.dir ? String(g.dir).split(/[\\/]/).filter(Boolean).pop() : ''; }
+      default: return '';
+    }
+  }
+  // the short form on the shared line of fine parts
+  function fineOf(id, r, s) {
+    if (id === 'ram') return r.gb + ' GB memory';
+    if (id === 'disk') { const d = driveOf(r, s); return gbText(freeOf(r)) + ' free' + (d ? ' on ' + d : ''); }
+    return valueOf(id, r, s);
+  }
+
+  // One note per reason, in the player's words: a string (one line per fact when an array), {t, then} where `then`
+  // (what it means for play) is left out on a PC that can't run, or {t, act: [action, label, aria, glyph]} for a fix.
+  const DX12U_NEED = 'It needs a <span class="nw">DirectX 12 Ultimate</span> card: <span class="nw">Radeon RX 6000</span>, ' +
+    '<span class="nw">GeForce RTX 20</span>, <span class="nw">Intel Arc</span> or newer.';
+  function noteOf(reason, r, R) {
+    switch (reason) {
+      case 'rdna-untested': return 'It’s an AMD card like the tested one.';
+      case 'wave32': { const v = vendorOf(r); return 'On ' + (v ? v + ' cards' : 'this kind of card') + ' a few effects may be missing.'; }
+      case 'wave-other': return 'A few effects will likely be missing on this card.';
+      case 'rdna2-hang': return 'A GPU hang about 13 s into the world is reported on <span class="nw">RX 6800 XT</span> cards, not solved yet.';
+      case 'rdna4-crash': return ['A driver crash before the menu is reported on <span class="nw">RX 9000</span> cards.',
+        '<span class="nw">LARP_PIPELINE_WORKERS=1</span> in Settings, Advanced, Extra switches may avoid it.'];
+      case 'no-rt11': return 'It lacks DirectX ray tracing tier 1.1, so larp turns the game’s ray tracing off.';
+      case 'barriers-unknown': return 'Whether it has DirectX 12 enhanced barriers, which larp needs, can’t be read here: this Windows’ DirectX 12 is older than the one larp brings.';
+      case 'two-cards': return 'This PC also has ' + esc(joinAnd(r.others || [])) + '. larp uses the card Windows lists first; to choose it, add larp.exe in Windows’ Settings, System, Display, Graphics.';
+      case 'no-card': return [DX12U_NEED, 'Install or update the graphics driver first.'];
+      case 'no-sm66': case 'no-tier3': case 'no-mesh': case 'no-waveops':
+        // (on Windows before 2004 the card may be fine: Windows' own DirectX 12 answers the shader model here)
+        return r.oldWindows ? [DX12U_NEED, 'If the card is newer than that, update Windows and the graphics driver.'] : DX12U_NEED;
+      case 'no-barriers': return ['Windows’ own DirectX 12 says it lacks enhanced barriers, which larp needs. The newer DirectX 12 larp brings may still find them; if not, the game won’t start.', 'Updating the graphics driver may add them.'];
+      case 'intel-emulated': return 'A few of the game’s instructions are AMD-only and take a slower path on Intel.';
+      case 'vendor-other': return 'It’s neither AMD nor Intel.';
+      case 'few-threads': return { t: 'Has ' + r.threads + ' threads; the game was made for 14', then: ', so it may run slower.' };
+      case 'no-avx2':
+        if (avxOff(r)) return 'Windows has AVX turned off. The game’s code uses AVX and AVX2 throughout, so it stops at once.';
+        return 'It lacks AVX2, which the game’s code uses throughout: it stops at once. Every <span class="nw">Intel Core</span> from 4th gen on and every ' +
+          '<span class="nw">AMD Ryzen</span> has it.';
+      case 'no-v3': {
+        if (avxOff(r)) return 'Windows has AVX turned off. The processor the game was made for has it; if the game uses it, it stops at once.';
+        const names = ((r && r.missing) || []).filter((x) => x !== 'OS-AVX');
+        const say = names.indexOf('AVX2') >= 0 ? ['AVX2'] : names;
+        const it = say.length > 1 ? 'them' : 'it';
+        return 'It lacks ' + esc(joinAnd(say)) + ', which the processor the game was made for has; if the game uses ' + it + ', it stops at once. Every ' +
+          '<span class="nw">Intel Core</span> from 4th gen on and every <span class="nw">AMD Ryzen</span> has ' + it + '.';
+      }
+      case 'vram-mid': return { t: 'Less than the tested card’s 24 GB. How much the game needs isn’t measured', then: ', so it may stutter.' };
+      case 'vram-low': return { t: 'Well under the tested card’s 24 GB. How much the game needs isn’t measured', then: ', so it may stutter.' };
+      case 'ram-mid': return { t: 'A little under the tested PC’s 32 GB.', then: ' It may stutter.' };
+      case 'ram-low': return { t: 'Well under the tested PC’s 32 GB.', then: ' It may stutter, or run out of memory.' };
+      case 'ram-tiny': return 'The game is made for 13.5 GB of memory, more than this PC has.';
+      case 'win10-untested': return 'Tested on Windows 11 only.';
+      case 'no-media': return 'The Media Feature Pack is missing, and the game plays its videos with it: it may stop there. Add it in Settings, Apps, Optional features.';
+      case 'os-old': return 'The game needs Windows 10 version 1909 or newer.';
+      case 'os-32bit': return 'The game needs 64-bit Windows.';
+      case 'vcrt-missing': return { t: 'The game can’t start without it.', act: ['vcredist', 'Get it', 'Get the Visual C++ runtime from Microsoft (opens the browser)', 'ext'] };
+      case 'disk-low': return { t: 'larp keeps what the game streams in the cache folder, up to 256 GB, so it grows as you play. Free some space.', act: ['pickCache', 'Use another drive'] };
+      case 'disk-full': return { t: 'On the tested PC the first start left about 12 GB in the cache folder. Free some space.', act: ['pickCache', 'Use another drive'] };
+      case 'larp-missing': return 'larp.exe isn’t next to LARPSLOP. Unpack the whole zip again.';
+      case 'files-missing': return ['larp.exe needs these beside it: ' + esc(joinAnd(r.missing || [])) + '.', 'Unpack the whole zip again.'];
+      case 'pagefile-small': return 'The game takes a lot of memory, page file included. Let Windows manage the page file size.';
+      case 'sac-on': return 'It may block the game, which isn’t signed. Not tried yet.';
+      case 'game-missing': return { t: 'Choose the folder again.', act: ['pickGame', 'Choose folder'] };
+      case 'game-dlls': return 'Some of the game’s files are missing. Copy the whole folder again.';
+      case 'game-version': return 'This copy is a different version from the one LARPSLOP runs.';
+      default: return null;
+    }
+  }
+
+  // "Your PC" for the drawer: {rows, fine}. rows: {id, ic, k, v, x, st, tag, sub, lines[], act}; fine: the short forms
+  // of the parts with nothing to say. The card and the processor always get a row (the verdict is about them); the
+  // other parts only when they are not fine. `cant`: the PC can't run it whatever is fixed (no consequences, no fixes).
+  function pcRows(s, cant) {
+    const R = rowsOf(s.compat), g = R.gpu, vr = R.vram;
+    // card memory: its own row when it falls short, unless the card itself blocks the game (a new card brings its own)
+    const vramRow = !!(vr && vr.status === 'warn' && !(g && g.status === 'fail'));
+    const rows = [], fine = [];
+    PARTS.forEach((P) => {
+      const id = P[0], r = R[id];
+      if (!r || (id === 'vram' && !vramRow)) return;
+      const st = stOf(r);
+      if ((st === 'ok' || st === 'tested') && id !== 'gpu' && id !== 'cpu') {
+        if (MAIN[id] && fineOf(id, r, s)) fine.push(fineOf(id, r, s));
+        return;
+      }
+      const row = { id: id, ic: P[1], k: P[2], v: valueOf(id, r, s), st: st, tag: tagOf(r, st), sub: id === 'vram', lines: [], act: null };
+      if (id === 'gpu' && !vramRow && vr && vr.gb != null) row.x = vr.gb + ' GB';
+      const seen = {};
+      (r.reasons || []).forEach((rs) => {
+        // a part that stops the game says only why (not "may run slower" too), and which card larp takes
+        if (st === 'bad' && !FAIL[rs] && rs !== 'two-cards') return;
+        const t = noteOf(rs, r, R);
+        if (!t) return;
+        let lines;
+        if (typeof t === 'string') lines = [t];
+        else if (Array.isArray(t)) lines = t;
+        else {
+          // the consequence goes on a PC that can't run: nothing to expect of it
+          lines = [t.then ? (cant ? (/[.!?]$/.test(t.t) ? t.t : t.t + '.') : t.t + t.then) : t.t];
+          if (t.act && !cant && !row.act) row.act = t.act;
+        }
+        lines.forEach((l) => { if (!seen[l]) { seen[l] = 1; row.lines.push(l); } });
+      });
+      // an AMD processor of another model: nothing to warn of, but it is not the tested one
+      if (id === 'cpu' && st === 'new' && !(r.reasons || []).length) row.lines.push('It’s an AMD processor like the tested one.');
+      rows.push(row);
+    });
+    return { rows: rows, fine: fine };
+  }
+
+  // can't run, on the home screen: "<part> · <why>", the fix as a button where there is one
+  function blockers(v) {
+    return (v.fails || []).map((r) => {
+      switch (r.id) {
+        case 'gpu': return { name: noMaker(r.name) || 'Graphics card', why: r.reason === 'no-card' ? (r.name ? 'no DirectX 12' : 'none found') : 'too old' };
+        case 'ram': return { name: r.gb + ' GB of memory', why: 'too little' };
+        case 'os': return { name: osName(r), why: r.reason === 'os-32bit' ? 'needs 64-bit' : 'too old' };
+        case 'vcrt': return { name: 'Visual C++ runtime', why: 'missing', act: ['vcredist', 'Get it'] };
+        case 'disk': return { name: gbText(freeOf(r)) + ' free', why: 'too little room', act: ['pickCache', 'Use another drive'] };
+        case 'files': return { name: 'larp’s files', why: 'missing' };
+        case 'game': return { name: 'Your copy', why: r.reason === 'game-version' ? 'a different version' : r.reason === 'game-dlls' ? 'files missing' : 'not found',
+                              act: r.reason === 'game-missing' ? ['pickGame', 'Choose folder'] : null };
+        default: return { name: PART[r.id] || r.id, why: 'a problem' };
+      }
+    });
+  }
+
+  // ================================================================ sessions, in words
+
+  // the last game session: the one that just ended, else the newest in the list
+  function lastGame(s) {
+    const x = s.lastSession;
+    if (x && /^(closed|stopped|crashed|failed|unknown)$/.test(x.how || '')) return x;
+    const list = (s.sessions || []).filter((y) => y.kind === 'game' && y.how !== 'running');
+    return list[0] || null;
+  }
+  const fps = (x) => Math.round(x);
+
+  const CAUSE = {
+    'cpu': 'This processor lacks instructions the game needs.',
+    'vcrt': 'A part the game needs is missing, most likely the Visual C++ runtime.',
+    'os': 'This Windows, or its Visual C++ runtime, is too old for the game.',
+    'gpu-removed': 'The graphics card stopped responding to the game.',
+    'commit': 'Windows ran out of memory. Let Windows manage the page file size.',
+    'version': 'This copy is a different version from the one LARPSLOP runs.',
+    'files': 'larp.exe couldn’t read its shader-replace folder. Unpack the whole zip again.',
+    'driver': 'The graphics driver crashed. Updating it may help.',
+    'title': 'The game’s own code crashed. Export the log and send it.',
+    'self': 'larp.exe hit a bug. Export the log and send it.',
+    'panic': 'larp.exe stopped on a bug of its own. Export the log and send it.',
+    'abort': 'larp.exe stopped on an internal error. Export the log and send it.',
+    'oldgpu': 'The graphics card or its driver lacks DirectX 12 enhanced barriers, which larp needs. Updating the driver may help.',
+    'nodevice': 'No DirectX 12 device could be made. The D3D12 folder beside larp.exe may be missing, or the card or its driver too old.',
+    'nomesh': 'The graphics card can’t draw parts of the game (no mesh shaders at shader model 6.6).',
+  };
+  const REMOVED = { '0x887A0006': 'the card hung', '0x887A0007': 'the card was reset', '0x887A0020': 'a driver error', '0x887A0005': 'the card was removed' };
+  // Windows' exit codes, 101 for a panic in larp.exe, 3 for its host abort
+  const CODES = {
+    '0xC0000005': 'an access violation', '0xC00000FD': 'a stack overflow', '0xC0000409': 'a failed security check', '0x80000003': 'a breakpoint',
+    '0xC000001D': 'an illegal instruction', '0xC0000374': 'heap corruption', '0xE06D7363': 'an unhandled C++ exception', '101': 'a panic in larp.exe', '3': 'an abort',
+  };
+  const codeText = (code) => 'code ' + code + (CODES[code] ? ', ' + CODES[code] : '');
+
+  // a session that just ended badly (this launcher's run), until Play is pressed again
+  let endedSeen = '';
+  function trouble(s) {
+    const x = s.lastSession;
+    if (!x || !x.at || x.at === endedSeen || s.busy) return null;
+    return /^(crashed|failed|norelease|nofiles|larptree)$/.test(x.how || '') ? x : null;
+  }
+  function troubleWords(x) {
+    const c = x.cause, det = [];
+    let say;
+    if (x.how === 'norelease') say = 'larp.exe isn’t next to LARPSLOP. Unpack the whole zip again.';
+    else if (x.how === 'nofiles') {
+      say = 'Files larp.exe needs aren’t next to it.';
+      det.push('Missing: ' + joinAnd(x.missing || []), 'Unpack the whole zip again.');
+    } else if (x.how === 'larptree') {
+      say = 'The cache folder is inside larp’s source folder, where larp.exe writes nothing.';
+      det.push('Choose another in Settings, Game.');
+    } else if (x.how === 'failed') { say = 'The game didn’t start.'; det.push(x.log ? 'The log says why.' : String(x.text || '')); }
+    else if (c && c.id === 'error') say = 'larp.exe stopped: ' + String(c.line || 'an error').replace(/^\s*Error:\s*/i, '');
+    else if (c && CAUSE[c.id]) say = CAUSE[c.id];
+    else say = 'The game stopped with an error.';
+    if (x.how === 'crashed') {
+      if (x.seconds >= 10) det.push('After ' + mins(x.seconds));
+      if (c && c.id === 'gpu-removed' && c.reason) det.push(c.reason + (REMOVED[c.reason] ? ', ' + REMOVED[c.reason] : ''));
+      else if (c && c.module && c.id !== 'title') det.push('in ' + c.module);      // (the title's own module name means nothing)
+      else if (!c && x.code) det.push(codeText(x.code));
+    }
+    return { say: say, det: det, clamp: !!(c && c.id === 'error') };
+  }
+
+  // ================================================================ the stage
+
+  // A slot's HTML is replaced only when it changed; the focus stays on the same control (by data-key or data-act).
+  function patch(el, html) {
+    if (el.__html === html) return false;
+    const a = document.activeElement;
+    const had = a && a !== document.body && el.contains(a);
+    const key = had ? a.getAttribute('data-key') || a.getAttribute('data-act') : null;
+    el.innerHTML = html;
+    el.__html = html;
+    if (had) {
+      const f = (key && (el.querySelector('[data-key="' + key + '"]') || el.querySelector('[data-act="' + key + '"]'))) ||
+                el.querySelector('button:not([disabled]), [tabindex="0"]');
+      if (f) f.focus({ preventScroll: true });
+    }
+    return true;
+  }
+
+  function verdictHTML(v) {
+    if (v.k === 'checking') {
+      return '<button class="verdict is-none" type="button" data-act="drawer" data-drawer="pc" data-key="verdict" aria-label="Checking your PC. Open PC check">' +
+        icon('spin', 'spin') + '<b>Checking your PC…</b></button>';
+    }
+    const lead = v.again ? icon('spin', 'spin') : '<span class="dot"></span>';
+    return '<button class="verdict ' + v.cls + '" type="button" data-act="drawer" data-drawer="pc" data-key="verdict" aria-label="' +
+      esc(v.word + ', ' + v.reason + '. Open PC check') + '">' + lead + '<b>' + esc(v.word) + '</b><span class="tail">' + SEP + esc(v.reason) + '</span>' +
+      icon('chevR', 'go') + '</button>';
+  }
+
+  function sessionLine(s) {
+    const x = lastGame(s);
+    // (larp's own figure on the tested PC: a 2-minute drive averaged 30 fps)
+    if (!x) return '<p class="figure"><span class="k">Tested PC</span><span class="n">30 fps</span> on average on a 2-minute drive</p>';
+    if (x.how === 'failed') return '<p class="figure"><span class="k">Last session</span>didn’t start</p>';
+    const parts = ['<span class="n">' + mins(x.seconds) + '</span>'];
+    if (x.stats) parts.push('<span class="n">' + fps(x.stats.fpsAvg) + ' fps</span> on average');
+    const end = { closed: 'closed normally', stopped: 'you stopped it', crashed: 'ended with an error', unknown: 'end not recorded' }[x.how];
+    if (end) parts.push(end);
+    return '<p class="figure"><span class="k">Last session</span>' + parts.join(SEP) + '</p>';
+  }
+
+  function cacheLine(s) {
+    const g = s.game || {}, c = s.caches || {};
+    // (the game copy's version, said as the copy's: LARPSLOP's own is in Settings, About)
+    const ver = 'Your copy' + (g.version ? ' <span class="n">' + esc(g.version) + '</span>' : '');
+    const t = c.kept ? '' : 'the first start compiles pipelines, about <span class="n">15 min</span>';
+    return '<p>' + ver + (t ? SEP + t : '') + '</p>';
+  }
+
+  // the first start's note, measured on the tested PC
+  const FIRST_NOTE = 'The first start compiles the game’s pipelines: about 15 minutes on the tested PC (Ryzen 7 7800X3D, Radeon RX 7900 XTX). Later starts take seconds.';
+
+  // the first start's one choice, kept until the folder is accepted
+  let wantShortcut = true;
+  function shortcutOpt() {
+    return '<label class="opt"><button class="tog sm" type="button" role="switch" data-act="shortcut-choice" aria-checked="' + wantShortcut + '"><i></i></button>Add a desktop shortcut</label>';
+  }
+
+  // what the game is doing on its way to its menu, in one line under the verdict
+  function compileLine(b) {
+    const N = (x) => '<span class="n">' + n(x) + '</span>';
+    const c = b.compile;
+    if (!c) return 'The game opens in its own window in a few seconds.';
+    return N(c.made) + ' of ' + N(c.of) + ' pipelines compiled' + SEP + 'kept for next time';
+  }
+
+  function slab(label, ic, act, why) {
+    const dis = why ? ' aria-disabled="true" aria-describedby="tip-play"' : '';
+    const tip = why ? '<span class="tip" role="tooltip" id="tip-play">' + esc(why) + '</span>' : '';
+    return '<button class="play" type="button" data-act="' + act + '"' + dis + '>' + icon(ic) + esc(label) + tip + '</button>';
+  }
+
+  function playWhy(s) {
+    if (!s.release) return 'larp.exe is missing';
+    if (s.busy && s.busy.stage === 'clearing') return 'Clearing the ' + s.busy.what;
+    return '';
+  }
+
+  // the bar, and Stop (the game runs from Play on)
+  function prepActions() {
+    const lab = '<span class="what">' + icon('spin', 'spin') + '<span data-m="what"></span></span><span class="num" data-m="num"></span>';
+    return '<div class="prep" id="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="lab">' + lab +
+      '</div><div class="sweep"></div><div class="lab ink" aria-hidden="true">' + lab + '</div></div>' +
+      '<button class="btn tall" type="button" data-act="stopGame">' + icon('stop') + 'Stop</button>';
+  }
+
+  function renderStage(s) {
+    const v = judge(s.compat);
+    const b = s.busy, st = b && b.stage;
+    const g = s.game || {};
+    const prep = st === 'starting' || st === 'compiling';
+    // (a batch the game compiles while it runs shows on the same bar)
+    const bar = prep || (st === 'running' && !!b.compile);
+    const t = trouble(s);
+    let figure, actions, below;
+
+    if (st === 'running') {
+      const copy = '<p>' + (g.version ? 'Your copy <span class="n">' + esc(g.version) + '</span>' + SEP : '') + 'started ' + hhmm(b.since) + '</p>';
+      if (b.compile) {
+        figure = '<p class="figure">' + compileLine(b) + '</p>';
+        actions = prepActions();
+        below = b.first ? '<p>' + esc(FIRST_NOTE) + '</p>' : copy;
+      } else {
+        figure = '<p class="figure">The game runs in its own window.</p>';
+        actions = '<div class="play is-on" role="status"><span class="live-dot" aria-hidden="true"></span>Playing' + SEP + '<span class="clock" data-clock="run">' +
+          clockText(since(b.since)) + '</span></div><button class="btn tall" type="button" data-act="stopGame">' + icon('stop') + 'Stop</button>';
+        below = copy;
+      }
+    } else if (prep) {
+      figure = '<p class="figure">' + compileLine(b) + '</p>';
+      actions = prepActions();
+      below = b.first ? '<p>' + esc(FIRST_NOTE) + '</p>' : g.version ? '<p>Your copy <span class="n">' + esc(g.version) + '</span></p>' : '';
+    } else if (t) {
+      const w = troubleWords(t);
+      figure = '<div class="cause" role="alert">' + icon('x') + '<p class="say' + (w.clamp ? ' clamp' : '') + '">' + esc(w.say) + '</p>' +
+        (w.det.length ? '<p class="det">' + w.det.map(esc).join(SEP) + '</p>' : '') + '</div>';
+      // a cause with its own fix: the fix takes the slab (Play again would end the same way), Play steps aside
+      if (t.cause && t.cause.id === 'vcrt') {
+        actions = slab('Get the runtime', 'out', 'vcredist', '') +
+          '<button class="btn tall" type="button" data-act="play"' + (playWhy(s) ? ' aria-disabled="true"' : '') + '>' + icon('play') + 'Play</button>';
+      } else {
+        actions = slab('Play', 'play', 'play', playWhy(s));
+        if (t.how === 'failed') {
+          if (t.log) actions += '<button class="btn tall" type="button" data-act="openLog" data-id="' + esc(t.log) + '">' + icon('log') + 'Open log</button>';
+        } else if (t.log) actions += '<button class="btn tall" type="button" data-act="export" data-id="' + esc(t.log) + '">' + icon('down') + 'Export log</button>';
+      }
+      below = g.set ? cacheLine(s) : '';
+    } else if (v.k === 'cant') {
+      const L = blockers(v);
+      figure = '<ul class="blockers">' + L.map((x) => '<li>' + icon('x') + '<span><b>' + esc(x.name) + '</b>' + SEP + '<span class="why">' + esc(x.why) + '</span></span>' +
+        (x.act ? '<button class="btn sm" type="button" data-act="' + x.act[0] + '">' + esc(x.act[1]) + '</button>' : '') + '</li>').join('') + '</ul>';
+      const busy = s.compat && s.compat.state === 'checking';
+      actions = '<button class="btn tall" type="button" data-act="recheck"' + (busy ? ' aria-disabled="true"' : '') + '>' +
+        icon(busy ? 'spin' : 'refresh', busy ? 'spin' : '') + (busy ? 'Checking…' : 'Check again') + '</button>' +
+        '<button class="btn tall quiet" type="button" data-act="play">Try anyway</button>';
+      below = s.firstStart ? shortcutOpt() : '';
+    } else if (s.firstStart && !g.set) {
+      figure = s.setupError
+        ? '<p class="figure is-error" role="alert">' + icon('x') + esc(setupWords(s.setupError)) + '</p>'
+        : '<p class="figure">LARPSLOP runs your own Xbox Series X copy. No game files come with it.</p>';
+      actions = slab('Choose game folder', 'folder', 'pickGame', '');
+      below = shortcutOpt();
+    } else {
+      if (!s.release) figure = '<p class="figure is-error" role="alert">' + icon('x') + 'larp.exe isn’t next to LARPSLOP. Unpack the whole zip again.</p>';
+      else if (s.firstStart && s.setupError) figure = '<p class="figure is-error" role="alert">' + icon('x') + esc(setupWords(s.setupError)) + '</p>';
+      else if (s.firstStart) figure = '<p class="figure">Found your copy' + (g.version ? ', version <span class="n">' + esc(g.version) + '</span>' : '') + '.</p>';
+      else figure = sessionLine(s);
+      if (st === 'clearing') actions = '<div class="play is-on" role="status">' + icon('spin', 'spin') + 'Clearing ' + esc(b.what) + '…</div>';
+      else actions = slab('Play', 'play', 'play', playWhy(s));
+      // (the game an earlier launcher ran, offered: another can be chosen before it is kept)
+      if (s.firstStart && g.offered && st !== 'clearing') actions += '<button class="btn tall quiet" type="button" data-act="pickGame">Choose another folder</button>';
+      below = s.firstStart ? shortcutOpt() : cacheLine(s);
+    }
+
+    stage.dataset.mode = st === 'running' ? 'running' : prep ? 'preparing' : t ? 'ended' : v.k === 'cant' ? 'cant' : s.firstStart ? 'first' : 'home';
+    patch($('#s-verdict'), verdictHTML(v));
+    patch($('#s-figure'), figure);
+    patch($('#s-actions'), actions);
+    patch($('#s-below'), below);
+    if (bar) meter(b);
+    renderBar(v);
+  }
+
+  // the host's words for a folder with no game in it, said shorter
+  function setupWords(e) {
+    if (/executable is not in that folder/i.test(e)) return 'The game isn’t in that folder or the folders inside it. Choose another.';
+    return e;
+  }
+
+  function renderBar(v) {
+    const pip = $('.tools [data-drawer="pc"] .pip');
+    pip.className = 'pip ' + (v.k === 'checking' || v.again ? 'is-wait' : v.cls || '');
+    $('.tools [data-drawer="pc"]').setAttribute('aria-label', v.k === 'checking' ? 'PC check: checking' : 'PC check: ' + v.word);
+  }
+
+  // ---------------------------------------------------------------- the bar the Play slab becomes
+
+  // Time left from the host's rate (pipelines a second over the last 12 s, once its samples span 5 s), once the batch
+  // has run 10 s.
+  function timeLeft(c) {
+    if (!c || !c.of || !(c.rate > 0) || since(c.began) < 10) return null;
+    return Math.max(0, (c.of - c.made) / c.rate - since(c.at));
+  }
+  function soFar(iso) { const t = since(iso); return (t < 60 ? Math.round(t) + ' s' : Math.floor(t / 60) + ' min') + ' so far'; }
+
+  // the bar's own words: what on the left, the time on the right (the counts are in the line above it)
+  function meterWords(b) {
+    const c = b.compile;
+    if (!c) return { what: 'Starting the game', num: '', frac: 1 };
+    const left = timeLeft(c);
+    const num = left != null ? (left < 60 ? 'under a minute left' : 'about ' + Math.ceil(left / 60) + ' min left') : soFar(c.began);
+    return { what: 'Compiling pipelines', num: num, frac: c.of ? Math.min(1, c.made / c.of) : null };
+  }
+
+  function meter(b) {
+    const m = $('#meter');
+    if (!m) return;
+    const P = meterWords(b);
+    const num = esc(P.num);
+    $$('[data-m="what"]', m).forEach((e) => { e.textContent = P.what; });
+    $$('[data-m="num"]', m).forEach((e) => { if (e.__html !== num) { e.innerHTML = num; e.__html = num; } });
+    const pct = P.frac == null ? 0 : Math.round(P.frac * 1000) / 10;
+    $('.ink', m).style.clipPath = 'inset(0 ' + (100 - pct) + '% 0 0)';
+    m.classList.toggle('is-busy', P.frac == null);
+    m.setAttribute('aria-label', P.what);
+    if (P.frac == null) m.removeAttribute('aria-valuenow'); else m.setAttribute('aria-valuenow', String(Math.round(pct)));
+    m.setAttribute('aria-valuetext', P.num ? P.what + ', ' + P.num : P.what);
+  }
+
+  // clocks that move while the game runs or the bar works
+  let ticker = 0;
+  function tick() {
+    const st = S && S.busy && S.busy.stage;
+    const live = st === 'running' || st === 'compiling';
+    if (live && !ticker) ticker = setInterval(() => {
+      const b = S && S.busy;
+      if (!b) return;
+      $$('[data-clock="run"]').forEach((e) => { e.textContent = clockText(since(b.since)); });
+      if (b.compile) meter(b);
+      busyLine(S);
+    }, 1000);
+    if (!live && ticker) { clearInterval(ticker); ticker = 0; }
+  }
+
+  // ================================================================ drawers
+  //
+  // LarpSlop.drawer(id, spec) registers one. spec:
+  //   title       the header's words
+  //   width       'pc' (680 px) | 'wide' (680 px) | nothing (560 px)
+  //   tools       true: the header gets a .dh-tools slot left of its close button, for the drawer's render to fill
+  //   render(body, S)    called when it opens and on every state while open; `body` is the drawer's .dbody (a flex
+  //                      column: put a .db for a scrolling body and a .df for a footer, or a layout of its own).
+  //                      LarpSlop.ui.patch(el, html) replaces an element's HTML only when it changed, focus kept.
+  //   open(opts, S)      before the first render; opts from openDrawer(id, opts) (the Log: {id} of a log to show)
+  //   close()            after it closed
+  //   state(S)           on every state, open or not
+  //   message(m, S)      the host's other messages ('log', 'exporting', 'exported'); true when handled
+  //   keydown(e)         a key while it is open; true when handled (Esc then does not close it)
+  const DRAWERS = {};
+  let openId = null, opener = null;
+
+  function drawer(id, spec) {
+    let el = document.getElementById('d-' + id);
+    if (!el) {
+      el = document.createElement('aside');
+      el.id = 'd-' + id;
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-modal', 'true');
+      el.setAttribute('aria-labelledby', 'd-' + id + '-h');
+      el.inert = true;
+      app.appendChild(el);
+    }
+    el.tabIndex = -1;          // (a drawer that opens by itself takes the focus as a whole: no ring on its close button)
+    el.className = 'drawer' + (spec.width ? ' w-' + spec.width : '') + (openId === id ? ' is-open' : '');
+    el.innerHTML = '<header class="dh"><h2 id="d-' + id + '-h">' + esc(spec.title) + '</h2><span class="dh-busy" role="status" hidden></span>' +
+      (spec.tools ? '<span class="dh-tools"></span>' : '') + '<button class="ib" type="button" data-act="close" aria-label="Close">' +
+      icon('x') + '</button></header><div class="dbody"></div>';
+    spec.el = el;
+    spec.body = $('.dbody', el);
+    DRAWERS[id] = spec;
+    if (openId === id && S && spec.render) spec.render(spec.body, S);
+    return spec;
+  }
+
+  // `quiet`: opened by itself (the last tab at a start, the host's "tab"), not by the player: the panel takes the focus
+  function openDrawer(id, opts, quiet) {
+    const spec = DRAWERS[id];
+    if (!spec) return;
+    const was = openId;
+    if (openId && openId !== id) closeDrawer(true);
+    if (openId !== id) {
+      const a = document.activeElement;
+      opener = a && a !== document.body ? a : null;
+    }
+    openId = id;
+    app.dataset.drawer = id;
+    app.dataset.screen = id;
+    spec.el.inert = false;
+    spec.el.classList.add('is-open');
+    stage.inert = true;
+    $$('.tools .ib').forEach((b) => b.setAttribute('aria-expanded', String(b.dataset.drawer === id)));
+    if (spec.open) spec.open(opts || {}, S);
+    if (S && spec.render) spec.render(spec.body, S);
+    busyLine(S);
+    // the drawer to reopen at the next start: Settings or the Log; any other (straight from one of them) is none
+    if (id === 'settings' || id === 'log') send('set', { key: 'lastTab', value: id });
+    else if (was === 'settings' || was === 'log') send('set', { key: 'lastTab', value: 'play' });
+    setTimeout(() => {
+      if (openId !== id) return;
+      const f = quiet ? spec.el : $('[data-autofocus]', spec.el) || $('.dh [data-act="close"]', spec.el);
+      if (f) f.focus({ preventScroll: true });
+    }, 60);
+  }
+
+  function closeDrawer(swap) {
+    const spec = DRAWERS[openId];
+    if (!spec) return;
+    const was = openId;
+    spec.el.classList.remove('is-open');
+    spec.el.inert = true;
+    openId = null;
+    delete app.dataset.drawer;
+    app.dataset.screen = 'home';
+    stage.inert = false;
+    $$('.tools .ib').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    if (spec.close) spec.close();
+    if (swap) return;
+    if (was === 'settings' || was === 'log') send('set', { key: 'lastTab', value: 'play' });
+    if (opener && document.contains(opener) && !opener.closest('[inert]')) opener.focus({ preventScroll: true });
+    opener = null;
+  }
+
+  function renderDrawers(s) {
+    Object.keys(DRAWERS).forEach((id) => { const d = DRAWERS[id]; if (d.state) d.state(s); });
+    if (openId && DRAWERS[openId].render && s) DRAWERS[openId].render(DRAWERS[openId].body, s);
+    busyLine(s);
+  }
+
+  // A drawer covers the stage: its header says what Play is doing meanwhile.
+  function busyLine(s) {
+    if (!openId || !s) return;
+    const el = $('.dh-busy', DRAWERS[openId].el);
+    const b = s.busy, st = b && b.stage;
+    let h = '';
+    const c = b && b.compile;
+    if (st === 'running') h = '<span class="live-dot"></span>Playing' + SEP + clockText(since(b.since));
+    else if (st === 'compiling') {
+      h = icon('spin', 'spin') + 'Compiling pipelines';
+      if (c && c.of) h += SEP + Math.floor((100 * c.made) / c.of) + ' %';
+    } else if (st === 'starting') h = icon('spin', 'spin') + 'Starting the game';
+    else if (st === 'clearing') h = icon('spin', 'spin') + 'Clearing ' + esc(b.what);
+    if (el.__html !== h) { el.innerHTML = h; el.__html = h; }
+    el.hidden = !h;
+  }
+
+  // ---------------------------------------------------------------- the PC check drawer
+  //
+  // "Editorial precision": the verdict (status glyph, the word in its colour, one sentence, the last session), "Your PC"
+  // (one row per part in a fixed order: part glyph | part | what this PC has | status word and glyph, a note under it;
+  // the parts that are fine share one quiet line), and "How it runs on the tested PC" (what larp measured there). Check
+  // again sits in the drawer's header.
+
+  // Status glyphs, one family on a 16 grid. Filled: a known result (fine or tested: a check; falls short: !; blocks: x).
+  // A ring: not known on real hardware (not tried yet: empty; couldn't check: a dash). Only the "Should run" verdict
+  // puts a check in the ring, and only "Can't run yet" an arrow down (one thing to get, then it runs).
+  const INK = '#0e0d14';
+  const SG = {
+    ok: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.9 8.3l2.1 2.1 4.1-4.4" fill="none" stroke="' + INK + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>',
+    meets: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 8.25l1.85 1.85 3.75-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+    warn: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.5v4.3" stroke="' + INK + '" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1.05" fill="' + INK + '"/>',
+    bad: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6" stroke="' + INK + '" stroke-width="1.7" stroke-linecap="round"/>',
+    get: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.9v6M5.45 8.45L8 11l2.55-2.55" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+    ring: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/>',
+    unk: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.6 2.35"/><path d="M5.6 8h4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    busy: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-opacity=".3" stroke-width="1.4"/><path d="M8 1.7a6.3 6.3 0 0 1 6.3 6.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+  };
+  const sg = (g, cls) => '<svg class="sg ' + (cls || '') + '" viewBox="0 0 16 16" aria-hidden="true">' + SG[g] + '</svg>';
+  // a row's status: [glyph, colour, the word for screen readers when the row shows none]
+  const PST = { tested: ['ok', 'is-ok', 'tested'], ok: ['ok', 'is-ok', 'fine'], new: ['ring', 'is-warn', 'not tried yet'],
+                warn: ['warn', 'is-warn', 'falls short'], bad: ['bad', 'is-bad', 'blocks the game'], unk: ['unk', 'is-unk', 'couldn’t check'] };
+
+  // what a fix asks, for the "Can't run yet" sentence
+  const FIX = { 'vcrt-missing': 'get the Visual C++ runtime', 'disk-full': 'free some space', 'game-missing': 'choose the game folder',
+                'game-dlls': 'copy the whole game folder over once more', 'larp-missing': 'unpack the whole zip again',
+                'files-missing': 'unpack the whole zip again' };
+
+  // can't run, in the drawer: only what fails, the card first
+  function cantSay(fails) {
+    const has = (id) => fails.filter((r) => r.id === id)[0];
+    const g = has('gpu'), c = has('cpu'), m = has('ram'), o = has('os');
+    const out = [];
+    if (g && g.reason !== 'no-card') out.push('The graphics card is too old for the game.');
+    if (g && g.reason === 'no-card') out.push('No graphics card the game can use was found.');
+    if (c) out.push(cpuSay(c));
+    if (m) out.push('This PC has too little memory for the game.');
+    if (o) out.push(o.reason === 'os-32bit' ? 'The game needs 64-bit Windows.' : 'This Windows is too old for the game.');
+    return out.slice(0, 2).join(' ');
+  }
+  function fixSay(fails) {
+    if (fails.length === 1 && fails[0].reason === 'game-version') return 'This copy is a different version from the one LARPSLOP runs.';
+    const w = fails.map((r) => FIX[r.reason]);
+    if (!w.length || !w.every(Boolean)) return 'Fix the ' + (fails.length === 1 ? 'thing' : fails.length + ' things') + ' below, then check again.';
+    const t = joinAnd(w);
+    return t.charAt(0).toUpperCase() + t.slice(1) + ' below, then check again.';
+  }
+
+  // The drawer's verdict: {g (glyph), cls, word, say}, from the home's judge and the rows the drawer shows.
+  function pcVerdict(s, v, yours) {
+    if (v.k === 'tested') return { g: 'ok', cls: 'is-ok', word: 'Tested', say: 'Same graphics card and processor as the PC it was tested on.' };
+    if (v.k === 'none') return { g: 'unk', cls: 'is-unk', word: v.title || 'Couldn’t check this PC', say: 'You can still try Play.' };
+    if (v.k === 'cant') {
+      const fails = v.fails || [];
+      if (v.fixable) return { g: 'get', cls: 'is-warn', word: 'Can’t run yet', say: fixSay(fails) };
+      return { g: 'bad', cls: 'is-bad', word: 'Can’t run', say: cantSay(fails.filter((r) => HARD.indexOf(r.id) >= 0)) };
+    }
+    // should: what is untried, and how many rows below fall short (never "has everything" while one does)
+    const R = rowsOf(s.compat);
+    const tried = yours.rows.filter((x) => TRY_WORD[x.id] && notTried(R[x.id])).map((x) => TRY_WORD[x.id]);
+    const warns = yours.rows.filter((x) => x.st === 'warn');
+    const unk = yours.rows.filter((x) => x.st === 'unk');
+    const slow = warns.every((x) => R[x.id] && SLOW[R[x.id].reason]);
+    const count = warns.length ? (warns.length === 1 ? '1 thing' : warns.length + ' things') + ' below ' + (slow ? 'may slow it down.' : 'may get in its way.') : '';
+    let say;
+    if (tried.length) say = 'Nothing blocks the game, but this ' + joinAnd(tried) + (tried.length > 1 ? ' haven’t' : ' hasn’t') + ' been tried yet.' + (count ? ' ' + count : '');
+    else if (count) say = 'Nothing blocks the game, but ' + count;
+    else if (unk.length) say = 'Nothing blocks the game, but the ' + joinAnd(unk.map((x) => PART[x.id] || x.k.toLowerCase())) + ' couldn’t be checked.';
+    else say = 'It has everything the game needs.';
+    return { g: 'meets', cls: 'is-warn', word: 'Should run', say: say };
+  }
+
+  // one row: part glyph | part | what this PC has | status word and glyph; the note under it. A row's one action sits on
+  // its first line, left of the status, so every glyph keeps one right edge. A sub-row (card memory under its card) has
+  // no glyph, and its divider starts at the label column.
+  function rowHTML(p, o) {
+    const m = PST[p.st];
+    const word = p.tag ? '<span class="w">' + esc(p.tag) + '</span>' : '<span class="sr">' + m[2] + '</span>';
+    const st = '<span class="st ' + m[1] + '">' + word + sg(m[0]) + '</span>';
+    const a = p.act;
+    const end = a ? '<span class="end">' + st + '<button class="btn sm' + (o.primary === p ? ' primary' : '') + '" type="button" data-act="' + a[0] +
+      '" data-key="pc-' + a[0] + '"' + (a[2] ? ' aria-label="' + esc(a[2]) + '"' : '') + '>' + esc(a[1]) + (a[3] ? icon(a[3]) : '') + '</button></span>' : st;
+    const note = p.lines.length ? '<div class="nt"><p>' + p.lines.join('<br>') + '</p></div>' : '';
+    return '<li class="prow' + (p.sub ? ' sub' : '') + '" data-st="' + p.st + '">' + (p.sub ? '<span></span>' : icon(p.ic, 'pi')) +
+      '<span class="k">' + esc(p.k) + '</span><span class="v">' + esc(p.v) + (p.x ? '<span class="x">' + esc(p.x) + '</span>' : '') + '</span>' +
+      end + note + '</li>';
+  }
+  // the parts that are fine: one quiet line in the text column, one status for all of them
+  const fineHTML = (list) => '<li class="prow fine" data-st="ok"><span class="fl">' + list.map((t) => '<span class="fi">' + esc(t) + '</span>').join(SEP) +
+    '</span><span class="st is-ok"><span class="sr">' + (list.length > 1 ? 'all fine' : 'fine') + '</span>' + sg('ok') + '</span></li>';
+
+  function pcBody(s) {
+    const c = s.compat, v = judge(c);
+    if (v.k === 'checking' || (c && c.state === 'checking')) return checkingHTML(s);
+    const cant = v.k === 'cant' && !v.fixable;
+    const yours = pcRows(s, cant);
+    const V = pcVerdict(s, v, yours);
+    // when a fix is all that stands between the player and the game, its button is the drawer's one primary action
+    // (the runtime's when it is missing, else the first fix's)
+    let primary = null;
+    if (v.k === 'cant' && v.fixable) {
+      const fixes = yours.rows.filter((x) => x.st === 'bad' && x.act);
+      primary = fixes.filter((x) => x.id === 'vcrt')[0] || fixes[0] || null;
+    }
+    // the last session, as long as the home says it was, with its own frame rate (only when it has its figures, which a
+    // session under 30 s of play lacks: an older session's are not shown instead)
+    const x = lastGame(s), st = x && x.stats;
+    const last = st ? '<p class="last"><span class="lk">Last session</span><span><b>' + mins(x.seconds != null ? x.seconds : st.playSeconds) + '</b>' + SEP +
+      '<b>' + fps(st.fpsAvg) + ' fps</b> average</span></p>' : '';
+    let h = '<section class="pcv ' + V.cls + '" aria-labelledby="pcv-w">' + sg(V.g, 'big') + '<h3 id="pcv-w">' + esc(V.word) + '</h3>' +
+      '<p class="say">' + esc(V.say) + '</p>' + last + '</section>';
+    if (yours.rows.length || yours.fine.length) {
+      h += '<section class="pcs" aria-labelledby="yours-t"><div class="pcs-h"><h4 id="yours-t">Your PC</h4></div><ul class="plist surface">' +
+        yours.rows.map((p) => rowHTML(p, { primary: primary })).join('') + (yours.fine.length ? fineHTML(yours.fine) : '') + '</ul></section>';
+    }
+    // the hardware can't run it: nothing to promise, so no numbers from the tested PC (one fix away, they still hold)
+    if (!cant && v.k !== 'none') h += runsHTML(s, v);
+    return h;
+  }
+
+  // The first check, or Check again: the verdict's place says so; the parts keep the result's order. A first check has
+  // read nothing yet; Check again shows what the last one read while it reads again.
+  function checkingHTML(s) {
+    const R = rowsOf(s.compat), g = R.gpu, vr = R.vram;
+    const vramRow = !!(vr && vr.status === 'warn' && !(g && g.status === 'fail'));
+    const rows = PARTS.filter((P) => MAIN[P[0]] && (P[0] !== 'vram' || vramRow)).map((P) => {
+      const id = P[0], r = R[id], val = r ? valueOf(id, r, s) : '';
+      const x = id === 'gpu' && !vramRow && vr && vr.gb != null ? '<span class="x">' + vr.gb + ' GB</span>' : '';
+      return '<li class="prow' + (id === 'vram' ? ' sub' : '') + '" data-st="busy">' + (id === 'vram' ? '<span></span>' : icon(P[1], 'pi')) +
+        '<span class="k">' + P[2] + '</span><span class="v' + (val ? '' : ' wait') + '">' + (val ? esc(val) + x : 'Checking') + '</span>' +
+        '<span class="st is-unk"><span class="sr">checking</span>' + sg('busy', 'turn') + '</span></li>';
+    }).join('');
+    return '<section class="pcv is-busy" aria-labelledby="pcv-w" aria-busy="true">' + sg('busy', 'big turn') + '<h3 id="pcv-w">Checking your PC</h3>' +
+      '<p class="say">This takes a few seconds.</p></section>' +
+      '<section class="pcs" aria-labelledby="yours-t"><div class="pcs-h"><h4 id="yours-t">Your PC</h4></div><ul class="plist surface">' + rows + '</ul></section>';
+  }
+
+  // only what larp measured on the tested PC (state.compat.reference wins); the player's own last session sits under
+  // the verdict instead
+  function runsHTML(s, v) {
+    const ref = Object.assign({}, REF, (s.compat && s.compat.reference) || {});
+    const kept = !!(s.caches && s.caches.kept);
+    const figs = [['Driving', '<b>' + n(ref.driveFps) + ' fps</b> average'], ['Camera spin', '<b>' + n(ref.spinFps) + ' fps</b> at a ' + n(ref.spinCap) + ' fps cap']];
+    // once the pipelines are kept on this PC, its first start is behind the player
+    if (!kept) figs.push(['First start', 'about <b>' + n(ref.firstStartMin) + ' min</b>, once', 'The first start compiles the game’s pipelines, only once']);
+    // not tested: the numbers come from other hardware, and the heading says so where the eye lands
+    const aside = v.k === 'tested' ? '' : '<span class="aside">Measured on ' + esc(noMaker(ref.card).replace(/^Radeon\s+/, '') + ' + ' + noMaker(ref.cpu)) + '. Yours may differ.</span>';
+    return '<section class="pcs" aria-labelledby="runs-t"><div class="pcs-h"><h4 id="runs-t">How it runs on the tested PC</h4>' + aside + '</div>' +
+      '<div class="surface runs"><dl class="figs">' + figs.map((f) => '<div' + (f[2] ? ' title="' + f[2] + '"' : '') + '><dt>' + f[0] + '</dt><dd>' + f[1] + '</dd></div>').join('') + '</dl>' +
+      '<p class="cap">A ' + n(ref.driveMin) + '-minute drive at the 30 fps cap averaged ' + n(ref.driveFps) + ' fps at up to ' + n(ref.driveDrawsMax) +
+      ' draws a frame, with a few frames over 50 ms. A camera spin at a ' + n(ref.spinCap) + ' fps cap took ' + n(ref.spinMs) + ' ms a frame on average.</p>' +
+      '</div></section>';
+  }
+
+  // a drawer body whose content runs past the window's bottom fades out there until it is scrolled to the end, so a
+  // cut-off row reads as "more below" (only the bottom padding hidden is not "more")
+  function pcFade() {
+    const d = $('#d-pc .db');
+    if (!d) return;
+    const pad = parseFloat(getComputedStyle(d).paddingBottom) || 0;
+    d.toggleAttribute('data-more', d.scrollHeight - d.clientHeight - d.scrollTop > Math.max(2, pad - 4));
+  }
+  document.addEventListener('scroll', (e) => { if (e.target && e.target.classList && e.target.classList.contains('db') && e.target.closest('#d-pc')) pcFade(); }, true);
+
+  // Check again, in the header; while a check runs it waits
+  function pcTools(s) {
+    const busy = !s.compat || s.compat.state === 'checking';
+    return '<button class="btn sm recheck" type="button" data-act="recheck" data-key="recheck"' + (busy ? ' aria-disabled="true"' : '') + '>' +
+      icon('refresh') + '<span class="l">Check again</span></button>';
+  }
+
+  drawer('pc', {
+    title: 'PC check',
+    width: 'pc',
+    tools: true,
+    render: function (body, s) {
+      if (!body.__built) { body.innerHTML = '<div class="db pcb"></div>'; body.__built = true; }
+      patch($('.dh-tools', DRAWERS.pc.el), pcTools(s));
+      patch($('.db', body), pcBody(s));
+      pcFade();
+    },
+  });
+
+  // ---------------------------------------------------------------- shared by Settings and the Log
+
+  // what an input or a field leaving focus does (data-in="<name>"), and a segmented control that is not a setting
+  // (data-seg="<name>" on the group)
+  const INPUTS = {}, BLURS = {}, SEGS = {};
+
+  // long paths: cut in the middle to fit their line, the whole path on hover and for screen readers
+  const measure = document.createElement('canvas').getContext('2d');
+  function pathHTML(p) {
+    return '<span class="path" data-path="' + esc(p) + '" title="' + esc(p) + '"><span aria-hidden="true">' + esc(p) + '</span><span class="sr">' + esc(p) + '</span></span>';
+  }
+  function fitPath(el) {
+    const full = el.dataset.path || '', shown = el.firstChild;
+    if (!shown) return;
+    shown.textContent = full;
+    const w = el.clientWidth;
+    if (!w || el.scrollWidth <= w + 1) return;
+    const cs = getComputedStyle(el);
+    measure.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+    let lo = 4, hi = full.length, best = '…';
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1, head = Math.ceil(mid * 0.45);
+      const t = full.slice(0, head) + '…' + full.slice(full.length - (mid - head));
+      if (measure.measureText(t).width <= w) { best = t; lo = mid + 1; } else hi = mid - 1;
+    }
+    shown.textContent = best;
+  }
+  const fitPaths = (root) => $$('.path[data-path]', root).forEach(fitPath);
+
+  function dayText(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return '';
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const that = new Date(d); that.setHours(0, 0, 0, 0);
+    const diff = Math.round((today - that) / 864e5);
+    return diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  }
+  const whenText = (iso) => dayText(iso) + ', ' + hhmm(iso);
+  // a time today as 21:04, an older one with its day
+  const atText = (iso) => (dayText(iso) === 'Today' ? hhmm(iso) : whenText(iso));
+  const bytesText = (b) => (b == null ? '' : b >= 1e12 ? (b / 1e12).toFixed(1) + ' TB' : Math.round(b / 1e9) + ' GB');
+
+  // ---------------------------------------------------------------- Settings
+
+  const CATS = [['game', 'Game', 'disc'], ['display', 'Display', 'monitor'], ['controls', 'Controls', 'pad'],
+                ['caches', 'Caches', 'stack'], ['advanced', 'Advanced', 'code'], ['about', 'About', 'info']];
+  let cat = 'game', keysOpen = false;
+
+  // A setting goes to the host as set{key, value}; the line at the foot of the pane says it was kept.
+  let savedTimer = 0;
+  function setting(key, value) {
+    send('set', { key: key, value: value });
+    const line = $('#d-settings .saved');
+    if (!line) return;
+    const running = !!(S && S.busy && /^(starting|compiling|running)$/.test(S.busy.stage || ''));
+    line.innerHTML = icon('check') + (running ? 'Saved. The game uses it from its next start.' : 'Saved');
+    line.classList.add('is-on');
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => line.classList.remove('is-on'), 4000);
+  }
+
+  // a row: its name and a short note on the left, the value and the control on the right
+  function srow(name, note, value, cls) {
+    return '<div class="srow' + (cls ? ' ' + cls : '') + '"><div class="sk"><span class="nm">' + name + '</span>' + (note || '') + '</div>' +
+      (value ? '<div class="sv">' + value + '</div>' : '') + '</div>';
+  }
+  const small = (t) => (t ? '<small>' + t + '</small>' : '');
+  // a small button; o: {cls, ic, spin, why (disabled, and why), data (more attributes), key}
+  function sbtn(label, act, o) {
+    o = o || {};
+    return '<button class="btn sm' + (o.cls ? ' ' + o.cls : '') + '" type="button" data-act="' + act + '" data-key="' + (o.key || act) + '"' + (o.data || '') +
+      (o.why ? ' aria-disabled="true" title="' + esc(o.why) + '"' : '') + '>' + (o.ic ? icon(o.ic, o.spin ? 'spin' : '') : '') + esc(label) + '</button>';
+  }
+  function togHTML(on, label, attrs, key, dis) {
+    return '<span class="state" aria-hidden="true">' + (on ? 'On' : 'Off') + '</span><button class="tog" type="button" role="switch" aria-checked="' + on + '" aria-label="' + esc(label) +
+      '" data-key="' + key + '" ' + attrs + (dis ? ' aria-disabled="true"' : '') + '><i></i></button>';
+  }
+
+  // the steps that wait for the game or the job on now
+  function busyWhy(s) {
+    const st = s.busy && s.busy.stage;
+    if (!st) return '';
+    return st === 'running' || st === 'starting' || st === 'compiling' ? 'Wait until the game has closed.' : 'Wait until the current job has finished.';
+  }
+
+  const PANES = {
+    game: function (s) {
+      const g = s.game || {}, p = s.paths || {}, sc = s.shortcut || {}, save = s.save || {};
+      // (a folder without the game, or a step that failed: the host's words, under the folder)
+      const err = s.setupError ? '<p class="snote">' + icon('bang') + '<span>' + esc(setupWords(s.setupError)) + '</span></p>' : '';
+      let h = srow('Game folder', (g.set ? pathHTML(g.dir || '') + small(g.version ? 'Your copy, version ' + esc(g.version) : '') : small('Not chosen yet.')) + err,
+        sbtn(g.set ? 'Change' : 'Choose', 'pickGame'));
+      const cerr = (s.caches || {}).error ? '<p class="snote">' + icon('bang') + '<span>' + esc(s.caches.error) + '</span></p>' : '';
+      h += srow('Cache folder', pathHTML(p.cache || '') + small(p.cacheFree != null ? bytesText(p.cacheFree) + ' free' : '') + cerr,
+        (p.cacheCustom ? sbtn('Use the default', 'defaultCache', { cls: 'quiet' }) : '') + sbtn('Change', 'pickCache'));
+      h += srow('Desktop shortcut', '', togHTML(!!sc.exists, 'Desktop shortcut', 'data-act="shortcut"', 'shortcut'));
+      // (the earlier launcher's saves are copied in at the first Play, else the save shipped beside the launcher)
+      h += save.earlier ? srow('Saves', small('Kept apart from your other saves. The first start copies in the ones the earlier launcher kept and leaves its folder as it is.'), '')
+         : save.bundled ? srow('Saves', small('Kept apart from your other saves. The first start places the save that comes with LARPSLOP.'), '<b>Included</b>')
+                        : srow('Saves', small('Kept apart from your other saves.'), '');
+      return h;
+    },
+    display: function (s) {
+      const set = s.settings || {};
+      let h = srow('Performance panel', small('Shown from the start: frame rate, frame times and memory, top left. F9 shows and hides it in the game.'),
+        togHTML(!!set.perfPanel, 'Performance panel', 'data-act="tog" data-set="perfPanel"', 'perfPanel'));
+      // (the sizes larp takes; none picked: the game's own, or the one set in its F10 menu)
+      const size = set.resolution || '';
+      const radio = (v, label, full) => {
+        const on = size === v;
+        return '<button type="button" role="radio" data-value="' + v + '" data-key="resolution-' + (v || 'own') + '" aria-checked="' + on + '" tabindex="' + (on ? 0 : -1) + '"' +
+          (full ? ' title="' + full + '"' : '') + '>' + label + '</button>';
+      };
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-res">Resolution</span>' +
+        small('The size the game draws at. The game’s own is 3840 × 2160, or what you set in its F10 menu; a size picked here overrides it.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('', 'The game’s own') + radio('2560x1440', '1440p', '2560 × 1440') +
+        radio('1920x1080', '1080p', '1920 × 1080') + radio('1664x936', '936p', '1664 × 936') + radio('1280x720', '720p', '1280 × 720') + '</div></div></div>';
+      h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
+      h += srow('Frame rate', small('Fixed.'), '<b>30 fps</b>');
+      return h;
+    },
+    controls: function () {
+      let h = srow('Keyboard', small('Works as a pad while the game’s window has focus.'),
+        '<button class="btn sm" type="button" data-act="keys" data-key="keys" aria-expanded="' + keysOpen + '" aria-controls="keys">' + (keysOpen ? 'Hide' : 'Show') + icon(keysOpen ? 'chevU' : 'chevD') + '</button>');
+      if (keysOpen) h += keysHTML();
+      h += srow('Xbox pads', small('Work too. Once one is used, the keyboard stops acting as a pad until the game starts again.'), '');
+      return h;
+    },
+    caches: function (s) {
+      const c = s.caches || {}, b = s.busy, why = busyWhy(s);
+      const clearing = b && b.stage === 'clearing' ? b.what : '';
+      let h = why && !clearing ? '<p class="swhy" role="status">' + icon('info') + esc(why) + '</p>' : '';
+      if (c.error) h += '<p class="snote">' + icon('bang') + '<span>' + esc(c.error) + '</span></p>';
+      const size = (x) => (x != null ? '<b>' + sizeText(x) + '</b>' : c.measuring ? '<b>Measuring…</b>' : '');
+      const clear = (what, act) => sbtn(clearing === what ? 'Clearing…' : 'Clear', act,
+        { cls: 'danger', ic: clearing === what ? 'spin' : '', spin: clearing === what, why: why || (clearing ? 'Wait until the current job has finished.' : '') });
+      h += srow('Pipelines', small('Compiled by the first start for your graphics card and driver, kept for the next starts.'), size(c.pipelines) + clear('pipelines', 'clearPipelines'));
+      h += srow('Shaders', small('The game’s shaders, translated by the first start, kept for the next starts.'), size(c.shaders) + clear('shaders', 'clearShaders'));
+      h += srow('Cache folder', pathHTML((s.paths || {}).cache || ''), sbtn('Open', 'open', { ic: 'out', data: ' data-what="cache"', key: 'open-cache' }));
+      return h;
+    },
+    advanced: function () {
+      // (the box's text and its note are filled in by fillSettings, so typing is never cut off)
+      return '<div class="srow col"><div class="sk"><label class="nm" for="set-extra">Extra switches</label>' +
+        small('One NAME=value per line, each name starting LARP_, for testing. They can break the game: clear the box if something goes wrong.') + '</div>' +
+        '<textarea class="code" id="set-extra" data-in="extra" data-key="extra" spellcheck="false" rows="4" placeholder="LARP_PIPELINE_WORKERS=1" aria-describedby="extra-note"></textarea>' +
+        '<p class="snote" id="extra-note" role="status" hidden></p></div>';
+    },
+    about: function (s) {
+      return '<div class="about"><p class="about-name">LARP<span class="thin">SLOP</span></p>' +
+        '<p class="about-say">Runs your own Xbox Series X copy of the game on Windows, at 30 fps. No game files come with it.</p></div>' +
+        srow('Version', '', '<b>' + esc(s.version || '') + '</b>') +
+        srow('Made by', '', '<b>The LARPSLOP contributors</b>') +
+        srow('License', small('Free software.'), '<b>GNU GPL 3.0 or later</b>') +
+        srow('Logs folder', '', sbtn('Open', 'open', { ic: 'out', data: ' data-what="logs"', key: 'open-logs' }));
+    },
+  };
+
+  // the keys, shown on asking: the pad the keyboard stands in for, and the keys larp keeps for itself
+  const KEYS = {
+    buttons: [['Enter', 'A'], ['Backspace', 'B'], ['X', 'X'], ['Y', 'Y'], ['Q', 'LB'], ['E', 'RB'], ['Z', 'LT'], ['C', 'RT'], ['Esc', 'Menu'], ['Tab', 'View']],
+    sticks: [['W A S D', 'Left stick'], ['I J K L', 'Right stick'], ['F', 'Left stick click'], ['H', 'Right stick click'], ['↑ ↓ ← →', 'D-pad']],
+    also: [['F9', 'performance panel'], ['F10', 'settings menu'], ['Alt Enter', 'borderless window']],
+  };
+  function kbd(k) {
+    return k.split(' ').map((x) => '<kbd>' + esc(x) + '</kbd>').join('');
+  }
+  function keysHTML() {
+    const list = (rows) => '<dl>' + rows.map((r) => '<div><dt>' + kbd(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd></div>').join('') + '</dl>';
+    return '<div class="keys" id="keys"><section><h4>Buttons</h4>' + list(KEYS.buttons) + '</section><section><h4>Sticks and D-pad</h4>' + list(KEYS.sticks) + '</section>' +
+      '<p class="keys-also">' + KEYS.also.map((r) => '<span>' + kbd(r[0]) + ' ' + esc(r[1]) + '</span>').join('') + '</p></div>';
+  }
+
+  // the values a player edits in place: set from the state only while they are not being edited
+  let extraTimer = 0;
+  function fillSettings(pane, s) {
+    const set = s.settings || {};
+    const box = $('[data-in="extra"]', pane);
+    if (box) {
+      if (document.activeElement !== box && !extraTimer) box.value = set.extra || '';
+      const note = $('#extra-note', pane), t = s.extraNote || '';
+      if (note.__t !== t) { note.__t = t; note.innerHTML = t ? icon('bang') + '<span>' + esc(t) + '</span>' : ''; note.hidden = !t; }
+    }
+  }
+
+  INPUTS.extra = (el) => {
+    clearTimeout(extraTimer);
+    extraTimer = setTimeout(() => { extraTimer = 0; setting('extra', el.value); }, 600);
+  };
+  BLURS.extra = (el) => {
+    clearTimeout(extraTimer); extraTimer = 0;
+    if (((S && S.settings && S.settings.extra) || '') !== el.value) setting('extra', el.value);
+  };
+
+  function renderSettings(body, s) {
+    if (!body.__built) {
+      body.innerHTML = '<div class="sbody"><nav class="snav" aria-label="Settings categories"></nav><div class="spane" role="region" aria-labelledby="sp-h">' +
+        '<h3 class="sr" id="sp-h"></h3><div class="spane-in"></div><p class="saved" role="status" aria-live="polite"></p></div></div>';
+      body.__built = true;
+    }
+    patch($('.snav', body), CATS.map((c) => '<button type="button" data-act="cat" data-cat="' + c[0] + '" data-key="cat-' + c[0] + '" aria-current="' + (c[0] === cat) + '"' +
+      (c[0] === cat ? ' tabindex="0"' : ' tabindex="-1"') + '>' + icon(c[2]) + c[1] + '</button>').join(''));
+    $('#sp-h', body).textContent = CATS.filter((c) => c[0] === cat)[0][1];
+    const pane = $('.spane-in', body);
+    if (patch(pane, PANES[cat](s))) requestAnimationFrame(() => fitPaths(pane));
+    fillSettings(pane, s);
+  }
+  function showCat(id, focus) {
+    if (!PANES[id]) return;
+    const d = DRAWERS.settings;
+    if (id !== cat) { cat = id; if (S) renderSettings(d.body, S); $('.spane', d.body).scrollTop = 0; }
+    if (focus) { const b = $('[data-cat="' + id + '"]', d.body); if (b) b.focus(); }
+  }
+
+  drawer('settings', {
+    title: 'Settings',
+    width: 'wide',
+    open: function (opts, s) {
+      if (opts.cat && PANES[opts.cat]) cat = opts.cat;
+      if (s && !s.busy) send('sizes');     // (the caches' sizes, measured off the window's thread)
+    },
+    render: renderSettings,
+    keydown: function (e) {
+      const b = e.target.closest && e.target.closest('.snav button');
+      if (!b) return false;
+      const ids = CATS.map((c) => c[0]), i = ids.indexOf(b.dataset.cat);
+      const j = e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? ids.length - 1 : null;
+      if (j == null) return false;
+      e.preventDefault();
+      showCat(ids[(j + ids.length) % ids.length], true);
+      return true;
+    },
+  });
+
+  // ---------------------------------------------------------------- the Log
+
+  const ROW = 20;                          // px per line (app.css .ln)
+  const L = { id: null, auto: true, lines: [], lv: [], counts: [0, 0, 0], filter: 'all', rows: [], q: '', hits: [], hit: -1,
+              follow: true, maxLen: 0, unseen: 0, loaded: false, charW: 7.6, foot: '' };
+  const reWarn = /\b(WARN|WARNING)\b|\bwarning:/, reErr = /\b(ERROR|FATAL)\b|\berror:|panicked at|\bpanic\b/;
+  const level = (t) => (reErr.test(t) ? 2 : reWarn.test(t) ? 1 : 0);
+  const passes = (i) => L.filter === 'all' || (L.filter === 'warn' ? L.lv[i] >= 1 : L.lv[i] === 2);
+
+  // how a session ended, in a few words; why, shorter than the home screen says it
+  const HOW = { running: 'playing now', closed: 'closed normally', stopped: 'you stopped it', crashed: 'ended with an error',
+                failed: 'didn’t start', unknown: 'end not recorded' };
+  const CAUSE_SHORT = {
+    'cpu': 'processor lacks instructions', 'vcrt': 'Visual C++ runtime missing', 'os': 'Windows too old', 'gpu-removed': 'graphics card stopped',
+    'commit': 'Windows ran out of memory', 'version': 'a different version', 'files': 'shader-replace unreadable', 'driver': 'graphics driver crashed',
+    'title': 'the game’s code crashed', 'self': 'a bug in larp.exe', 'panic': 'a bug in larp.exe', 'abort': 'an internal error',
+    'error': 'stopped on an error', 'oldgpu': 'no enhanced barriers', 'nodevice': 'no DirectX 12 device', 'nomesh': 'no mesh shaders',
+  };
+  function sessionById(id) { return ((S && S.sessions) || []).filter((x) => x.id === id)[0] || null; }
+  const isLive = (x) => !!x && x.how === 'running';
+  // (a running one in whole minutes gone, as its clock shows them: 41:31 is 41 min)
+  const sesLen = (x) => (x.how === 'running' ? Math.floor(since(x.start) / 60) + ' min' : x.seconds != null ? mins(x.seconds) : '');
+  function sesMark(x) {
+    if (isLive(x)) return 'is-live';
+    if (x.how === 'closed' || x.how === 'stopped') return 'is-ok';
+    if (x.how === 'crashed' || x.how === 'failed') return 'is-bad';
+    return 'is-none';
+  }
+  function sessionCause(x) {
+    const c = x.cause, det = [];
+    let say;
+    if (x.how === 'failed' && !c) say = 'The game didn’t start.';
+    else if (c && c.id === 'error') say = 'larp.exe stopped: ' + String(c.line || 'an error').replace(/^\s*Error:\s*/i, '');
+    else if (c && CAUSE[c.id]) say = CAUSE[c.id];
+    else say = 'The game stopped with an error.';
+    if (c && c.id === 'gpu-removed' && c.reason) det.push(c.reason + (REMOVED[c.reason] ? ', ' + REMOVED[c.reason] : ''));
+    else if (c && c.module && c.id !== 'title') det.push('in ' + c.module);
+    if (!c && x.code && x.code !== '0') det.push(codeText(x.code));
+    return { say: say, det: det, vcrt: !!(c && c.id === 'vcrt'), clamp: !!(c && c.id === 'error') };
+  }
+
+  // The session the Log shows by itself: the running one, else the last.
+  function autoId(s) {
+    if (s.runningLog) return s.runningLog;
+    if (s.lastSession && s.lastSession.log) return s.lastSession.log;
+    const first = (s.sessions || [])[0];
+    return first ? first.id : null;
+  }
+
+  function sessHTML(s) {
+    // newest first; nothing when there is none: the header says so
+    const at = (x) => { const t = Date.parse(x.start); return isNaN(t) ? 0 : t; };
+    const list = (s.sessions || []).slice().sort((a, b) => at(b) - at(a));
+    if (!list.length) return '';
+    return list.map((x, i) => {
+      const sel = x.id === L.id;
+      let ex = '', bad = false;
+      const t = whenText(x.start);
+      const m = [sesLen(x), HOW[x.how] || x.how || ''].filter(Boolean).map(esc).join(SEP);
+      if (x.cause && CAUSE_SHORT[x.cause.id]) { ex = CAUSE_SHORT[x.cause.id]; bad = true; }
+      else if (x.stats) ex = fps(x.stats.fpsAvg) + ' fps on average';
+      return '<li class="ses" role="option" data-act="logPick" data-id="' + esc(x.id) + '" data-key="ses-' + esc(x.id) + '" aria-selected="' + sel + '" tabindex="' +
+        (sel || (!L.id && i === 0) ? 0 : -1) + '"><span class="d ' + sesMark(x) + '"></span><span class="t">' + esc(t) + '</span><span class="m">' + m + '</span>' +
+        (ex ? '<span class="x' + (bad ? ' is-bad' : '') + '">' + esc(ex) + '</span>' : '') + '</li>';
+    }).join('');
+  }
+
+  function logHeadHTML() {
+    const x = sessionById(L.id);
+    const acts = '<div class="lh-act">' +
+      '<button class="btn sm" type="button" data-act="logCopy" data-key="logCopy"' + (L.rows.length ? '' : ' aria-disabled="true" title="No lines are shown."') + '>' + icon('copy') + 'Copy</button>' +
+      '<button class="btn sm" type="button" data-act="export" data-key="logExport" data-id="' + esc(L.id || '') + '"' + (L.id ? '' : ' aria-disabled="true" title="There is no log yet."') + '>' + icon('down') + 'Export</button></div>';
+    if (!L.id) return '<div class="lh-t"><h3 id="lh-t">No sessions yet</h3></div>';
+    let title = 'Log';
+    const meta = [];
+    let fig = '', cause = '';
+    if (x) {
+      title = whenText(x.start);
+      const len = sesLen(x);
+      if (len) meta.push(len);
+      meta.push(HOW[x.how] || x.how || '');
+      if (x.stats) fig = '<p class="lh-fig"><span class="n">' + fps(x.stats.fpsAvg) + ' fps</span> on average' + SEP + '<span class="n">' + Math.round(x.stats.at30Pct) + ' %</span> of the time at 30 fps</p>';
+      if (x.cause || x.how === 'crashed' || x.how === 'failed') {
+        const w = sessionCause(x);
+        cause = '<div class="cause sm">' + icon('x') + '<p class="say' + (w.clamp ? ' clamp' : '') + '">' + esc(w.say) +
+          (w.vcrt ? '<button class="btn sm" type="button" data-act="vcredist" data-key="vcredist">' + icon('out') + 'Get it</button>' : '') + '</p>' +
+          (w.det.length ? '<p class="det">' + w.det.map(esc).join(SEP) + '</p>' : '') + '</div>';
+      }
+    }
+    if (L.loaded || L.lines.length) meta.push(plural(L.lines.length, 'line', 'lines'));
+    return '<div class="lh-t"><h3 id="lh-t">' + esc(title) + '</h3><p class="lh-meta">' + meta.filter(Boolean).map(esc).join(SEP) + '</p>' + fig + cause + '</div>' + acts;
+  }
+
+  function logSkeleton() {
+    const radio = (v, label, on) => '<button type="button" role="radio" data-value="' + v + '" aria-checked="' + on + '" tabindex="' + (on ? 0 : -1) + '">' + label + '<span class="ct" data-ct="' + v + '"></span></button>';
+    return '<div class="lbody">' +
+      '<div class="lside"><h3 class="lside-h" id="ls-h">Sessions</h3><ul class="sess" role="listbox" aria-labelledby="ls-h"></ul>' +
+        '<button class="btn sm quiet" type="button" data-act="open" data-what="logs" data-key="open-logs">' + icon('folder') + 'Open the logs folder</button></div>' +
+      '<section class="lmain" aria-labelledby="lh-t">' +
+        '<header class="lhead"></header>' +
+        '<div class="ltools">' +
+          '<div class="seg sm" role="radiogroup" aria-label="Show" data-seg="filter">' + radio('all', 'All', true) + radio('warn', 'Warnings', false) + radio('error', 'Errors', false) + '</div>' +
+          '<label class="search">' + icon('search') + '<input type="search" data-in="search" placeholder="Search" aria-label="Search the log" autocomplete="off" spellcheck="false">' +
+            '<span class="hits" aria-live="polite"></span>' +
+            '<button class="ib sm" type="button" data-act="hit" data-d="-1" aria-label="Previous match">' + icon('chevU') + '</button>' +
+            '<button class="ib sm" type="button" data-act="hit" data-d="1" aria-label="Next match">' + icon('chevD') + '</button></label>' +
+          '<button class="live" type="button" data-act="follow" aria-pressed="true" hidden><span class="ld" aria-hidden="true"></span><span class="lt">Live</span></button>' +
+        '</div>' +
+        '<div class="lview" tabindex="0" role="region" aria-label="Log lines"><div class="lspacer"><div class="lrows"></div></div><p class="lempty" hidden></p></div>' +
+        '<footer class="lfoot"><span class="lcount" aria-live="polite"></span><button class="btn sm" type="button" data-act="jump" hidden></button></footer>' +
+      '</section></div>';
+  }
+
+  const logBox = () => DRAWERS.log.body;
+  function renderLog(body, s) {
+    if (!body.__built) {
+      body.innerHTML = logSkeleton();
+      body.__built = true;
+      const v = $('.lview', body);
+      v.addEventListener('scroll', onLogScroll, { passive: true });
+      // the width of one character of the log's type, for its sideways scroll
+      const probe = document.createElement('span');
+      probe.className = 'ln-t';
+      probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre';
+      probe.textContent = '0000000000';
+      $('.lrows', body).appendChild(probe);
+      requestAnimationFrame(() => { const w = probe.getBoundingClientRect().width / 10; if (w > 0) L.charW = w; probe.remove(); });
+    }
+    if (L.auto) { const a = autoId(s); if (a && a !== L.id) pick(a, true); }
+    patch($('.sess', body), sessHTML(s));
+    patch($('.lhead', body), logHeadHTML());
+    logTools();
+    drawLog(false);
+  }
+
+  function logTools() {
+    const box = logBox();
+    if (!box.__built) return;
+    const ct = (k, v) => { $('[data-ct="' + k + '"]', box).textContent = L.id && (L.loaded || L.lines.length) ? n(v) : ''; };
+    ct('all', L.counts[0] + L.counts[1] + L.counts[2]); ct('warn', L.counts[1] + L.counts[2]); ct('error', L.counts[2]);
+    $('.ltools', box).hidden = !L.id;
+    hitsUi(); followUi(); footUi();
+  }
+  function hitsUi() {
+    const box = logBox();
+    const out = $('.hits', box);
+    out.textContent = !L.q ? '' : L.hits.length ? (L.hit + 1) + ' of ' + n(L.hits.length) : 'No match';
+    $$('[data-act="hit"]', box).forEach((b) => { if (L.hits.length) b.removeAttribute('aria-disabled'); else b.setAttribute('aria-disabled', 'true'); b.hidden = !L.q; });
+  }
+  function followUi() {
+    const b = $('.live', logBox());
+    b.hidden = !isLive(sessionById(L.id));
+    b.setAttribute('aria-pressed', String(L.follow));
+    $('.lt', b).textContent = L.follow ? 'Live' : 'Paused';
+    b.title = L.follow ? 'New lines scroll into view. Press to pause.' : 'Press to follow the new lines again.';
+    if (L.follow) L.unseen = 0;
+  }
+  function footUi() {
+    const box = logBox();
+    const shown = L.rows.length;
+    let t = L.foot;
+    if (!t && shown) t = L.filter === 'all' ? plural(shown, 'line', 'lines') : n(shown) + ' of ' + plural(L.lines.length, 'line', 'lines');
+    $('.lcount', box).textContent = t;
+    const j = $('[data-act="jump"]', box);
+    j.hidden = L.follow || !L.unseen;
+    j.innerHTML = icon('down') + plural(L.unseen, 'new line', 'new lines');
+  }
+
+  function pick(id, auto) {
+    L.auto = !!auto;
+    if (!id || id === L.id) return;
+    Object.assign(L, { id: id, lines: [], lv: [], counts: [0, 0, 0], rows: [], hits: [], hit: -1, maxLen: 0, unseen: 0, loaded: false, follow: true, foot: '' });
+    send('logWatch', { id: id });
+    if (openId === 'log' && S) renderLog(logBox(), S);
+    drawLog(true);
+  }
+
+  function addLines(m) {
+    if (m.id !== L.id) return;
+    if (m.reset) Object.assign(L, { lines: [], lv: [], counts: [0, 0, 0], rows: [], hits: [], hit: -1, maxLen: 0 });
+    const q = L.q.toLowerCase();
+    let shown = 0;
+    (m.lines || []).forEach((t) => {
+      const i = L.lines.length, v = level(t);
+      L.lines.push(t); L.lv.push(v); L.counts[v]++;
+      const st = reStamp.exec(t), len = st ? t.length - st[1].length + 8 : t.length;      // (as shown: the stamp is 8 wide)
+      if (len > L.maxLen) L.maxLen = len;
+      if (passes(i)) {
+        L.rows.push(i); shown++;
+        if (q && t.toLowerCase().indexOf(q) >= 0) L.hits.push(L.rows.length - 1);
+      }
+    });
+    if (m.end) L.loaded = true;
+    if (!L.follow) L.unseen += shown;
+    if (L.q && L.hit < 0 && L.hits.length) L.hit = 0;
+    if (openId !== 'log') return;
+    patch($('.lhead', logBox()), logHeadHTML());
+    logTools();
+    drawLog(L.follow);
+  }
+
+  function refilter() {
+    L.rows = [];
+    for (let i = 0; i < L.lines.length; i++) if (passes(i)) L.rows.push(i);
+    research();
+  }
+  function research() {
+    const q = L.q.toLowerCase();
+    L.hits = [];
+    if (q) for (let r = 0; r < L.rows.length; r++) if (L.lines[L.rows[r]].toLowerCase().indexOf(q) >= 0) L.hits.push(r);
+    L.hit = L.hits.length ? 0 : -1;
+    if (openId === 'log') { patch($('.lhead', logBox()), logHeadHTML()); logTools(); }
+    if (L.hit >= 0) goHit(0); else drawLog(L.follow);
+  }
+  function goHit(d) {
+    if (!L.hits.length) return;
+    L.hit = (L.hit + d + L.hits.length) % L.hits.length;
+    if (L.follow) { L.follow = false; followUi(); }
+    const v = $('.lview', logBox());
+    toBottom = false;
+    scrollTo_(v, Math.max(0, L.hits[L.hit] * ROW - v.clientHeight / 2));
+    hitsUi(); footUi();
+    drawLog(false);
+  }
+  SEGS.filter = (value) => { L.filter = value; refilter(); };
+  let searchTimer = 0;
+  INPUTS.search = (el) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchTimer = 0; L.q = el.value; research(); }, 140);
+  };
+
+  // the lines: only those in view (and 15 either side) are in the page, the rest is a tall empty box
+  let programmatic = false, drawQueued = false, toBottom = false;
+  function scrollTo_(v, y) {
+    y = Math.max(0, Math.min(y, v.scrollHeight - v.clientHeight));
+    if (Math.abs(v.scrollTop - y) < 1) return;
+    programmatic = true;
+    v.scrollTop = y;
+  }
+  function drawLog(bottom) {
+    toBottom = toBottom || bottom;
+    if (drawQueued) return;
+    drawQueued = true;
+    requestAnimationFrame(() => { drawQueued = false; const b = toBottom; toBottom = false; paintLog(b); });
+  }
+  function paintLog(bottom) {
+    const box = logBox();
+    if (openId !== 'log' || !box.__built) return;
+    const v = $('.lview', box), spacer = $('.lspacer', box), rowsEl = $('.lrows', box);
+    const gutter = String(L.lines.length || 1).length;
+    spacer.style.height = L.rows.length * ROW + 'px';
+    spacer.style.width = Math.ceil((gutter + 3 + L.maxLen) * L.charW + 48) + 'px';
+    spacer.style.setProperty('--gutter', (gutter + 2) + 'ch');
+    if (bottom && L.follow) scrollTo_(v, v.scrollHeight);
+    const top = v.scrollTop, H = v.clientHeight || 600;
+    const first = Math.max(0, Math.floor(top / ROW) - 15), last = Math.min(L.rows.length, Math.ceil((top + H) / ROW) + 15);
+    rowsEl.style.transform = 'translateY(' + first * ROW + 'px)';
+    const q = L.q, ql = q.toLowerCase(), cur = L.hit >= 0 ? L.hits[L.hit] : -1;
+    const frag = document.createDocumentFragment();
+    for (let r = first; r < last; r++) {
+      const i = L.rows[r], t = shortStamp(L.lines[i]);
+      const div = document.createElement('div');
+      div.className = 'ln' + (r === cur ? ' is-hit' : '');
+      if (L.lv[i]) div.dataset.lv = L.lv[i];
+      if (t.charAt(0) === '#' || t.charAt(0) === '>') div.dataset.meta = '';
+      const num = document.createElement('span'); num.className = 'ln-n'; num.textContent = i + 1;
+      const txt = document.createElement('span'); txt.className = 'ln-t';
+      if (ql) {
+        const low = t.toLowerCase();
+        let at = 0, k;
+        while ((k = low.indexOf(ql, at)) >= 0) {
+          if (k > at) txt.appendChild(document.createTextNode(t.slice(at, k)));
+          const mk = document.createElement('mark'); mk.textContent = t.slice(k, k + q.length); txt.appendChild(mk);
+          at = k + q.length;
+        }
+        if (at < t.length) txt.appendChild(document.createTextNode(t.slice(at)));
+      } else txt.textContent = t;
+      div.appendChild(num); div.appendChild(txt);
+      frag.appendChild(div);
+    }
+    rowsEl.textContent = '';
+    rowsEl.appendChild(frag);
+    const empty = $('.lempty', box);
+    let msg = '';
+    if (!L.id) msg = 'Each time you play, its log shows up here.';
+    else if (L.loaded && !L.lines.length) msg = 'This log is empty.';
+    else if (L.loaded && !L.rows.length) msg = L.filter === 'warn' ? 'No warnings or errors in this log.' : 'No errors in this log.';
+    else if (!L.loaded && !L.lines.length) msg = 'Reading the log…';
+    empty.hidden = !msg;
+    empty.textContent = msg;
+  }
+  // On screen a line's stamp is its local time (19:13:40), the day being in the header; copy and export keep the line.
+  const reStamp = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)(\s)/;
+  function shortStamp(t) {
+    const m = reStamp.exec(t);
+    if (!m) return t;
+    const d = new Date(m[1].replace(/\.(\d{3})\d*Z$/, '.$1Z'));
+    return isNaN(d) ? t : d.toLocaleTimeString('en-GB', { hour12: false }) + t.slice(m[1].length);
+  }
+
+  function onLogScroll() {
+    const v = this;
+    if (programmatic) { programmatic = false; drawLog(false); return; }
+    const atBottom = v.scrollTop + v.clientHeight >= v.scrollHeight - ROW;
+    if (L.follow && !atBottom) { L.follow = false; followUi(); footUi(); }
+    else if (!L.follow && atBottom && L.hit < 0) { L.follow = true; followUi(); footUi(); }
+    drawLog(false);
+  }
+  function setFollow(on) { L.follow = on; followUi(); footUi(); drawLog(on); }
+
+  let footTimer = 0;
+  function footSay(t, ms) {
+    L.foot = t;
+    if (logBox().__built) footUi();
+    clearTimeout(footTimer);
+    if (ms) footTimer = setTimeout(() => { L.foot = ''; if (logBox().__built) footUi(); }, ms);
+  }
+  function copyLines() {
+    const text = L.rows.map((i) => L.lines[i]).join('\r\n');
+    send('copy', { text: text });
+    footSay('Copied ' + plural(L.rows.length, 'line', 'lines') + '.', 4000);
+  }
+
+  drawer('log', {
+    title: 'Log',
+    width: 'log',
+    open: function (opts, s) {
+      send('sessions');
+      if (opts.id) pick(opts.id, false);
+      else if (s && (L.auto || !L.id)) pick(autoId(s), true);
+      drawLog(L.follow);
+    },
+    render: renderLog,
+    message: function (m) {
+      if (m.type === 'log') { addLines(m); return true; }
+      if (m.type === 'exporting') footSay('Saving the log…', 0);
+      if (m.type === 'exported') footSay('', 0);
+      return false;
+    },
+    keydown: function (e) {
+      const box = logBox();
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); const q = $('[data-in="search"]', box); q.focus(); q.select(); return true; }
+      const t = e.target;
+      if (t.matches && t.matches('[data-in="search"]')) {
+        if (e.key === 'Enter') {
+          e.preventDefault(); clearTimeout(searchTimer); searchTimer = 0;
+          if (L.q !== t.value) { L.q = t.value; research(); } else goHit(e.shiftKey ? -1 : 1);
+          return true;
+        }
+        if (e.key === 'Escape' && t.value) { e.preventDefault(); t.value = ''; L.q = ''; research(); return true; }
+        return false;
+      }
+      const li = t.closest && t.closest('.ses');
+      if (li) {
+        const all = $$('.ses', box), i = all.indexOf(li);
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(li.dataset.id, false); return true; }
+        const j = e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? all.length - 1 : null;
+        if (j == null) return false;
+        e.preventDefault();
+        const to = all[Math.max(0, Math.min(all.length - 1, j))];
+        pick(to.dataset.id, false);
+        const f = $('.ses[data-id="' + to.dataset.id + '"]', box);
+        if (f) f.focus();
+        return true;
+      }
+      return false;
+    },
+  });
+
+  // ================================================================ the dialog, confirmations, the export
+
+  const modal = $('#modal');
+  let dlg = null, dlgFocus = null, dlgKey = null;
+  // o: {title, lead, body (HTML), yes, no, danger, onYes, onNo, onOpen(bodyEl), wait (a spinner, no buttons)}
+  function dialog(o) {
+    if (modal.hidden) { dlgFocus = document.activeElement; dlgKey = dlgFocus && (dlgFocus.getAttribute('data-key') || dlgFocus.getAttribute('data-act')); }
+    $('#dlg-h').innerHTML = (o.wait ? icon('spin', 'spin') : '') + esc(o.title);
+    $('#dlg-lead').textContent = o.lead || '';
+    $('#dlg-body').innerHTML = o.body || '';
+    const yes = $('#dlg-yes'), no = $('#dlg-no');
+    yes.textContent = o.yes || '';
+    yes.hidden = !o.yes;
+    yes.className = 'btn ' + (o.danger ? 'danger-fill' : 'light');
+    no.textContent = o.no || '';
+    no.hidden = !o.no;
+    $('.dlg-foot', modal).hidden = !o.yes && !o.no;
+    dlg = o;
+    modal.hidden = false;
+    app.inert = true;
+    if (o.onOpen) o.onOpen($('#dlg-body'));
+    (o.no ? no : o.yes ? yes : $('.dialog', modal)).focus();          // the safe choice first
+  }
+  function closeDialog(yes) {
+    if (modal.hidden) return;
+    modal.hidden = true;
+    app.inert = false;
+    const o = dlg || {};
+    dlg = null;
+    // focus back where it was; that control redrawn meanwhile: its new self (same data-key), else the open drawer's close
+    let back = dlgFocus && document.contains(dlgFocus) ? dlgFocus : null;
+    if (!back && dlgKey) back = $('[data-key="' + dlgKey + '"]', app) || $('[data-act="' + dlgKey + '"]', app);
+    if ((!back || back.closest('[inert]')) && openId) back = $('.dh [data-act="close"]', DRAWERS[openId].el);
+    if (back && !back.closest('[inert]')) back.focus({ preventScroll: true });
+    const f = yes ? o.onYes : o.onNo;
+    if (f) f();
+  }
+  $('#dlg-yes').addEventListener('click', () => closeDialog(true));
+  $('#dlg-no').addEventListener('click', () => closeDialog(false));
+
+  // the steps that need a yes first
+  function confirmStep(cmd) {
+    if (cmd === 'stopGame') dialog({
+      title: 'Stop the game?', lead: 'It closes at once. Anything since your last save is lost.',
+      yes: 'Stop the game', no: 'Keep playing', danger: true, onYes: () => send('stopGame'),
+    });
+    // (the host clears a cache only with confirmed: true, sent from these yeses and from nowhere else)
+    else if (cmd === 'clearPipelines') dialog({
+      title: 'Clear the pipelines?', lead: 'The compiled pipelines are deleted. The next start compiles them again, about 15 minutes on the tested PC.',
+      yes: 'Clear', no: 'Cancel', danger: true, onYes: () => send('clearPipelines', { confirmed: true }),
+    });
+    else if (cmd === 'clearShaders') dialog({
+      title: 'Clear the shaders?', lead: 'The translated shaders are deleted. The next start translates them again and takes longer, up to about 15 minutes on the tested PC.',
+      yes: 'Clear', no: 'Cancel', danger: true, onYes: () => send('clearShaders', { confirmed: true }),
+    });
+  }
+
+  // Export: what goes in, the switch that hides names and folders (on), then the host's save dialog, then what came of it.
+  const hooks = {};
+  let exportId = null, exportHide = true;
+  function exportLog(id) {
+    if (hooks.exportLog) return hooks.exportLog(id);
+    exportId = id;
+    dialog({
+      title: 'Export the log',
+      lead: 'One .zip for a bug report: this session’s log, larp’s crash and stall reports when there are any, the settings and ' +
+        'a summary of this PC. Nothing is sent anywhere.',
+      body: '<label class="opt two"><button class="tog sm" type="button" role="switch" data-act="tog" data-key="exp-hide" id="exp-hide" aria-checked="' + exportHide + '"><i></i></button>' +
+        '<span><b>Hide my user name and folders</b><small>They become &lt;user&gt;, &lt;pc&gt; and &lt;folder&gt;. The game’s own folder stays as it is.</small></span></label>',
+      yes: 'Choose where to save', no: 'Cancel',
+      onYes: () => { const t = $('#exp-hide'); exportHide = !t || t.getAttribute('aria-checked') === 'true'; send('export', { id: exportId, hide: exportHide }); },
+    });
+  }
+  // the host's save dialog said yes: the .zip is being written
+  function exporting() { dialog({ title: 'Saving the log…', wait: true }); }
+  function exported(m) {
+    if (m.cancelled) { if (dlg && dlg.wait) closeDialog(false); return; }
+    if (m.ok) dialog({
+      title: 'Log saved', lead: (m.name || 'The .zip') + (m.bytes ? ', ' + sizeText(m.bytes) : '') + '.',
+      body: (m.folder ? '<p class="dlg-path">' + pathHTML(m.folder) + '</p>' : '') +
+        '<p class="dlg-note">' + (m.hidden ? 'Your user name and folders were replaced.' : 'Nothing was hidden.') + '</p>',
+      onOpen: (b) => requestAnimationFrame(() => fitPaths(b)),
+      yes: 'Show in folder', no: 'Done', onYes: () => send('open', { what: 'export' }),
+    });
+    else dialog({
+      // (.NET's "Access to the path '…' is denied." said plainly; any other error as it came)
+      title: 'The log wasn’t saved', lead: (/^Access to the path/i.test(m.error || '') ? 'Windows didn’t allow saving there.' : m.error || 'Something went wrong.') +
+        ' Pick another folder and try again.',
+      yes: 'Try again', no: 'Close', onYes: () => { if (exportId) send('export', { id: exportId, hide: exportHide }); },
+    });
+  }
+
+  // ================================================================ input
+
+  // Play from anywhere: the first start asks for the folder, then finishes the setup, then plays.
+  let pickedHere = false, setupSent = false, playAfterSetup = false;
+  function play() {
+    if (!S) return;
+    if (S.lastSession) endedSeen = S.lastSession.at;
+    if (S.firstStart) {
+      if (!S.game || !S.game.set) { pickedHere = true; send('pickGame'); return; }
+      if (!setupSent) { setupSent = true; send('finishSetup', { shortcut: wantShortcut }); }
+      playAfterSetup = true;
+      render(S);
+      return;
+    }
+    send('play');
+  }
+
+  // what a data-act does; LarpSlop.act(name, fn) adds one (fn(el, event))
+  const ACTS = {
+    drawer: (el) => { const id = el.dataset.drawer; if (openId === id) closeDrawer(); else openDrawer(id); },
+    close: () => closeDrawer(),
+    pickGame: () => { if (S && S.firstStart) pickedHere = true; send('pickGame'); },
+    play: play,
+    recheck: () => send('checkPc'),
+    stopGame: () => confirmStep('stopGame'),
+    vcredist: () => send('open', { what: 'vcredist' }),
+    export: (el) => exportLog(el.dataset.id),
+    openLog: (el) => openDrawer('log', { id: el.dataset.id }),
+    'shortcut-choice': (el) => { wantShortcut = !wantShortcut; el.setAttribute('aria-checked', String(wantShortcut)); },
+    // a switch: flips; with data-set="<key>" it is a setting the host keeps
+    tog: (el) => {
+      const on = el.getAttribute('aria-checked') !== 'true';
+      el.setAttribute('aria-checked', String(on));
+      const st = el.previousElementSibling;
+      if (st && st.classList.contains('state')) st.textContent = on ? 'On' : 'Off';
+      if (el.dataset.set) setting(el.dataset.set, on);
+    },
+    // Settings
+    cat: (el) => showCat(el.dataset.cat, false),
+    pickCache: () => send('pickCache'),
+    defaultCache: () => send('defaultCache'),
+    shortcut: (el) => {
+      const make = el.getAttribute('aria-checked') !== 'true';
+      el.setAttribute('aria-checked', String(make));
+      const st = el.previousElementSibling;
+      if (st && st.classList.contains('state')) st.textContent = make ? 'On' : 'Off';
+      send('shortcut', { make: make });
+    },
+    open: (el) => send('open', { what: el.dataset.what }),
+    clearPipelines: () => confirmStep('clearPipelines'),
+    clearShaders: () => confirmStep('clearShaders'),
+    keys: () => { keysOpen = !keysOpen; if (S) renderSettings(DRAWERS.settings.body, S); },
+    // the Log
+    logPick: (el) => pick(el.dataset.id, false),
+    logCopy: () => copyLines(),
+    follow: () => setFollow(!L.follow),
+    jump: () => { setFollow(true); $('.lview', logBox()).focus(); },
+    hit: (el) => goHit(Number(el.dataset.d)),
+  };
+
+  document.addEventListener('click', (e) => {
+    const seg = e.target.closest('.seg [role="radio"]');
+    if (seg) { segPick(seg); return; }
+    const a = e.target.closest('[data-act]');
+    if (!a || a.disabled || a.getAttribute('aria-disabled') === 'true') return;
+    const f = ACTS[a.dataset.act];
+    if (f) { e.preventDefault(); f(a, e); }
+  });
+
+  // a segmented control is a radio group (click, or the arrow keys); with data-set="<key>" on the group, a setting;
+  // with data-seg="<name>", SEGS[name](value)
+  function segPick(b) {
+    if (b.getAttribute('aria-disabled') === 'true') return;
+    const g = b.closest('.seg');
+    if (b.getAttribute('aria-checked') === 'true') return;
+    $$('[role="radio"]', g).forEach((x) => { const on = x === b; x.setAttribute('aria-checked', String(on)); x.tabIndex = on ? 0 : -1; });
+    if (g.dataset.set) setting(g.dataset.set, b.dataset.value);
+    if (g.dataset.seg && SEGS[g.dataset.seg]) SEGS[g.dataset.seg](b.dataset.value);
+  }
+
+  document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.in; if (k && INPUTS[k]) INPUTS[k](e.target, e); });
+  document.addEventListener('focusout', (e) => { const k = e.target.dataset && e.target.dataset.in; if (k && BLURS[k]) BLURS[k](e.target, e); });
+
+  document.addEventListener('keydown', (e) => {
+    if (!modal.hidden) {
+      if (e.key === 'Escape') { e.preventDefault(); closeDialog(false); }
+      else if (e.key === 'Tab') trap(e, $('.dialog', modal));
+      return;
+    }
+    const seg = e.target.closest && e.target.closest('.seg [role="radio"]');
+    if (seg && /^Arrow/.test(e.key)) {
+      const all = $$('[role="radio"]', seg.closest('.seg')).filter((x) => x.getAttribute('aria-disabled') !== 'true');
+      const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+      const next = all[(all.indexOf(seg) + d + all.length) % all.length];
+      if (next) { e.preventDefault(); next.focus(); segPick(next); }
+      return;
+    }
+    if (openId) {
+      const spec = DRAWERS[openId];
+      if (spec.keydown && spec.keydown(e) === true) return;
+      if (e.key === 'Escape') { e.preventDefault(); closeDrawer(); }
+      else if (e.key === 'Tab') trap(e, spec.el);
+    }
+  });
+
+  // Tab and Shift+Tab stay inside a drawer or the dialog
+  function trap(e, box) {
+    const f = $$('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])', box)
+      .filter((x) => !x.disabled && !x.hidden && x.offsetParent !== null);
+    if (!f.length) return;
+    const i = f.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && (i === f.length - 1 || i < 0)) { e.preventDefault(); f[0].focus(); }
+  }
+
+  // No browser behaviour inside the launcher: no context menu, no file dropped onto the window.
+  document.addEventListener('contextmenu', (e) => { if (!e.target.closest('textarea, input')) e.preventDefault(); });
+  document.addEventListener('dragover', (e) => e.preventDefault());
+  document.addEventListener('drop', (e) => e.preventDefault());
+
+  // ================================================================ the scene: a night skyline over water, painted
+
+  function rng(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const PAL = { sodium: [255, 196, 138], warm: [255, 226, 196], amber: [255, 158, 84], pink: [255, 84, 166], magenta: [206, 92, 255], white: [255, 244, 232], ice: [196, 228, 255] };
+  const pickColour = (R, table) => { let x = R() * table.reduce((s, t) => s + t[1], 0); for (const t of table) { if ((x -= t[1]) <= 0) return PAL[t[0]]; } return PAL[table[0][0]]; };
+  const rgba = (c, a) => 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')';
+  function glow(ctx, x, y, rx, ry, stops) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, ry / rx);
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    stops.forEach((s) => g.addColorStop(s[0], s[1]));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  function setup(canvas, w, h, dpr) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
+
+  // Nine towers on a 1280 x 800 grid (x from the left, h up from the water line), none left of 46 % of the width, so the
+  // wordmark's corner stays water and sky.
+  const TOWERS = [
+    { x: 592, w: 58, h: 92, kind: 'flat' }, { x: 640, w: 76, h: 168, kind: 'step' }, { x: 718, w: 50, h: 124, kind: 'slant' },
+    { x: 760, w: 98, h: 212, kind: 'tiers' }, { x: 850, w: 62, h: 290, kind: 'spire' }, { x: 906, w: 88, h: 222, kind: 'crown' },
+    { x: 990, w: 56, h: 306, kind: 'antenna' }, { x: 1042, w: 96, h: 172, kind: 'flat' }, { x: 1132, w: 158, h: 238, kind: 'step' },
+  ];
+  const FILL = ['#140c22', '#110a1f', '#170e27', '#0f0a1c', '#0d0918', '#130b21', '#0e091a', '#180e28', '#100a1d'];
+
+  function paintFar(canvas, w, h, dpr) {
+    const ctx = setup(canvas, w, h, dpr);
+    const R = rng(1987);
+    const sx = w / 1280, sy = h / 800;
+    const hz = Math.round(h * 0.6);
+    const cx = w * 0.72;
+
+    // the sky: a deliberate run from deep blue at the top through violet to a warm horizon (no murk up top)
+    let g = ctx.createLinearGradient(0, 0, 0, hz);
+    g.addColorStop(0, '#0b0f2e'); g.addColorStop(0.32, '#171442'); g.addColorStop(0.62, '#33185a'); g.addColorStop(0.86, '#5a1f5e'); g.addColorStop(1, '#7a2a62');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, w, hz);
+    g = ctx.createLinearGradient(0, hz, 0, h);
+    g.addColorStop(0, '#2c1238'); g.addColorStop(0.22, '#140b22'); g.addColorStop(1, '#040409');
+    ctx.fillStyle = g; ctx.fillRect(0, hz, w, h - hz);
+    // a cool breath high on the right
+    glow(ctx, w * 0.9, h * 0.06, w * 0.46, h * 0.32, [[0, 'rgba(80,110,240,.16)'], [1, 'rgba(0,0,0,0)']]);
+
+    // the city's own light in the haze behind it and the horizon glow, kept right of the wordmark's column
+    const G = document.createElement('canvas');
+    const gc = setup(G, w, h, dpr);
+    glow(gc, cx, hz, w * 0.44, h * 0.5, [[0, 'rgba(170,60,130,.42)'], [0.45, 'rgba(110,40,112,.2)'], [1, 'rgba(0,0,0,0)']]);
+    glow(gc, cx, hz, w * 0.5, h * 0.2, [[0, 'rgba(255,160,118,.55)'], [0.3, 'rgba(240,84,132,.26)'], [0.7, 'rgba(110,40,120,.08)'], [1, 'rgba(0,0,0,0)']]);
+    gc.globalCompositeOperation = 'destination-in';
+    let fade = gc.createLinearGradient(w * 0.36, 0, w * 0.52, 0);
+    fade.addColorStop(0, 'rgba(0,0,0,0)'); fade.addColorStop(1, 'rgba(0,0,0,1)');
+    gc.fillStyle = fade; gc.fillRect(0, 0, w, h);
+    ctx.drawImage(G, 0, 0, w, h);
+
+    const L = document.createElement('canvas');            // every light, bloomed later
+    const lc = setup(L, w, h, dpr);
+    lc.globalCompositeOperation = 'lighter';
+    const M = document.createElement('canvas');            // the tower masses, for the soft edge and the reflection
+    const mc = setup(M, w, h, dpr);
+
+    // far row: low hazy blocks, lighter than the towers (distance), a very few windows
+    ctx.save();
+    ctx.filter = 'blur(' + 2.5 * sx + 'px)';
+    ctx.fillStyle = '#2e1438';
+    for (let x = w * 0.46; x < w;) {
+      const bw = (18 + R() * 40) * sx;
+      const near = Math.min(1, Math.max(0, (x - w * 0.46) / (w * 0.12)));
+      const bh = (14 + Math.pow(R(), 1.4) * 80) * sy * (0.35 + 0.65 * near);
+      ctx.fillRect(x, hz - bh, bw, bh + 2);
+      for (let k = 0, m = Math.round((bw * bh) / 700); k < m; k++) {
+        lc.fillStyle = rgba(pickColour(R, [['sodium', 3], ['warm', 2]]), 0.12 + R() * 0.12);
+        lc.fillRect(x + 3 + R() * (bw - 6), hz - 5 - R() * (bh - 8), 1.6 * sx, 2.2 * sy);
+      }
+      x += bw * (0.6 + R() * 0.5);
+    }
+    ctx.restore();
+
+    // the nine towers: solid masses, lit floors in rows, a little rooftop furniture
+    const tints = [
+      [['sodium', 5], ['warm', 4], ['white', 1]], [['warm', 5], ['white', 3], ['sodium', 2]],
+      [['ice', 4], ['white', 3], ['warm', 1]], [['amber', 3], ['sodium', 4], ['warm', 2]],
+    ];
+    let beacon = null;
+    const rims = [], roofs = [];
+    TOWERS.forEach((T, i) => {
+      const x = T.x * sx, tw = T.w * sx, th = T.h * sy;
+      const top = hz - th;
+      const tiers = [];
+      const tier = (fx0, fw, f0, f1) => tiers.push({ x: x + tw * fx0, w: tw * fw, y0: hz - th * f0, y1: hz - th * f1 });
+      if (T.kind === 'step') { tier(0, 1, 0, 0.8); tier(0.16, 0.68, 0.8, 1); }
+      else if (T.kind === 'tiers') { tier(0, 1, 0, 0.62); tier(0.12, 0.76, 0.62, 0.84); tier(0.28, 0.44, 0.84, 1); }
+      else if (T.kind === 'spire') { tier(0, 1, 0, 0.9); tier(0.22, 0.56, 0.9, 1); }
+      else if (T.kind === 'slant') { tier(0, 1, 0, 0.86); }
+      else { tier(0, 1, 0, 1); }
+
+      mc.fillStyle = FILL[i % FILL.length];
+      tiers.forEach((t) => { mc.fillRect(t.x, t.y1, t.w, t.y0 - t.y1 + 3); roofs.push(t); });
+      mc.beginPath();
+      if (T.kind === 'slant') { mc.moveTo(x, hz - th * 0.86); mc.lineTo(x, top); mc.lineTo(x + tw, hz - th * 0.86 + 0.5); mc.closePath(); }
+      if (T.kind === 'crown') {
+        // a stepped crown, flat on top (a gable read as a house)
+        const s1 = { x: x + tw * 0.14, w: tw * 0.72, y1: top - 12 * sy }, s2 = { x: x + tw * 0.32, w: tw * 0.36, y1: top - 23 * sy };
+        mc.rect(s1.x, s1.y1, s1.w, top - s1.y1 + 1); mc.rect(s2.x, s2.y1, s2.w, s1.y1 - s2.y1 + 1);
+        roofs.push(s1, s2);
+      }
+      mc.fill();
+      if (T.kind === 'spire') {
+        const mx = x + tw / 2;
+        mc.fillRect(mx - 1.6 * sx, top - 48 * sy, 3.2 * sx, 50 * sy);
+        beacon = { x: mx, y: top - 50 * sy };
+      }
+      if (T.kind === 'antenna') {
+        const ax = x + tw * 0.68;
+        mc.fillRect(ax - 1, top - 36 * sy, 2, 38 * sy);
+        lc.fillStyle = 'rgba(255,72,72,.95)'; lc.beginPath(); lc.arc(ax, top - 37 * sy, 2.2, 0, Math.PI * 2); lc.fill();
+      }
+      if (T.kind === 'crown') { lc.fillStyle = rgba(PAL.pink, 0.8); lc.fillRect(x + 4 * sx, top + 7 * sy, tw - 8 * sx, 2 * sy); }
+
+      // windows: whole floors lit or dark, the same columns all the way up, so each tower reads as a building
+      const tint = tints[i % tints.length];
+      const p = 0.2 + R() * 0.22;
+      const colStep = 5.5 * sx, rowStep = 8 * sy, ww = 2.4 * sx, wh = 3.4 * sy;
+      tiers.forEach((t) => {
+        const inner = t.w - 9 * sx;
+        const cols = Math.max(1, Math.floor(inner / colStep));
+        const off = t.x + (t.w - (cols - 1) * colStep - ww) / 2;
+        for (let y = t.y1 + 7 * sy; y < t.y0 - 9 * sy; y += rowStep) {
+          const f = R();
+          const fm = f < 0.22 ? 0 : f < 0.32 ? 2.2 : 1;
+          if (!fm) continue;
+          let on = R() < p * fm;
+          let col = pickColour(R, tint);
+          for (let c = 0; c < cols; c++) {
+            if (R() < 0.16) { on = R() < p * fm; if (R() < 0.25) col = pickColour(R, tint); }
+            if (!on) continue;
+            lc.fillStyle = rgba(col, 0.4 + R() * 0.22);
+            lc.fillRect(off + c * colStep, y, ww, wh);
+          }
+        }
+      });
+      // a rim on the side that faces the glow
+      const facesRight = x + tw / 2 < cx;
+      tiers.forEach((t) => rims.push({ x: facesRight ? t.x + t.w - 1.2 : t.x, y0: t.y1, y1: t.y0 }));
+    });
+
+    // the masses with a soft 2 px edge, a thin roof line and a rim so the silhouettes hold against the glow
+    ctx.save(); ctx.filter = 'blur(' + 1.6 * sx + 'px)'; ctx.drawImage(M, 0, 0, w, h); ctx.restore();
+    ctx.save();
+    ctx.filter = 'blur(0.6px)';
+    roofs.forEach((t) => { ctx.fillStyle = 'rgba(255,170,200,.16)'; ctx.fillRect(t.x + 1, t.y1, t.w - 2, 1); });
+    rims.forEach((r) => {
+      const gr = ctx.createLinearGradient(0, r.y0, 0, r.y0 + (r.y1 - r.y0) * 0.7);
+      gr.addColorStop(0, 'rgba(255,150,176,.24)'); gr.addColorStop(1, 'rgba(255,150,176,0)');
+      ctx.fillStyle = gr; ctx.fillRect(r.x, r.y0, 1.2, (r.y1 - r.y0) * 0.7);
+    });
+    ctx.restore();
+
+    // a soft line of road lights under the city
+    for (let x = w * 0.47; x < w; x += (10 + R() * 14) * sx) {
+      lc.fillStyle = rgba(PAL.sodium, 0.22 + R() * 0.24);
+      lc.beginPath(); lc.arc(x, hz - 1.5, 1 + R() * 0.8, 0, Math.PI * 2); lc.fill();
+    }
+    lc.fillStyle = 'rgba(255,248,240,1)'; lc.beginPath(); lc.arc(beacon.x, beacon.y, 2.4, 0, Math.PI * 2); lc.fill();
+
+    // bloom: the lights a little out of focus, never a sparkle
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.filter = 'blur(18px)'; ctx.globalAlpha = 0.45; ctx.drawImage(L, 0, 0, w, h);
+    ctx.filter = 'blur(5px)'; ctx.globalAlpha = 0.4; ctx.drawImage(L, 0, 0, w, h);
+    ctx.filter = 'blur(1.2px)'; ctx.globalAlpha = 0.95; ctx.drawImage(L, 0, 0, w, h);
+    ctx.restore();
+    // mist where the towers meet the water
+    glow(ctx, w * 0.78, hz, w * 0.3, 80 * sy, [[0, 'rgba(176,72,132,.34)'], [0.55, 'rgba(132,48,112,.16)'], [1, 'rgba(0,0,0,0)']]);
+    glow(ctx, beacon.x, beacon.y, 14 * sx, 14 * sx, [[0, 'rgba(255,236,226,.5)'], [0.35, 'rgba(255,170,200,.14)'], [1, 'rgba(0,0,0,0)']]);
+
+    // reflection: the masses darken the lit water, the lights fall in long soft streaks
+    ctx.save();
+    ctx.beginPath(); ctx.rect(w * 0.4, hz, w * 0.6, h - hz); ctx.clip();
+    ctx.save();
+    ctx.translate(0, hz); ctx.scale(1, -1.05); ctx.translate(0, -hz);
+    ctx.filter = 'blur(6px)'; ctx.globalAlpha = 0.6; ctx.drawImage(M, 0, 0, w, h);
+    ctx.restore();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let k = 0; k < 8; k++) {
+      ctx.save();
+      ctx.translate(0, hz + k * 5 * sy); ctx.scale(1, -1.2); ctx.translate(0, -hz);
+      ctx.filter = 'blur(2.4px)'; ctx.globalAlpha = 0.22 - k * 0.022; ctx.drawImage(L, 0, 0, w, h);
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.translate(0, hz); ctx.scale(1, -1.4); ctx.translate(0, -hz);
+    ctx.filter = 'blur(12px)'; ctx.globalAlpha = 0.5; ctx.drawImage(L, 0, 0, w, h);
+    ctx.restore();
+    ctx.restore();
+
+    // slow water: long soft dark bands, a few warm ripples under the city
+    ctx.save();
+    ctx.filter = 'blur(1.5px)';
+    for (let y = hz + 4; y < h; y += 7 + R() * 9) {
+      const depth = (y - hz) / (h - hz);
+      ctx.fillStyle = 'rgba(5,4,12,' + (0.22 + R() * 0.22) + ')';
+      let x = -40;
+      while (x < w) { const len = 120 + R() * 320; if (R() < 0.55) ctx.fillRect(x, y, len, 2 + depth * 4); x += len + 40 + R() * 160; }
+    }
+    ctx.filter = 'blur(1.2px)';
+    for (let i = 0; i < 22; i++) {
+      const y = hz + 4 + Math.pow(R(), 1.6) * (h - hz) * 0.45;
+      const x = cx + (R() - 0.5) * w * 0.26 * (0.6 + (y - hz) / (h - hz));
+      ctx.fillStyle = rgba(R() < 0.7 ? PAL.sodium : PAL.pink, 0.07 + R() * 0.1);
+      ctx.fillRect(x, y, 18 + R() * 40, 1.4);
+    }
+    ctx.restore();
+
+    // the water line, only under the city
+    g = ctx.createLinearGradient(w * 0.46, 0, w, 0);
+    g.addColorStop(0, 'rgba(255,200,170,0)'); g.addColorStop(0.5, 'rgba(255,200,170,.3)'); g.addColorStop(1, 'rgba(255,200,170,.05)');
+    ctx.save(); ctx.filter = 'blur(1px)'; ctx.fillStyle = g; ctx.fillRect(w * 0.46, hz - 0.5, w * 0.54, 1.2); ctx.restore();
+  }
+
+  // the lens: two wide, soft washes of light in the right-hand corners (no discs, no specks)
+  function paintNear(canvas, w, h, dpr) {
+    const ctx = setup(canvas, w, h, dpr);
+    ctx.globalCompositeOperation = 'lighter';
+    glow(ctx, w * 0.96, h * 0.04, w * 0.3, h * 0.34, [[0, 'rgba(206,92,255,.07)'], [1, 'rgba(0,0,0,0)']]);
+    glow(ctx, w * 1.02, h * 0.98, w * 0.3, h * 0.3, [[0, 'rgba(255,158,84,.08)'], [1, 'rgba(0,0,0,0)']]);
+  }
+
+  function grainURL() {
+    const c = document.createElement('canvas');
+    c.width = c.height = 220;
+    const ctx = c.getContext('2d');
+    const img = ctx.createImageData(220, 220);
+    const R = rng(4242);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const light = R() < 0.5;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = light ? 255 : 0;
+      img.data[i + 3] = Math.floor(R() * R() * (light ? 38 : 70));
+    }
+    ctx.putImageData(img, 0, 0);
+    return c.toDataURL('image/png');
+  }
+
+  function paintScene() {
+    const far = $('.scene .far'), near = $('.scene .near');
+    const w = far.clientWidth, h = far.clientHeight;
+    if (!w || !h) return;                       // (a window never shown: nothing to paint)
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    try { paintFar(far, w, h, dpr); paintNear(near, w, h, dpr); } catch (e) { /* the ground colour stays */ }
+  }
+
+  // ================================================================ messages
+
+  function render(s) {
+    S = s;
+    // the first start: the folder picked here and accepted finishes the setup at once, with the shortcut choice
+    if (s.firstStart && s.game && s.game.set && pickedHere && !setupSent) { setupSent = true; send('finishSetup', { shortcut: wantShortcut }); }
+    if (!s.firstStart) setupSent = false;
+    if (playAfterSetup && !s.firstStart && !s.busy) { playAfterSetup = false; send('play'); }
+    renderStage(s);
+    renderDrawers(s);
+    tick();
+    // the drawer open when the launcher last closed comes back once (not on the first start, not while the game runs)
+    if (!lastTabDone) {
+      lastTabDone = true;
+      const t = s.settings && s.settings.lastTab, st = s.busy && s.busy.stage;
+      if (!openId && !s.firstStart && (t === 'settings' || t === 'log') && st !== 'running' && st !== 'starting') openDrawer(t, null, true);
+    }
+  }
+  let lastTabDone = false;
+
+  function receive(m) {
+    if (!m || !m.type) return;
+    if (m.type === 'state') { render(m.state); return; }
+    if (m.type === 'tab') {                     // (the tabs: play, settings, log)
+      if (m.tab === 'play') closeDrawer(); else if (DRAWERS[m.tab]) openDrawer(m.tab, null, true);
+      return;
+    }
+    const ids = Object.keys(DRAWERS);
+    for (let i = 0; i < ids.length; i++) { const d = DRAWERS[ids[i]]; if (d.message && d.message(m, S) === true) return; }
+    if (m.type === 'exporting') exporting();
+    if (m.type === 'exported') exported(m);
+  }
+
+  // ---------------------------------------------------------------- start
+
+  $('#mark').innerHTML = MARK;
+  $$('[data-icon]').forEach((e) => { e.outerHTML = icon(e.dataset.icon); });
+  try { $('.scene .grain').style.backgroundImage = 'url(' + grainURL() + ')'; } catch (e) { /* no grain */ }
+  paintScene();
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { paintScene(); fitPaths(document); drawLog(false); pcFade(); }, 120);
+  });
+
+  window.LarpSlop = {
+    receive: receive,
+    attachPreview: function (fn) { preview = fn; send('ready'); },
+    // the extension points for the drawers
+    send: send,
+    state: () => S,
+    drawer: drawer,
+    openDrawer: openDrawer,
+    closeDrawer: closeDrawer,
+    openId: () => openId,
+    act: (name, fn) => { ACTS[name] = fn; },
+    hooks: hooks,                               // hooks.exportLog(id): the Log drawer's own export
+    dialog: dialog,
+    closeDialog: closeDialog,
+    confirm: confirmStep,                       // 'stopGame' | 'clearPipelines' | 'clearShaders'
+    exportLog: exportLog,
+    // (for the preview's states) the Log's filter and search, as a player sets them
+    logView: {
+      filter: (f) => { const b = $('.seg[data-seg="filter"] [data-value="' + f + '"]', logBox()); if (b) segPick(b); },
+      search: (q) => { const i = $('[data-in="search"]', logBox()); if (i) i.value = q; L.q = q; research(); },
+    },
+    ui: { patch: patch, icon: icon, esc: esc, n: n, plural: plural, mins: mins, clockText: clockText, hhmm: hhmm, since: since, gbText: gbText,
+          sizeText: sizeText, sep: SEP, judge: judge },
+  };
+  if (webview) {
+    webview.addEventListener('message', (e) => receive(e.data));
+    send('ready');
+  }
+})();
