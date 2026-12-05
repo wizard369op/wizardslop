@@ -1399,6 +1399,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // What the run was given, before anything here can fail (`LARP_CONFIG_LINE=0`: not said).
+    crate::configline::log();
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.

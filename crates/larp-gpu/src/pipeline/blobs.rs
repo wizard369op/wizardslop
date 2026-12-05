@@ -268,6 +268,30 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// For a crash report: the pipeline creations running now, as
+/// [`removal_note`] says them; nothing is waited for (the faulting thread
+/// may hold the list's lock: then that is said instead).
+pub(crate) fn crash_note() -> String {
+    use std::fmt::Write;
+    let now = crate::host::now_us();
+    let Ok(calls) = CALLS.try_lock() else {
+        return "pipelines: the list of creations running is locked (its thread may be the one that faulted)".to_owned();
+    };
+    let mut text = String::from("pipelines: ");
+    if calls.is_empty() {
+        text.push_str("no creation running");
+    }
+    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+        let _ = write!(
+            text,
+            "{}{what} of {name} running for {:.1} ms on thread {thread}",
+            if i == 0 { "" } else { "; " },
+            now.saturating_sub(*since) as f64 / 1000.0
+        );
+    }
+    text
+}
+
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {

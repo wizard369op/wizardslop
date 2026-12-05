@@ -476,9 +476,16 @@ fn title_priority(asked: i32) -> i32 {
 /// -3.5 ms, p90 -14 ms; driving -1.5 ms at equal draws); larp translates on
 /// the title's threads, so its effect here is not known. "Time critical"
 /// (the title's audio) is left as asked.
-fn capped(priority: i32) -> i32 {
-    static CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let cap = *CAP.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITY_CAP").is_some_and(|v| v == "1"));
+///
+/// Asked at every call, so that `LARP_AB` naming it (diagnostics builds)
+/// turns it while the title runs; the threads that have their priority
+/// already are capped or given it back by [`title_priorities`].
+fn title_capped() -> bool {
+    larp_gpu::asked!("LARP_TITLE_PRIORITY_CAP")
+}
+
+/// `priority` with "above normal" (1) and "highest" (2) made normal when `cap`.
+fn capped(priority: i32, cap: bool) -> i32 {
     const NORMAL: i32 = 0;
     const HIGHEST: i32 = 2;
     if cap && (1..=HIGHEST).contains(&priority) { NORMAL } else { priority }
@@ -489,8 +496,86 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
+    #[cfg(feature = "diagnostics")]
+    keep_priority(thread, priority);
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, capped(priority)) }
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, capped(priority, title_capped())) }
+}
+
+/// The threads the title gave a priority, while `LARP_AB` names the cap: a
+/// handle of ours on each and the priority it asked for last (after
+/// [`title_priority`]), for [`title_priorities`] to cap or give back while
+/// the title runs.
+#[cfg(feature = "diagnostics")]
+static PRIORITIES: std::sync::Mutex<Vec<(isize, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// With `LARP_AB` naming the cap: keeps a handle on `thread` with the
+/// priority the title asked for ([`PRIORITIES`]), and starts the thread that
+/// caps the priorities and gives them back as the phases turn. Nothing in
+/// any other run.
+#[cfg(feature = "diagnostics")]
+fn keep_priority(thread: *mut c_void, priority: i32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId};
+    if larp_gpu::switched("LARP_TITLE_PRIORITY_CAP").is_none() {
+        return;
+    }
+    // SAFETY: the title passes a thread handle (its own pseudo handle as a
+    // rule); the copy is ours and is kept for the run.
+    let ours = unsafe {
+        let mut ours: HANDLE = std::ptr::null_mut();
+        let process = GetCurrentProcess();
+        if DuplicateHandle(process, thread, process, &mut ours, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+            return;
+        }
+        ours
+    };
+    // SAFETY: a plain query of a live handle.
+    let id = unsafe { GetThreadId(ours) };
+    let mut kept = PRIORITIES.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: as above.
+    match kept.iter_mut().find(|(known, _)| id != 0 && unsafe { GetThreadId(*known as HANDLE) } == id) {
+        Some(known) => {
+            known.1 = priority;
+            // SAFETY: the copy made above, not kept.
+            unsafe { CloseHandle(ours) };
+        }
+        None => kept.push((ours as isize, priority)),
+    }
+    drop(kept);
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        let watch = || {
+            let mut applied = title_capped();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let now = title_capped();
+                if now != applied {
+                    applied = now;
+                    let threads = title_priorities(now);
+                    tracing::info!(threads, capped = now, "thread priorities: the title's capped or given back at an A/B phase's turn");
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("larp-priorities".into()).spawn(watch) {
+            tracing::warn!(error = %e, "thread priorities: no thread to cap the title's and give them back; the A/B changes new calls only");
+        }
+    });
+}
+
+/// Puts on every thread the title gave a priority what it asked for, capped
+/// when `cap` ([`capped`]). How many threads took it.
+#[cfg(feature = "diagnostics")]
+fn title_priorities(cap: bool) -> usize {
+    use windows_sys::Win32::Foundation::HANDLE;
+    let kept = PRIORITIES.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter()
+        // SAFETY: handles of ours on the title's threads; a thread that has
+        // ended refuses, which is counted as not taken.
+        .filter(|&&(thread, priority)| unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(thread as HANDLE, capped(priority, cap)) != 0
+        })
+        .count()
 }
 
 pub(crate) fn module() -> HleModule {
@@ -675,7 +760,16 @@ mod host {
 
 #[cfg(test)]
 mod title_priority_tests {
-    use super::title_priority;
+    use super::{capped, title_priority};
+
+    /// The cap makes "above normal" and "highest" normal and nothing else;
+    /// without it every priority is as asked.
+    #[test]
+    fn the_cap_takes_above_normal_and_highest_to_normal() {
+        let asked = [-15, -2, -1, 0, 1, 2, 15];
+        assert_eq!(asked.map(|p| capped(p, true)), [-15, -2, -1, 0, 0, 0, 15]);
+        assert_eq!(asked.map(|p| capped(p, false)), asked);
+    }
 
     #[test]
     fn the_two_lowest_become_below_normal_and_the_rest_stay() {

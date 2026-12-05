@@ -37,6 +37,20 @@ run waves of 32 and 64 lanes:
   menu's pipeline hold (`h<seconds>`).
 - `larp translate` with `LARP_TRANSLATE_RUN_PATH=1` runs a whole archive
   through the run's translation and lists each program it drops.
+
+When something goes wrong:
+
+- A crash report (printed, and appended to `crashes.log` in the title's data
+  folder) names the host pipelines being made at that moment, with their
+  shaders: a driver that faults while it compiles points at them.
+  `LARP_SKIP_PIPELINES=<hash>,...` leaves out the pipelines with those
+  shaders; `LARP_PIPELINE_WORKERS=1` makes pipelines one at a time.
+- The log starts with the build and every `LARP_*` variable the run was given
+  (`config:` lines; `LARP_CONFIG_LINE=0` leaves them out). They show your
+  folders: edit those out before you post a log if you like.
+- Diagnostics builds (`--features diagnostics`): `LARP_AB=<seconds>,<switch>,...`
+  turns switches on and off while the title runs, so one run measures both
+  sides.
 ## Building
 
 Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a

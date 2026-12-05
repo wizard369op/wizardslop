@@ -33,6 +33,17 @@ pub(crate) const MAX_FRAMES: usize = 40;
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// What the layers above add to every crash report: the host pipelines being
+/// made at that moment, which name the shaders when a driver's compiler
+/// faults. It must not wait for a lock (the faulting thread may hold it).
+static NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Adds `note`'s text to every crash report from now on (the first one
+/// given; later ones are ignored).
+pub fn add_crash_note(note: fn() -> String) {
+    let _ = NOTE.set(note);
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -498,6 +509,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(note) = NOTE.get() {
+        line(format!("  {}", note()));
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists

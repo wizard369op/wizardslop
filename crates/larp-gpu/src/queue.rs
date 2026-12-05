@@ -1014,6 +1014,12 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    // Diagnostics: the in-run A/B's phases turn at a present (`LARP_AB`).
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::switch::noop();
+        crate::ab::presented(|_, _, _| {});
+    }
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }

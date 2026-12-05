@@ -135,6 +135,8 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // A fault in a driver while it compiles: the report names the pipelines being made.
+    larp_loader::add_crash_note(larp_hle::modules::d3d12x::pipelines_in_creation);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).

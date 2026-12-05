@@ -1,0 +1,378 @@
+//! Every `LARP_*` variable the layer reads: its name, a line about it, its
+//! default, and how its value is read (after our AMD VIctory fork's switch
+//! catalog). The start-of-run configuration line (`crate::configline`) says
+//! each one's default from here, and the in-run A/B (`crate::ab`) asks here
+//! whether a switch it is given can change while the title runs.
+//!
+//! The line is taken from the comment where the variable is read, which says
+//! more. The variables are read in every crate of the workspace; the list is
+//! kept here, where the line that logs them is, and a test reads the
+//! workspace's sources so that none is added without its entry.
+
+/// How a variable's value is read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reads {
+    /// `crate::asked!`: on with `1` alone, asked where it acts; `LARP_AB` may
+    /// turn it on and off while the title runs.
+    Asked,
+    /// `crate::asked_on!`: off with `0` alone, asked where it acts; `LARP_AB`
+    /// may turn it.
+    #[allow(dead_code)] // (no switch is read so yet)
+    AskedOn,
+    /// On with `1` alone, read once.
+    One,
+    /// Off with `0` alone, read once.
+    Zero,
+    /// On when set to anything but `0` or nothing, read once.
+    NotZero,
+    /// On when set at all, `0` too, read once.
+    Set,
+    /// A value: a folder, a file, a number, a list or a word.
+    Value,
+}
+
+/// What is known of a variable.
+pub(crate) struct About {
+    /// What it does, in a line.
+    #[cfg_attr(not(test), allow(dead_code))]
+    // (for a reader of this file, and the panel to come)
+    pub text: &'static str,
+    /// What is in force when it is not set: `off`, `on`, a number, or words.
+    pub default: &'static str,
+    pub reads: Reads,
+}
+
+const fn off(name: &'static str, reads: Reads, text: &'static str) -> (&'static str, About) {
+    (
+        name,
+        About {
+            text,
+            default: "off",
+            reads,
+        },
+    )
+}
+
+const fn on(name: &'static str, reads: Reads, text: &'static str) -> (&'static str, About) {
+    (
+        name,
+        About {
+            text,
+            default: "on",
+            reads,
+        },
+    )
+}
+
+const fn value(
+    name: &'static str,
+    default: &'static str,
+    text: &'static str,
+) -> (&'static str, About) {
+    (
+        name,
+        About {
+            text,
+            default,
+            reads: Reads::Value,
+        },
+    )
+}
+
+use Reads::{Asked, NotZero, One, Set, Zero};
+
+/// By name without `LARP_`, in order.
+#[rustfmt::skip]
+const SWITCHES: &[(&str, About)] = &[
+    value("AB", "unset", "Diagnostics builds: <seconds>,<switch>[,..] turns the named switches on and off while the title runs, every combination in turn, with a phase line at each phase's end; screen<seconds>,<switch>[,..] does it by a 12-run screening design. Only switches read as `asked` here can be named."),
+    off("AB_NOOP", Asked, "Changes nothing. A self A/B of it (LARP_AB=30,LARP_AB_NOOP) reads the measurement's own noise: its effect must be 0 within its error."),
+    value("AFTERMATH", "unset", "NVIDIA Aftermath's crash dumps are written to this folder (builds with the aftermath feature; not under Wine)."),
+    value("AFTERMATH_PATH", "unset", "The folder of the Aftermath library, when it is not beside the program."),
+    off("ALIAS_POOL_DUMP", One, "The report of the title's alias pool also lists the ranges its buffer copies and windows cover."),
+    value("ALIAS_SHARE", "by the card's budget", "1 or 0: whether the host copies of the title's alias pool share memory as the title's resources share pages. Unset, they do only on a card with a small budget."),
+    off("ASK_WHY", One, "Diagnostics builds: every refresh of a host copy is classified by who asked for it, its declared bytes and the title's events over them."),
+    value("CACHE_DIR", "the user's cache folder", "The folder for all derived data (translated shaders, pipeline blobs, the DirectStorage store). Always outside the repository."),
+    value("CAPTURE", "unset", "Presented frames whose number is a power of two are saved in this folder as PNG files at half size; F7, or a file named now in it, saves the next frame."),
+    value("CAPTURE_FRAMES", "unset", "A list of frame numbers saved too, their draws traced at debug level; a single number is also how many frames a capture on demand takes."),
+    off("CAPTURE_WORLD", Set, "With LARP_CAPTURE: every 16th frame before the world and every 8th in it is saved."),
+    value("CAPTURE_WORLD_EVERY", "8", "With LARP_CAPTURE_WORLD: every nth frame in the world is saved instead of every 8th."),
+    off("CARD_TIMES", NotZero, "The card's time is summed by the program that ran (timestamps in the host lists) and reported with the periodic lines."),
+    on("CONFIG_LINE", Zero, "The start of every run writes the build and every LARP_* variable the process was given, sorted, with the catalog's default of each switch it knows. LARP_CONFIG_LINE=0 is a log without these lines; nothing else changes."),
+    value("CORES", "fast", "Where threads may run: fast (the title's threads and the frame threads on the host's better cores), title (the title's console masks translated to host cores), free (nothing bound)."),
+    off("D3D12_DEBUG", Set, "The D3D12 debug layer, in every build."),
+    off("D3D12_DRED", Set, "Device-removed extended data: the host keeps each list's commands by kind and how far the card came, for the report of a removed device; host objects are named."),
+    off("D3D12_GBV", Set, "With LARP_D3D12_DEBUG: GPU-based validation, and the pipeline watchdog is fed whatever a frame takes."),
+    value("DATA_DIR", "the user's data folder", "The folder for what titles write and must keep (saves, settings). Never inside the cache."),
+    value("DLSS_JITTER", "unset", "negate: the jitter given to DLSS has its sign turned."),
+    off("DLSS_LOG", One, "NGX writes its own log lines."),
+    value("DLSS_PATH", "unset", "The folder of the DLSS model, searched after the program's own."),
+    value("DLSS_PRESET", "M", "The DLSS preset, as a letter or its number."),
+    off("DSTORAGE_CACHE_CHECK", One, "Diagnostics builds: a hit of the DirectStorage store is decoded as well and the two compared."),
+    value("DSTORAGE_CACHE_GB", "256", "The most the DirectStorage store of decoded results keeps on disk, in GB."),
+    value("DUMP_DRAW_BYTES", "unset", "Diagnostics builds: <hash>[:<follow>..][,..]: the bytes the draws of these programs read are dumped with a captured frame."),
+    off("DUMP_TARGETS", Set, "Diagnostics builds, with LARP_CAPTURE: the targets, cells and bytes of every captured frame are dumped, not only of one asked for on demand."),
+    value("DXIL", "the newest Windows SDK's", "The dxil.dll the offline translator's validator loads (larp translate --validate)."),
+    value("EMIT_DUMP", "unset", "larp translate --list: every emitted shader is written to this folder as a file."),
+    value("FRAME_GENERATION", "the saved setting", "Overrides the setting for this run: off, 2x, 3x or 4x pictures generated between the title's frames."),
+    value("FRAME_GENERATOR", "the saved setting", "Overrides the setting for this run: dlss or fsr generates the pictures between the title's frames."),
+    value("FRAME_RATE", "the saved setting", "Overrides the setting for this run: 30, 40 or 60 frames a second the title aims for."),
+    value("FSR_PATH", "unset", "The folder of amd_fidelityfx_loader_dx12.dll; without it FSR and FSR frame generation are not there."),
+    value("GAME_DIR", "unset", "The game's folder, for the commands that take no path."),
+    off("GPU_TIMING", Set, "Diagnostics builds: each list of a submission runs and is timed on its own, slow ones logged with their commands. In every build, set at all, nothing is sent ahead: submissions and presents settle their flights at once."),
+    off("HEAP_CHECK", One, "Diagnostics builds: what went up of the graphics heap is checked against title memory at each flip and at each list's submission."),
+    value("HOST_MAX_WAVE", "the card's widest", "Shaders are translated as on a host whose waves have at most this many lanes (32: the form NVIDIA runs, on a card that also runs 64). Read once when the device is made; part of the translations."),
+    value("INPUT_SCRIPT", "unset", "A file of pad actions by time, played on the first pad slot."),
+    off("KEPT_CHECK", One, "Diagnostics builds: a texture change answered from the kept levels is still read and detiled, and its pieces' hashes are compared with what filled the kept texture."),
+    value("LOG", "info (diagnostics builds: info,larp=debug)", "The log filter, as tracing's EnvFilter reads it (falls back to RUST_LOG). A release build logs info and above whatever it asks."),
+    off("LOOP_REPORT", NotZero, "Diagnostics builds: every translated loop that ends at the loop limit and not by its own test is named once. Part of the shader translations."),
+    off("MESH_EDGE_FLAGS", One, "A mesh primitive's corner is read as a 9-bit vertex index with its edge flag above it, not as ten bits of index. Part of the shader translations."),
+    off("NAME_OBJECTS", Set, "Host objects are given names, for captures and crash reports."),
+    off("NOTE_BUFFERS", One, "Host objects of 1 MiB or more are logged as they are made and as they go."),
+    off("ONE_QUEUE", One, "The title's compute queues' submissions run on the graphics host queue too, in the order they are submitted. Read once when the queues are made."),
+    off("PERF_OVERLAY", NotZero, "The performance panel is shown from the start (F9 shows and hides it)."),
+    value("PIPELINE_WORKERS", "three quarters of the processors, 2 to 24", "How many threads make host pipelines (1 to 24; 1: one driver compile at a time)."),
+    off("PIX", Set, "PIX's capture libraries are loaded before the device is made."),
+    off("PLAIN_SAVES", One, "Saves are written and read unencrypted (a patch of one function of the title, refused on any other build of it)."),
+    value("RECORD", "unset", "Diagnostics builds: the pass recorder. A list of program hashes (8 or 16 hex digits, :c for constants only): everything their executions read and write is copied on the card."),
+    value("RECORD_BACKLOG_MB", "1536", "The pass recorder: the most read-back memory that may wait for its writer, in MB."),
+    value("RECORD_CHUNK_MB", "128", "The pass recorder: the size of a read-back chunk of the toggle, in MB."),
+    value("RECORD_CONSTANTS", "512", "The pass recorder: the most constant ranges recorded a frame."),
+    value("RECORD_COPIES", "64", "The pass recorder: the most texture copies recorded a frame."),
+    value("RECORD_CROP", "unset", "The pass recorder: x,y,w,h in fractions of each texture; only that part is copied."),
+    value("RECORD_DEPTH", "1", "The pass recorder: 0 leaves depth textures out."),
+    value("RECORD_FIRST", "4", "The pass recorder: how many executions of a watched program are recorded in full a frame."),
+    off("RECORD_FLASH", One, "The pass recorder: a flash in the presented picture triggers the save of the ring."),
+    value("RECORD_POOL_MB", "1024", "The pass recorder: the toggle's pool of read-back buffers, in MB."),
+    value("RECORD_RING_MB", "2048", "The pass recorder: the ring's buffer on the card, in MB."),
+    value("RECORD_TOGGLE_GB", "40", "The pass recorder: the most one toggled session writes to disk, in GB."),
+    value("REFLEX", "the saved setting", "Overrides the setting for this run: off, on or boost (NVIDIA Reflex; NVIDIA cards)."),
+    value("RELAUNCHED_FROM", "unset", "Set by larp itself in the process it starts again: an inherited handle of the process it replaces. Not for a user to set."),
+    value("RESOLUTION", "the saved setting", "Overrides the setting for this run: the output size, one of 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720."),
+    value("RT_POSITIONS_MB", "512", "The size of the ray tracing positions pool, in MiB (1 to 4095)."),
+    off("RT_WHOLE", Set, "Ray tracing's buffers are made whole, not reserved and mapped piece by piece, whatever the device has (for a frame capture)."),
+    value("SDL_PATH", "the program's folder", "The folder SDL3.dll is loaded from, for pads XInput does not see."),
+    value("SHADER_LOOP_LIMIT", "1048576", "Diagnostics builds: the most times a translated loop runs per entry (decimal or 0x hex, at least 1). Part of the shader translations."),
+    value("SHADER_NAMES", "unset", "A file of lines hash<TAB>name: the names programs carry in the card's time sums and in marks."),
+    value("SHADER_OPT", "every pass", "Which clean-up passes run over a translated shader: 0 none, or a number of bits (1 dead code, 2 constants, 4, 8, 16, 32, 64). Part of the shader translations."),
+    value("SHADER_REPLACE", "shader-replace beside the program", "The folder of the compiled replacement shaders."),
+    value("SHADER_SAVE", "unset", "Each shader is written to this folder as the title gave it and as translated, by its hash."),
+    value("SHARPENING", "the saved setting", "Overrides the setting for this run: off, or 0.1 to 1, the sharpening of the upscaled picture."),
+    value("SKIP_PIPELINES", "unset", "A list of 16-digit shader hashes: the draws and dispatches of pipelines with these shaders are left out."),
+    value("STACKS", "unset", "Diagnostics builds: a list of seconds from the start; every thread's stack is printed at each."),
+    value("STALL_S", "20", "The seconds without a new frame after which a stall is reported (0: never)."),
+    off("STREAMED_FINAL_CHECK", One, "Diagnostics builds: each final range of the streamed chunks is checksummed at its first copy and again whenever a copy of it is passed over."),
+    value("SUBRENDER_WORKERS", "8", "How many recording threads the title runs (5, the title's own, to 8)."),
+    value("TEXTURE_DETAIL", "the saved setting", "Overrides the setting for this run: full, 1 level down or 2 levels down for streamed textures."),
+    on("TITLE_PRIORITIES", Zero, "The title's idle and lowest threads run at below normal priority. LARP_TITLE_PRIORITIES=0: as the title sets them."),
+    off("TITLE_PRIORITY_CAP", Asked, "The title's above-normal and highest threads run at normal priority; time critical stays. Named in LARP_AB, the priorities of every thread the title gave one are capped or given back within half a second of a phase's turn."),
+    off("TRACY_FINE", One, "Builds with the tracy feature: the fine zones are gathered too."),
+    value("TRACY_WAIT", "unset", "Builds with the tracy feature: the program waits this many seconds at its start for a profiler to connect."),
+    value("TRANSLATE_ONLY", "unset", "larp translate: a list of container hashes; only these are translated."),
+    off("TRANSLATE_RUN_PATH", One, "larp translate: only what a run's translation, with its second tries, makes of each container; the programs a run drops are tallied by reason."),
+    value("UPSCALER", "the saved setting", "Overrides the setting for this run: off (the title's own upscaler, unhooked), dlss or fsr."),
+    value("UPSCALER_SCALE", "the saved setting", "Overrides the setting for this run: quality, balanced, performance or ultra performance, the render size while DLSS or FSR upscales."),
+    value("VIEW_LIMIT", "unset", "larp translate: translate as on a host whose view heap is capped at this null slot."),
+    off("WARP", One, "larp translate --pipelines: the software adapter makes the pipelines, not the card."),
+    value("WATCH_PICKS", "unset", "Diagnostics builds: <hash>:u<n>:s<slot>+<dword>:<offsets>[:..]: the views one program picks from the heap are watched and logged."),
+    off("WCHEAP_FINAL_CHECK", One, "Diagnostics builds: each final range of the write-combined heap is checksummed at its first copy and again whenever a copy of it is passed over."),
+    off("WRITERS", One, "Diagnostics builds: who writes write-watched title memory is named (read-only blocks and faults). A run with it says nothing about frame time."),
+];
+
+/// What is known of the variable `name` (with or without `LARP_`).
+pub(crate) fn about(name: &str) -> Option<&'static About> {
+    let name = name.strip_prefix("LARP_").unwrap_or(name);
+    SWITCHES
+        .binary_search_by_key(&name, |(n, _)| n)
+        .ok()
+        .map(|at| &SWITCHES[at].1)
+}
+
+/// Whether `name` is a switch `LARP_AB` can turn while the title runs.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))] // (the A/B's question)
+pub(crate) fn changes(name: &str) -> bool {
+    about(name).is_some_and(|a| matches!(a.reads, Reads::Asked | Reads::AskedOn))
+}
+
+/// Every variable the catalog knows, in name order and without `LARP_`: what
+/// the start-of-run configuration line says of each.
+pub(crate) fn all() -> impl Iterator<Item = (&'static str, &'static About)> {
+    SWITCHES.iter().map(|(name, about)| (*name, about))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    #[test]
+    fn names_are_found_with_and_without_the_prefix_and_stand_in_order() {
+        for pair in SWITCHES.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "{} stands before {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        assert!(
+            about("LARP_TITLE_PRIORITY_CAP").is_some() && about("TITLE_PRIORITY_CAP").is_some()
+        );
+        assert!(about("LARP_NONE_SUCH").is_none());
+        assert!(changes("LARP_AB_NOOP") && changes("TITLE_PRIORITY_CAP"));
+        assert!(!changes("LARP_ONE_QUEUE") && !changes("LARP_NONE_SUCH"));
+    }
+
+    #[test]
+    fn every_entry_says_what_it_does_and_its_default() {
+        for (name, about) in SWITCHES {
+            assert!(
+                !about.text.is_empty() && about.text.ends_with('.'),
+                "{name}"
+            );
+            assert!(
+                !about.text.contains('\n') && !about.default.is_empty(),
+                "{name}"
+            );
+            match about.reads {
+                Reads::Value => {}
+                // A switch is on or off.
+                _ => assert!(
+                    matches!(about.default, "on" | "off"),
+                    "{name}: {}",
+                    about.default
+                ),
+            }
+            // What is on by default is read so, and the other way round.
+            match about.reads {
+                Reads::AskedOn | Reads::Zero => assert_eq!(about.default, "on", "{name}"),
+                Reads::Asked | Reads::One | Reads::NotZero | Reads::Set => {
+                    assert_eq!(about.default, "off", "{name}")
+                }
+                Reads::Value => {}
+            }
+        }
+    }
+
+    /// The files of the port itself, which name switches that are not ones
+    /// (their tests' and examples').
+    const OWN: [&str; 4] = ["ab.rs", "catalog.rs", "configline.rs", "switch.rs"];
+
+    /// Every `.rs` file of the workspace's crates and programs but [`OWN`].
+    fn sources() -> Vec<PathBuf> {
+        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !(path.parent().is_some_and(|p| p.ends_with("larp-gpu/src"))
+                        && OWN
+                            .iter()
+                            .any(|own| path.file_name().is_some_and(|f| f == *own)))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let mut found = Vec::new();
+        for part in ["crates", "apps"] {
+            walk(&workspace.join(part), &mut found);
+        }
+        assert!(
+            found.len() > 100,
+            "the workspace's sources: {} files",
+            found.len()
+        );
+        found
+    }
+
+    /// The names after `LARP_` in `text`: capitals, digits and underscores.
+    fn names(text: &str) -> impl Iterator<Item = &str> {
+        text.match_indices("LARP_").filter_map(move |(at, _)| {
+            // (`XLARP_Y` is not one.)
+            if text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            let rest = &text[at + 5..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = rest[..end].trim_end_matches('_');
+            (!name.is_empty()).then_some(name)
+        })
+    }
+
+    #[test]
+    fn names_are_cut_out_of_text() {
+        let text =
+            r#"var("LARP_A_1") `LARP_B=1`; LARP_C. LARP_... XLARP_D LARP_e larp_f (LARP_G_)"#;
+        assert_eq!(names(text).collect::<Vec<_>>(), ["A_1", "B", "C", "G"]);
+    }
+
+    /// Every `LARP_` name in the workspace's sources, in code or in a
+    /// comment, has its entry; and every entry is a name the sources hold.
+    #[test]
+    fn every_name_in_the_source_is_in_the_catalog() {
+        let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for path in sources() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for name in names(&text) {
+                found.entry(name.to_owned()).or_insert_with(|| path.clone());
+            }
+        }
+        let missing: Vec<String> = found
+            .iter()
+            .filter(|(name, _)| about(name).is_none())
+            .map(|(name, path)| format!("LARP_{name} ({})", path.display()))
+            .collect();
+        assert!(missing.is_empty(), "not in the catalog: {missing:?}");
+        // The port's own three are named in its own files, which are not read here.
+        let own: BTreeSet<&str> = ["AB", "AB_NOOP", "CONFIG_LINE"].into();
+        let gone: Vec<&str> = SWITCHES
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !found.contains_key(*name) && !own.contains(name))
+            .collect();
+        assert!(gone.is_empty(), "in the catalog, in no source: {gone:?}");
+    }
+
+    /// The switches asked through `asked!` and `asked_on!` anywhere in the
+    /// workspace are the ones the catalog says `LARP_AB` can turn, with the
+    /// default the macro gives them.
+    #[test]
+    fn the_switches_that_change_are_the_ones_asked_where_they_act() {
+        let mut asked: BTreeMap<String, Reads> = BTreeMap::new();
+        for path in sources() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (call, reads) in [
+                ("asked!(\"LARP_", Reads::Asked),
+                ("asked_on!(\"LARP_", Reads::AskedOn),
+            ] {
+                for (at, _) in text.match_indices(call) {
+                    let rest = &text[at + call.len()..];
+                    let name = &rest[..rest.find('"').unwrap()];
+                    let was = asked.insert(name.to_owned(), reads);
+                    assert!(
+                        was.is_none_or(|was| was == reads),
+                        "LARP_{name} is asked both ways"
+                    );
+                }
+            }
+        }
+        // `LARP_AB_NOOP` is asked in `switch.rs`, one of the files left out.
+        asked.insert("AB_NOOP".to_owned(), Reads::Asked);
+        let said: BTreeMap<String, Reads> = SWITCHES
+            .iter()
+            .filter(|(_, about)| matches!(about.reads, Reads::Asked | Reads::AskedOn))
+            .map(|(name, about)| ((*name).to_owned(), about.reads))
+            .collect();
+        assert_eq!(asked, said);
+    }
+}

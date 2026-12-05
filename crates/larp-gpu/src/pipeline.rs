@@ -945,6 +945,12 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// For crash reports (`larp_loader::add_crash_note`): the host pipelines
+/// being made at that moment, with their shaders (`blobs::crash_note`).
+pub fn pipelines_in_creation() -> String {
+    blobs::crash_note()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {

@@ -1167,7 +1167,10 @@ fn next() -> Arc<Pending> {
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
+    // `LARP_PIPELINE_WORKERS=<1..=24>`: that many in place of three quarters of the
+    // processors (1: one compile at a time, for a driver that faults with several).
+    let asked = std::env::var("LARP_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let workers = asked.map_or((logical * 3 / 4).clamp(2, 24), |n| n.clamp(1, 24));
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }

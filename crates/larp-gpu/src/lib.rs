@@ -17,6 +17,16 @@
 
 mod submitzones;
 pub mod framewaits;
+/// Diagnostics: switches turned on and off while the title runs (`LARP_AB`).
+#[cfg(feature = "diagnostics")]
+mod ab;
+/// Every `LARP_*` variable the layer reads, with its default.
+mod catalog;
+/// The start of a run's `config:` lines: the build and the `LARP_*` variables given.
+mod configline;
+/// The switches read where they act (`asked!`, `asked_on!`).
+#[doc(hidden)]
+pub mod switch;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -123,6 +133,18 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+/// Whether `switch` is on now, if it is one of those `LARP_AB` turns on and
+/// off while the title runs (`ab`); `None` for any other, and in a build
+/// without the `diagnostics` feature.
+pub fn switched(switch: &str) -> Option<bool> {
+    #[cfg(feature = "diagnostics")]
+    return ab::pick(switch);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = switch;
+        None
+    }
+}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
