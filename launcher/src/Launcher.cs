@@ -442,6 +442,9 @@ namespace LarpSlop
             set["seriesSBlocked"] = seriesSBlocked;
             set["frameRate"] = Switches.FrameRate(store);
             set["frameRateExtra"] = Switches.ExtraFrameRate(store.Text("extra", "")) ?? "";      // (it wins over frameRate)
+            set["skipIntro"] = store.Flag("skip_intro", false);
+            set["stretch"] = store.Flag("stretch", false);
+            set["keepGameTaa"] = store.Flag("keep_game_taa", false);
             set["extra"] = store.Text("extra", "");
             set["lastTab"] = store.Text("last_tab", "play");
             s["settings"] = set;
@@ -620,6 +623,10 @@ namespace LarpSlop
             switch (key)
             {
                 case "perfPanel": store.Set("perf_panel", value is bool && (bool)value); break;
+                // (Switches.Toggles: NAME=1 in the run while on)
+                case "skipIntro": store.Set("skip_intro", value is bool && (bool)value); break;
+                case "stretch": store.Set("stretch", value is bool && (bool)value); break;
+                case "keepGameTaa": store.Set("keep_game_taa", value is bool && (bool)value); break;
                 case "resolution":
                     // (one of the sizes larp takes; anything else is the title's own)
                     string size = Convert.ToString(value, CultureInfo.InvariantCulture);
@@ -876,6 +883,7 @@ namespace LarpSlop
             c["steeringEase"] = v.Ease;
             c["prompts"] = v.Prompts;
             c["movingShadows"] = v.MovingShadows;       // (shown in Settings, Display)
+            c["firstPerson"] = v.FirstPerson;           // (shown in Settings, Display)
             c["vehicleCamera"] = v.VehicleCamera;
             List<object> actions = new List<object>();
             foreach (GameControls.Act a in GameControls.All)

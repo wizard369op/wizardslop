@@ -13,7 +13,8 @@
 //            same, the game set to run as a Series S) pc-laptop-nos (the same, no FSR beside larp.exe: no Use Series S)
 //   settings settings (= settings-game) settings-earlier (the earlier launcher's saves) settings-display
 //            settings-display-s (the Series S picked) settings-display-nos (no FSR beside larp.exe: the Series S can't be picked)
-//            settings-display-extra (a frame-rate cap the Extra switches set) settings-controls (PC keys and mouse)
+//            settings-display-extra (a frame-rate cap the Extra switches set) settings-display-more (the page's lower
+//            rows: first person and skip the intro on) settings-controls (PC keys and mouse)
 //            settings-controls-pad (pad keys) settings-controls-capture (a key being changed) settings-controls-refused (F10
 //            pressed for it) settings-controls-conflict (a key bound twice, keys and the mouse changed) settings-controls-nomouse
 //            (mouse look off) settings-controls-running (the game running: read-only) settings-controls-error (a change not saved)
@@ -227,7 +228,8 @@
     save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves' },
     lastSession: null,
     busy: null,
-    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', extra: '', lastTab: 'play' },
+    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', skipIntro: false, stretch: false,
+                keepGameTaa: false, extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
     extraNote: '',
@@ -309,7 +311,7 @@
     Mouse5: 'Mouse 5', WheelUp: 'Wheel up', WheelDown: 'Wheel down',
   };
   function controls() {
-    return { layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: false, vehicleCamera: 'auto', shown: SHOWN, running: false, error: null, read: 1,
+    return { layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: false, firstPerson: false, vehicleCamera: 'auto', shown: SHOWN, running: false, error: null, read: 1,
              actions: ACTIONS.map(function (r) { var p = r.split('|'), k = p[4].split(', '); return { id: p[0], layout: p[1], mode: p[2], label: p[3], keys: k.slice(), def: k }; }) };
   }
   state.controls = controls();
@@ -342,6 +344,7 @@
                       'the next start compiles every pipeline again (about 15 min).';
   }
   if (hash === 'settings-display-extra') { state.settings.frameRate = '60'; state.settings.extra = 'LARP_FRAME_RATE=50'; state.settings.frameRateExtra = '50'; }
+  if (hash === 'settings-display-more') { state.settings.skipIntro = true; CTL.firstPerson = true; }
   if (hash === 'log-empty') state.sessions = [];
   if (hash === 'settings-controls-pad') CTL.layout = 'pad';
   if (hash === 'settings-controls-conflict') {
@@ -572,6 +575,8 @@
           var row = document.querySelector('[data-key="key-shoot"]'), pane = row.closest('.spane');
           pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientHeight / 2;
         }, 250);
+        // the Display page's lower rows: scrolled to its end
+        if (hash === 'settings-display-more') setTimeout(function () { var pane = document.querySelector('.spane'); pane.scrollTop = pane.scrollHeight; }, 250);
         if (hash === 'log-filtered') setTimeout(function () { SB.logView.filter('warn'); SB.logView.search('input'); }, 200);
         if (hash === 'clear' || hash === 'clear-shaders') setTimeout(function () { SB.confirm('clearShaders'); }, 60);
         if (hash === 'clear-pipelines') setTimeout(function () { SB.confirm('clearPipelines'); }, 60);
@@ -693,6 +698,7 @@
     else if (name === 'steering_ease') CTL.steeringEase = value;
     else if (name === 'button_prompts') CTL.prompts = value === 'default' ? 'auto' : value;
     else if (name === 'rt_dynamic_shadows') CTL.movingShadows = value !== 'off';
+    else if (name === 'first_person') CTL.firstPerson = value === 'on';
     else if (name === 'vehicle_auto_center') CTL.vehicleCamera = value === 'default' ? 'auto' : value;
     CTL.read++;
   }

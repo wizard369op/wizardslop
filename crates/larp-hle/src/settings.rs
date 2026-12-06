@@ -26,7 +26,7 @@ mod file;
 mod menu;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
@@ -34,7 +34,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 use crate::modules::gameinput::keys::{self, ACTIONS};
 
-pub use menu::{ADD, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input};
+pub use menu::{ADD, BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -86,6 +86,9 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
+                "default (0)".to_owned()
+            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -128,8 +131,55 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
+/// when DLSS or FSR is active instead of bypassing it.
+fn keep_game_taa() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+fn effective_block_value(
+    key: &str,
+    explicit: Option<f64>,
+    external_upscaler_active: bool,
+    keep_taa: bool,
+) -> Option<f64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if key == "taa" && external_upscaler_active && !keep_taa {
+        return Some(0.0);
+    }
+    None
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn output_size_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
+        "3840x2160"
+    } else if t.eq_ignore_ascii_case("1440p") {
+        "2560x1440"
+    } else if t.eq_ignore_ascii_case("1080p") {
+        "1920x1080"
+    } else if t.eq_ignore_ascii_case("936p") {
+        "1664x936"
+    } else if t.eq_ignore_ascii_case("720p") {
+        "1280x720"
+    } else {
+        t
+    }
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
@@ -138,10 +188,15 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
+        output_size_alias(value)
+    } else {
+        value
+    };
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| c.text.eq_ignore_ascii_case(lookup))
     {
         return Some(Some(i));
     }
@@ -194,13 +249,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2, or one of the option's own values.
-        Target::TextureDetail => match text.trim() {
+        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+        Target::OutputSize { .. } => {
+            let key = output_size_alias(&text);
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
+        }
+        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+        // option's own values.
+        Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" => Some(2.0),
+            "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // `pc` or `pad`; `auto`, `off` or `on`.
@@ -260,6 +319,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::SteerEase => keys::update(|c| c.steer_ms = value.unwrap_or(200.0) as u32),
         // Read once at the start, before the hook is placed (`button_prompts`).
         Target::ButtonPrompts => {}
+        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -282,8 +342,59 @@ fn ours_status(target: Target) -> String {
         | Target::MouseSensitivity
         | Target::MouseInvert
         | Target::SteerEase
+        | Target::FirstPerson
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// The settings file's keys that are the layer's own and no option of the
+/// menu: `larp run` reads them before the title starts ([`layer_value`]).
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+
+/// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
+/// settings file at `settings`, as written (its last line); none without
+/// the file or the key.
+pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings).ok()?;
+    layer_value_in(&text, key)
+}
+
+fn layer_value_in(text: &str, key: &str) -> Option<String> {
+    let file = file::File::parse(text);
+    let mut value = None;
+    for e in file.entries() {
+        if e.key == key {
+            value = Some(e.value.to_owned());
+        }
+    }
+    value
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+
+    #[test]
+    fn a_layer_key_is_read_as_written_whatever_its_section() {
+        let text = "[picture]\nresolution = default\n\n[layer]\npipeline_cache_dir = D:\\larp cache\\pipelines ; mine\n";
+        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some(r"D:\larp cache\pipelines"));
+    }
+
+    #[test]
+    fn the_last_line_of_a_layer_key_counts_and_a_missing_key_is_none() {
+        let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
+        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
+        assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
+    }
+
+    #[test]
+    fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
+        let text = file::default_text();
+        for key in LAYER_KEYS {
+            assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
+            assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
+        }
     }
 }
 
@@ -376,6 +487,10 @@ pub fn load(path: PathBuf) {
     }
     let mut binds: Vec<Option<Vec<u8>>> = vec![None; ACTIONS.len()];
     for e in file.entries() {
+        // Read by `larp run` before the title starts.
+        if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
         if let Some(i) = keys::action_of_key(e.key) {
             match keys::parse_keys(e.value) {
                 Some(b) => binds[i] = b,
@@ -462,6 +577,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        if let Some(value) = o.written() {
+            let (width, height) = size_of(value);
+            larp_gpu::set_present_size(width, height);
+        }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
@@ -640,7 +759,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
-            | Target::ButtonPrompts => None,
+            | Target::ButtonPrompts
+            | Target::FirstPerson => None,
         }
     }
 }
@@ -683,7 +803,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
-            | Target::ButtonPrompts => {}
+            | Target::ButtonPrompts
+            | Target::FirstPerson => {}
         }
     }
 }
@@ -700,13 +821,15 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let external_upscaler = larp_gpu::dlss::external_active();
+    let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -802,13 +925,21 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let external_upscaler = larp_gpu::dlss::external_active();
+    let keep_taa = keep_game_taa();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = effective_block_value(
+                o.def.key,
+                pick.map(|i| o.def.choices[i].value),
+                external_upscaler,
+                keep_taa,
+            )
+            .or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -849,4 +980,48 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use larp_game::settings::{SETTINGS, Target, size_of};
+
+    use super::{effective_block_value, parse};
+
+    #[test]
+    fn output_size_parses_exact_and_shorthand_presets() {
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let parsed_dims = |raw: &str| {
+            parse(res, raw)
+                .flatten()
+                .map(|idx| size_of(res.choices[idx].value))
+        };
+        assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
+        assert_eq!(parsed_dims("936p"), Some((1664, 936)));
+        assert_eq!(parsed_dims("720p"), Some((1280, 720)));
+        assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
+        assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
+        assert_eq!(parse(res, "default"), Some(None));
+        assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
+        // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR) is active.
+        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
+        // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
+        assert_eq!(effective_block_value("taa", None, false, false), None);
+        // Explicit user choice (menu or options.ini) always wins over automatic bypass.
+        assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
+        assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
+        // LARP_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
+        assert_eq!(effective_block_value("taa", None, true, true), None);
+        // Other settings are unaffected.
+        assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
 }

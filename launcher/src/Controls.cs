@@ -3,7 +3,8 @@
 // Their settings live in the game's own settings file, the one larp's F10 menu writes: <data>\<title id>\settings.ini
 // (crates\larp-hle\src\settings\file.rs), in two sections of their own. [controls] holds the keyboard's layout, mouse
 // look and its speed, steering ease, and the button prompts; [keys] one line per action, key_<id> = <keys>; and one line of
-// the title's own graphics in its [untested] section, rt_dynamic_shadows (Settings, Display). The launcher reads that file
+// the title's own graphics in its [untested] section, rt_dynamic_shadows, and larp's first_person in [picture] (both in
+// Settings, Display). The launcher reads that file
 // and changes it one line at a time the way larp does, so Settings, Controls and the F10 menu's Controls and Keys
 // pages change the same values. Nothing here is ever passed to larp.exe in its environment: an environment variable
 // would fix the option in the F10 menu. While the game runs the launcher writes nothing (larp would write over it at
@@ -302,6 +303,10 @@ namespace LarpSlop
         // ray-traced shadows of moving objects (Settings, Display). On is the console's own; off takes its hitches away on
         // our card (6 Dec 2026: the longest frame 1.3 s -> 0.29 s, every 5 s in the world at the 30 cap).
         public const string MovingShadows = "rt_dynamic_shadows", UntestedSection = "untested";
+        // The title's first-person view, which no control of its own reaches: larp's switch on the F10 menu's Picture page
+        // (crates\larp-game\src\settings.rs, first_person; crates\larp-hle\src\firstperson.rs), F7 in the game. Off
+        // unless the file says on.
+        public const string FirstPerson = "first_person", PictureSection = "picture";
         public static readonly string[] Eases = { "off", "100", "150", "200", "250", "300" };
         // The button pictures the game shows (crates\larp-game\src\prompts.rs, Choice), read once as the game starts: auto
         // (PlayStation symbols with a PlayStation pad connected, the keys' caps with no pad, else Xbox), xbox, playstation, keys.
@@ -321,6 +326,7 @@ namespace LarpSlop
             public string Ease = "200";
             public string Prompts = "auto";
             public bool MovingShadows = true;           // (`default`: the title's own, on)
+            public bool FirstPerson;                    // (`default`: off)
             public string VehicleCamera = "auto";
             public readonly Dictionary<string, string[]> KeysOf = new Dictionary<string, string[]>(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Raw = new Dictionary<string, string>(StringComparer.Ordinal);   // the key's last line's value
@@ -365,6 +371,7 @@ namespace LarpSlop
             if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
             if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, PromptOf(raw), "auto");
             if (v.Raw.TryGetValue(MovingShadows, out raw)) v.MovingShadows = Take(v, MovingShadows, raw, OneOf(raw, "on", "off"), "on") == "on";
+            if (v.Raw.TryGetValue(FirstPerson, out raw)) v.FirstPerson = Take(v, FirstPerson, raw, OneOf(raw, "on", "off"), "off") == "on";
             if (v.Raw.TryGetValue(VehicleCamera, out raw)) v.VehicleCamera = Take(v, VehicleCamera, raw, OneOf(raw, VehicleCameraChoices), "auto");
             if (v.Raw.TryGetValue(Sensitivity, out raw))
             {
@@ -479,11 +486,11 @@ namespace LarpSlop
             value = (value ?? "").Trim();
             if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
                 return name == Layout || name == MouseLook || name == RawMouse || name == Invert || name == Ease || name == Sensitivity || name == Prompts ||
-                       name == MovingShadows || name == VehicleCamera || IsKeyLine(name) ? "default" : null;
+                       name == MovingShadows || name == FirstPerson || name == VehicleCamera || IsKeyLine(name) ? "default" : null;
             switch (name)
             {
                 case Layout: return OneOf(value, "pc", "pad");
-                case MouseLook: case RawMouse: case Invert: case MovingShadows: return OneOf(value, "on", "off");
+                case MouseLook: case RawMouse: case Invert: case MovingShadows: case FirstPerson: return OneOf(value, "on", "off");
                 case Ease: return OneOf(value, Eases);
                 case Prompts: return OneOf(value, PromptChoices);
                 case VehicleCamera: return OneOf(value, VehicleCameraChoices);
@@ -508,7 +515,8 @@ namespace LarpSlop
 
         public static string SectionOf(string name)
         {
-            return name.StartsWith("key_", StringComparison.Ordinal) ? KeysSection : name == MovingShadows ? UntestedSection : Section;
+            return name.StartsWith("key_", StringComparison.Ordinal) ? KeysSection : name == MovingShadows ? UntestedSection
+                 : name == FirstPerson ? PictureSection : Section;
         }
 
         // "Reset all keys": `default` for each of the layout's actions whose line says anything else.
@@ -729,6 +737,16 @@ namespace LarpSlop
             Set(shadowLines, MovingShadows, "off", SectionOf(MovingShadows));
             check("moving shadows: in place", string.Join("|", shadowLines.ToArray()) == "[untested]|rt_lod_light_shadows = default|rt_dynamic_shadows = off||[controls]|mouse_look = on",
                   string.Join("|", shadowLines.ToArray()));
+            // the first-person view: off unless the file says on
+            check("first person: read", FromLines(new List<string> { "first_person = ON" }).FirstPerson && !FromLines(new List<string>()).FirstPerson &&
+                  !FromLines(new List<string> { "first_person = default" }).FirstPerson && !FromLines(new List<string> { "first_person = off" }).FirstPerson &&
+                  FromLines(new List<string> { "first_person = maybe" }).NotTaken.Count == 1 && !FromLines(new List<string> { "first_person = maybe" }).FirstPerson, null);
+            check("first person: written", Checked(FirstPerson, "on") == "on" && Checked(FirstPerson, "Off") == "off" && Checked(FirstPerson, "default") == "default" &&
+                  Checked(FirstPerson, "2") == null && SectionOf(FirstPerson) == "picture", null);
+            List<string> viewLines = new List<string> { "[picture]", "resolution = default", "", "[controls]", "mouse_look = on" };
+            Set(viewLines, FirstPerson, "on", SectionOf(FirstPerson));
+            check("first person: in its section", string.Join("|", viewLines.ToArray()) == "[picture]|resolution = default|first_person = on||[controls]|mouse_look = on",
+                  string.Join("|", viewLines.ToArray()));
             cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175",
                                               "button_prompts = switch", "raw_mouse = maybe", "vehicle_auto_center = sometimes" });
             check("controls: values larp does not take are the defaults", cv.Layout == "pc" && cv.MouseLook && !cv.Invert && cv.Sensitivity == 1 && cv.Ease == "200" &&

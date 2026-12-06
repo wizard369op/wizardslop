@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
@@ -34,6 +34,8 @@ pub const ADD: u32 = 0x400;
 const ESCAPE: u8 = 0x1B;
 /// The longest an action's keys are shown in the value column.
 const KEYS_WIDTH: usize = (WHEN_AT - VALUE_AT - 2) as usize;
+/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+pub const FIRST_PERSON: u32 = 0x800;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -133,6 +135,15 @@ pub fn input(held: u32, anything: bool, down: &[u8]) -> bool {
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if pressed & FIRST_PERSON != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Its choices are off, on.
+        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
     let new: Vec<u8> = down.iter().copied().filter(|k| !s.menu.down.contains(k)).collect();
     s.menu.down.clear();
     s.menu.down.extend_from_slice(down);
@@ -386,6 +397,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == Target::Upscaler
+        && s.live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Words of `text` in lines of at most `width` characters.

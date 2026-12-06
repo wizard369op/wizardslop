@@ -20,7 +20,7 @@ $all = @(
     'crash-self', 'crash-panic', 'crash-abort', 'crash-oldgpu', 'crash-nodevice', 'crash-nomesh', 'crash-error', 'crash-code',
     'pc-should', 'pc-tested', 'pc-cant', 'pc-fixable', 'pc-checking', 'pc-unknown', 'pc-extras', 'pc-more', 'pc-win10',
     'pc-fixable-two', 'pc-rechecking', 'pc-files', 'pc-rdna2', 'pc-rdna4', 'pc-laptop', 'pc-laptop-s', 'pc-laptop-nos',
-    'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-display-extra', 'settings-controls',
+    'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-display-extra', 'settings-display-more', 'settings-controls',
     'settings-controls-pad', 'settings-controls-capture', 'settings-controls-refused', 'settings-controls-conflict', 'settings-controls-nomouse',
     'settings-controls-running', 'settings-controls-error', 'settings-caches',
     'settings-caches-running', 'settings-advanced', 'settings-advanced-note', 'settings-about',

@@ -268,10 +268,11 @@ type Polled = ([Option<PadState>; PADS], Vec<KeyState>, Mouse);
 /// the second value is true).
 fn menu_input((pads, keys, mouse): Polled) -> (Polled, bool) {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Delete, Insert.
-    const KEYS: [(u8, u32); 12] = [
+    const KEYS: [(u8, u32); 13] = [
         (0x79, menu::TOGGLE),
+        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),

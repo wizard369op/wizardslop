@@ -51,6 +51,21 @@ of the game.
   on the tested PC it caused the long hitches (the longest frame went from
   1.3 s to 0.29 s). The launcher turns it off once, for a player who hasn't
   set it; your own choice, then or later, stays.
+- Settings, Display has four more switches (from 0.3.4), each off from the
+  start:
+  - Game's own anti-aliasing. While FSR or DLSS upscales the picture, the
+    game's own anti-aliasing (TAA) is now off, since the upscaler smooths the
+    edges itself (from upstream larp). On, the game's own runs as well, as it
+    did before (`LARP_KEEP_GAME_TAA=1`).
+  - First-person view: the view from the character's eyes, the same setting
+    as F10's (`first_person` in the game's `settings.ini`). F7 switches it in
+    the game. It works on the version of the game larp knows.
+  - Skip the intro: the game starts at its menu, without its intro movie
+    (`LARP_SKIP_INTRO=1`).
+  - Stretch to fill. In a window or on a screen that is not 16:9 the picture
+    now keeps its shape, with black bars beside it or above and below (from
+    upstream larp). On, it is stretched to fill, as it was before
+    (`LARP_STRETCH=1`).
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it. SDL starts in the background (from 0.3.0): when it takes
@@ -187,6 +202,29 @@ run waves of 32 and 64 lanes:
   read no longer hides the last good one; one-time drawing (character
   decorations, lighting tables) waits for its pipeline instead of being
   dropped; the driver's pipeline blobs are kept per card and driver.
+- From upstream larp 1.1.11 (LARPSLOP 0.3.4):
+  - Pipelines are made by as many workers as the processors and the free
+    memory allow, more while the game is held at its menu, compute programs
+    first. The graphics pipelines the game drew are remembered and, memory
+    allowing, kept loaded from the next start
+    (`LARP_KEEP_DRAWN_PIPELINES=0` doesn't).
+    `LARP_PIPELINE_CACHE_DIR`, or `pipeline_cache_dir` in the game's
+    `settings.ini`, puts the pipelines in a folder of their own.
+  - Less processor time and memory in the layer's own work: the views it
+    makes, the copies of the game's memory, and the release of what the game
+    has ended, which a background thread now does.
+  - A size below 3840 × 2160 is the swap chain's own size, and a Series S
+    outputs 1920 × 1080.
+  - Borderless windows: no "No signal" on 240 Hz monitors, and the taskbar
+    stays behind the game.
+  - Laptops with two cards use the fast one.
+  - Audio: mixing no longer waits for a sound being decoded.
+  - When the card is lost, the log says more: Windows' own time-out settings
+    and what the card was doing. The log names a pipeline the game waited
+    250 ms or more for.
+  - `LARP_SKIP_BINK` (`1`, `all`) skips the game's movies, `LARP_AGILITY=0`
+    runs on Windows' own DirectX 12, and `LARP_TITLE_WATCHDOG=0` stops the
+    game from ending itself after a 30 second stall.
 - `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
 - `LARP_PIPELINE_PROGRESS=1` also writes the count shown while pipelines are
   made to the log, once a second (LARPSLOP reads it).

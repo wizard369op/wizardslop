@@ -1283,6 +1283,20 @@
         'with fewer hitches. The same switch as in the game’s F10 menu.'),
         togHTML(c.movingShadows !== false, 'Ray-traced moving shadows', 'data-act="ctog" data-ctl="rt_dynamic_shadows"' +
           (shWhy ? ' title="' + esc(shWhy) + '"' : ''), 'movingShadows', !!shWhy));
+      // (larp turns the game's own TAA off while FSR or DLSS upscales, unless the game's settings set it; on: LARP_KEEP_GAME_TAA=1)
+      h += srow('Game’s own anti-aliasing', small('While FSR or DLSS upscales the picture, the game’s own anti-aliasing (TAA) is off: the upscaler smooths the edges itself. ' +
+        'On: the game’s own runs as well, as in earlier versions.'),
+        togHTML(!!set.keepGameTaa, 'Game’s own anti-aliasing', 'data-act="tog" data-set="keepGameTaa"', 'keepGameTaa'));
+      // (larp's own switch in the game's settings file, the F10 menu's and F7's too; written only while the game is closed)
+      h += srow('First-person view', small('The view from the character’s eyes. F7 switches it in the game. The same switch as in the game’s F10 menu.'),
+        togHTML(!!c.firstPerson, 'First-person view', 'data-act="ctog" data-ctl="first_person"' + (shWhy ? ' title="' + esc(shWhy) + '"' : ''), 'firstPerson', !!shWhy));
+      // (LARP_SKIP_INTRO=1: the intro movie alone, not the logos or the menu's movies)
+      h += srow('Skip the intro', small('The game’s intro movie isn’t played: the game starts at its menu.'),
+        togHTML(!!set.skipIntro, 'Skip the intro', 'data-act="tog" data-set="skipIntro"', 'skipIntro'));
+      // (LARP_STRETCH=1; off, a picture of another shape than the window's is drawn with bars)
+      h += srow('Stretch to fill', small('The game’s picture is 16:9. In a window or on a screen of another shape it keeps that shape, with black bars beside it ' +
+        'or above and below. On: it is stretched to fill.'),
+        togHTML(!!set.stretch, 'Stretch to fill', 'data-act="tog" data-set="stretch"', 'stretch'));
       h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
       return h;
     },
@@ -1443,7 +1457,7 @@
   let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
   let pending = null;            // {id, keys, read}: a key just set, until the host's next read
   function ctl(s) {
-    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: true, vehicleCamera: 'auto',
+    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: true, firstPerson: false, vehicleCamera: 'auto',
                               actions: [], shown: {}, running: false,
                               error: null, read: 0 },
                             (s && s.controls) || {});

@@ -413,6 +413,21 @@ namespace LarpSlop
             return rate;
         }
 
+        // Settings, Display's switches that are no line of the game's settings file: each is off unless the store says on,
+        // and on is NAME=1 in the run (catalog.rs: SKIP_INTRO, STRETCH, KEEP_GAME_TAA). Store key, switch.
+        //   skip_intro     the intro movie is put on its last frame before its first is shown (crates\larp-hle\src\
+        //                  modules\bink.rs): the game starts at its menu
+        //   stretch        the picture fills a window that is not 16:9; off, it keeps its shape between black bars
+        //                  (crates\larp-gpu\src\planes.rs, aspect_viewport)
+        //   keep_game_taa  the game's own TAA stays on while FSR or DLSS upscales; off, larp turns it off then, unless
+        //                  the settings file sets taa itself (crates\larp-hle\src\settings.rs, effective_block_value)
+        // A line for one of them in the Extra switches wins, as for every switch.
+        public static readonly string[][] Toggles = {
+            new string[] { "skip_intro", "LARP_SKIP_INTRO" },
+            new string[] { "stretch", "LARP_STRETCH" },
+            new string[] { "keep_game_taa", "LARP_KEEP_GAME_TAA" },
+        };
+
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
         public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_HEAP_FIRST_LANE", "LARP_HEAP_NONUNIFORM", "LARP_LOOP_LIMIT_KEEP",
@@ -449,6 +464,7 @@ namespace LarpSlop
             if (store.Flag("perf_panel", false)) e["LARP_PERF_OVERLAY"] = "1";
             string size = store.Text("resolution", "");
             if (Array.IndexOf(Resolutions, size) >= 0) e["LARP_RESOLUTION"] = size;
+            foreach (string[] t in Toggles) if (store.Flag(t[0], false)) e[t[1]] = "1";
             foreach (KeyValuePair<string, string> p in Further(store.Text("extra", ""), refused, warned)) e[p.Key] = p.Value;
             return e;
         }
@@ -558,6 +574,21 @@ namespace LarpSlop
             run = ForRun(s, knows, @"D:\caches", null, null);
             check("run, defaults", !run.ContainsKey("LARP_PIPELINE_PROGRESS") && !run.ContainsKey("LARP_PERF_OVERLAY") && !run.ContainsKey("LARP_RESOLUTION") &&
                   Get(run, "LARP_CACHE_DIR") == @"D:\caches" && Get(run, "LARP_FRAME_RATE") == "30", Json.Write(run));
+
+            // Settings, Display's switches: not in the run unless on, then NAME=1; the Extra switches' line over it
+            check("toggles: off", !run.ContainsKey("LARP_SKIP_INTRO") && !run.ContainsKey("LARP_STRETCH") && !run.ContainsKey("LARP_KEEP_GAME_TAA"), Json.Write(run));
+            s.Set("skip_intro", true);
+            s.Set("stretch", true);
+            s.Set("keep_game_taa", true);
+            run = ForRun(s, knows, null, null, null);
+            check("toggles: on", Get(run, "LARP_SKIP_INTRO") == "1" && Get(run, "LARP_STRETCH") == "1" && Get(run, "LARP_KEEP_GAME_TAA") == "1", Json.Write(run));
+            s.Set("stretch", false);
+            s.Set("extra", "LARP_SKIP_INTRO=0");
+            run = ForRun(s, knows, null, null, null);
+            check("toggles: one off, the Extra switches win", Get(run, "LARP_SKIP_INTRO") == "0" && !run.ContainsKey("LARP_STRETCH") &&
+                  Get(run, "LARP_KEEP_GAME_TAA") == "1", Json.Write(run));
+            s.Set("skip_intro", false);
+            s.Set("keep_game_taa", false);
 
             // the frame-rate cap: Settings' pick (one of the title's), the Extra switches' over it
             s.Set("extra", "");
