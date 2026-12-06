@@ -295,8 +295,8 @@ namespace LarpSlop
         public static string FilePath { get { return Path.Combine(Places.Data, Places.TitleId + @"\settings.ini"); } }
 
         public const string Section = "controls", KeysSection = "keys";
-        public const string Layout = "keyboard_layout", MouseLook = "mouse_look", Sensitivity = "mouse_sensitivity", Invert = "mouse_invert",
-                            Ease = "steering_ease", Prompts = "button_prompts";
+        public const string Layout = "keyboard_layout", MouseLook = "mouse_look", RawMouse = "raw_mouse", Sensitivity = "mouse_sensitivity",
+                            Invert = "mouse_invert", Ease = "steering_ease", Prompts = "button_prompts";
         public static readonly string[] Eases = { "off", "100", "150", "200", "250", "300" };
         // The button pictures the game shows (crates\larp-game\src\prompts.rs, Choice), read once as the game starts: auto
         // (PlayStation symbols with a PlayStation pad connected, the keys' caps with no pad, else Xbox), xbox, playstation, keys.
@@ -308,7 +308,7 @@ namespace LarpSlop
         public class Values
         {
             public string Layout = "pc";
-            public bool MouseLook = true, Invert;
+            public bool MouseLook = true, RawMouse = true, Invert;
             public double Sensitivity = 1;
             public string Ease = "200";
             public string Prompts = "auto";
@@ -350,6 +350,7 @@ namespace LarpSlop
             string raw;
             if (v.Raw.TryGetValue(Layout, out raw)) v.Layout = Take(v, Layout, raw, OneOf(raw, "pc", "pad"), "pc");
             if (v.Raw.TryGetValue(MouseLook, out raw)) v.MouseLook = Take(v, MouseLook, raw, OneOf(raw, "on", "off"), "on") == "on";
+            if (v.Raw.TryGetValue(RawMouse, out raw)) v.RawMouse = Take(v, RawMouse, raw, OneOf(raw, "on", "off"), "on") == "on";
             if (v.Raw.TryGetValue(Invert, out raw)) v.Invert = Take(v, Invert, raw, OneOf(raw, "on", "off"), "off") == "on";
             if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
             if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, PromptOf(raw), "auto");
@@ -465,11 +466,12 @@ namespace LarpSlop
         {
             value = (value ?? "").Trim();
             if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
-                return name == Layout || name == MouseLook || name == Invert || name == Ease || name == Sensitivity || name == Prompts || IsKeyLine(name) ? "default" : null;
+                return name == Layout || name == MouseLook || name == RawMouse || name == Invert || name == Ease || name == Sensitivity || name == Prompts ||
+                       IsKeyLine(name) ? "default" : null;
             switch (name)
             {
                 case Layout: return OneOf(value, "pc", "pad");
-                case MouseLook: case Invert: return OneOf(value, "on", "off");
+                case MouseLook: case RawMouse: case Invert: return OneOf(value, "on", "off");
                 case Ease: return OneOf(value, Eases);
                 case Prompts: return OneOf(value, PromptChoices);
                 case Sensitivity:
@@ -684,14 +686,15 @@ namespace LarpSlop
 
             // [controls] values, as larp takes them
             Values cv = FromLines(new List<string> { "keyboard_layout = PAD", "mouse_look = Off", "mouse_invert = on", "mouse_sensitivity = 1.35", "steering_ease = 150",
-                                                     "button_prompts = PlayStation" });
+                                                     "button_prompts = PlayStation", "raw_mouse = OFF" });
             check("controls: read", cv.Layout == "pad" && !cv.MouseLook && cv.Invert && cv.Sensitivity == 1.35 && cv.Ease == "150" && cv.Prompts == "playstation" &&
-                  cv.NotTaken.Count == 0, cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease + " " + cv.Prompts);
+                  !cv.RawMouse && cv.NotTaken.Count == 0, cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease + " " + cv.Prompts + " " + cv.RawMouse);
             cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175",
-                                              "button_prompts = switch" });
+                                              "button_prompts = switch", "raw_mouse = maybe" });
             check("controls: values larp does not take are the defaults", cv.Layout == "pc" && cv.MouseLook && !cv.Invert && cv.Sensitivity == 1 && cv.Ease == "200" &&
-                  cv.Prompts == "auto" && cv.NotTaken.Count == 5, string.Join(", ", cv.NotTaken.ToArray()));
+                  cv.Prompts == "auto" && cv.RawMouse && cv.NotTaken.Count == 6, string.Join(", ", cv.NotTaken.ToArray()));
             check("controls: no file, every default", FromLines(new List<string>()).Layout == "pc" && FromLines(new List<string>()).MouseLook &&
+                  FromLines(new List<string>()).RawMouse &&
                   FromLines(new List<string>()).Sensitivity == 1 && FromLines(new List<string>()).Ease == "200" && !FromLines(new List<string>()).Invert &&
                   FromLines(new List<string>()).Prompts == "auto", null);
             check("controls: button prompts by larp's other names", FromLines(new List<string> { "button_prompts = ps" }).Prompts == "playstation" &&
@@ -714,6 +717,7 @@ namespace LarpSlop
 
             // what the page may set
             check("set: controls", Checked(Layout, "pad") == "pad" && Checked(Layout, "x") == null && Checked(MouseLook, "OFF") == "off" && Checked(Invert, "on") == "on" &&
+                  Checked(RawMouse, "off") == "off" && Checked(RawMouse, "maybe") == null && Checked(RawMouse, "default") == "default" &&
                   Checked(Ease, "250") == "250" && Checked(Ease, "120") == null && Checked(Sensitivity, "1.3333") == "1.35" && Checked(Sensitivity, "0.1") == null &&
                   Checked(Sensitivity, "1") == "1" && Checked(Layout, "default") == "default" && Checked("frame_rate", "60") == null &&
                   Checked(Prompts, "keys") == "keys" && Checked(Prompts, "AUTO") == "auto" && Checked(Prompts, "ps") == null && Checked(Prompts, "default") == "default", null);

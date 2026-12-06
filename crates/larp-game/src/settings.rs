@@ -56,6 +56,10 @@ pub enum Target {
     KeysLayout,
     /// The mouse turns the camera, as the right stick: 0 off, 1 on.
     MouseLook,
+    /// In the world the mouse turns the title's camera directly (raw mouse
+    /// look), as the right stick elsewhere: 0 off (as the right stick
+    /// everywhere), 1 on.
+    RawMouse,
     /// The mouse look's speed, a factor from 0.25 to 3.
     MouseSensitivity,
     /// Mouse forward looks down: 0 off, 1 on.
@@ -84,6 +88,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::KeysLayout => Some("pc"),
             Target::MouseLook => Some("on"),
+            Target::RawMouse => Some("on"),
             Target::MouseSensitivity => Some("1"),
             Target::MouseInvert => Some("off"),
             Target::SteerEase => Some("200"),
@@ -105,6 +110,7 @@ impl Target {
             | Target::TextureDetail
             | Target::KeysLayout
             | Target::MouseLook
+            | Target::RawMouse
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
@@ -486,6 +492,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_MOUSE"),
+    },
+    Setting {
+        key: "raw_mouse",
+        page: Page::Controls,
+        label: "Raw mouse look",
+        about: "on: in the world the mouse turns the camera directly, by how far it moves (raw input: no stick dead zone, curve, top speed or speed-up; the mouse stops, the camera stops), and as the right stick in menus and the weapon wheel. off: as the right stick everywhere, as before.",
+        target: Target::RawMouse,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RAW_MOUSE"),
     },
     Setting {
         key: "mouse_sensitivity",

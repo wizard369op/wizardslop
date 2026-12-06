@@ -2334,3 +2334,142 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+/// The look input of this build and the image's base, once the raw mouse
+/// look's hook is placed ([`mouse_look`]).
+static LOOK_INPUT: std::sync::OnceLock<(larp_game::hooks::LookInput, usize)> = std::sync::OnceLock::new();
+
+/// Raw mouse look (`larp_hle` `gameinput::camera`): the two calls of the
+/// title's `look_pull` in the image at `base` run [`looked`] once it has
+/// filled the look camera's input block, if it is a build we have them
+/// for (`larp_game::hooks::LookInput`); on another build the mouse stays the
+/// right stick. Placed whatever the settings say: raw look can be turned on
+/// while the title runs. Call before the title runs.
+pub fn mouse_look(blake3_hex: &str, base: usize) {
+    let Some(look) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.look_input) else {
+        tracing::warn!("hook: none for this build (look input): the mouse turns the camera as the right stick");
+        return;
+    };
+    let _ = LOOK_INPUT.set((look, base));
+    let mut placed = 0;
+    for (i, c) in look.calls.iter().enumerate() {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; the call's bytes are checked before it is changed, and
+        // no title code runs yet. `look_pull` returns to its caller.
+        match unsafe { larp_loader::call_after(base + c.rva, &c.bytes, looked, i) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("hook: look_pull's call at title+{:#x} not placed: {e} (raw mouse look)", c.rva),
+        }
+    }
+    if placed == look.calls.len() {
+        larp_hle::modules::gameinput::camera::placed(weapon_wheel_open);
+    } else if placed > 0 {
+        // One camera raw and the other not would turn them apart: none.
+        tracing::warn!("hook: look input placed at {placed} of {} calls: no raw mouse look", look.calls.len());
+    }
+}
+
+/// After `look_pull(block, ...)`: the mouse's turn since the block's last
+/// frame added to the heading and pitch changes the title made of the pad
+/// (`block+0` and `+4`), times the block's zoom scales, and the block's
+/// "looked" fields set as a stick that moved would set them (so the camera
+/// does not swing back behind the player while the mouse looks).
+fn looked(block: usize, _call: usize) {
+    if block < 0x1_0000 || !block.is_multiple_of(4) {
+        return;
+    }
+    let Some(&(look, base)) = LOOK_INPUT.get() else { return };
+    // SAFETY: `block` is the look input block the title passed to
+    // `look_pull` (its rcx), which has just filled it: 0x98 bytes and more,
+    // f32s at +0, +4, +0x30, +0x34.
+    let (title, zoom) = unsafe {
+        let f = |at: usize| ((block + at) as *const f32).read_unaligned();
+        ((f(0), f(4)), (f(0x30), f(0x34)))
+    };
+    let Some((heading, pitch)) = larp_hle::modules::gameinput::camera::turn(block, title, zoom) else {
+        return;
+    };
+    let plus = |v: f32, d: f32| if v.is_finite() { v + d } else { d };
+    // SAFETY: as above; the engine's time lies in the build's `.data`.
+    unsafe {
+        ((block) as *mut f32).write_unaligned(plus(title.0, heading));
+        ((block + 4) as *mut f32).write_unaligned(plus(title.1, pitch));
+        ((block + 0x8C) as *mut f32).write_unaligned(1.0);
+        let now_ms = ((base + look.engine_time_ms) as *const u32).read_unaligned();
+        ((block + 0x90) as *mut u32).write_unaligned(now_ms);
+        ((block + 0x94) as *mut u8).write(1);
+    }
+}
+
+/// A pointer the title could hold: in user space, aligned.
+fn pointer_like(at: u64) -> bool {
+    at >= 0x1_0000 && at >> 47 == 0 && at.is_multiple_of(4)
+}
+
+/// Whether the title shows its weapon wheel now
+/// (`larp_game::hooks::WeaponWheel`), on its look thread.
+fn weapon_wheel_open() -> bool {
+    use larp_game::hooks::WeaponWheel;
+    let Some(&(look, base)) = LOOK_INPUT.get() else { return false };
+    let w = look.wheel;
+    // SAFETY: the globals lie in the build's `.data` (its table); every
+    // pointer read from them is checked before it is read through.
+    unsafe {
+        let byte = |at: usize| ((base + at) as *const u8).read();
+        if byte(w.frontend_active) != 0 || byte(w.user_pause) != 0 || byte(w.menu_pause) != 0 || byte(w.system_pause) != 0 {
+            return false;
+        }
+        if ((base + w.local_player) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        let manager = ((base + w.hud_manager) as *const u64).read_unaligned();
+        if !pointer_like(manager) {
+            return false;
+        }
+        let entries = ((manager + 0x20) as *const u64).read_unaligned();
+        let count = usize::from(((manager + 0x28) as *const u16).read_unaligned());
+        if !pointer_like(entries) || !(1..=4096).contains(&count) {
+            return false;
+        }
+        let shown = |hash: u32| hud_component_shown(base + w.hud_state_getter, entries, count, hash);
+        !shown(WeaponWheel::PAUSE_MENU) && !shown(WeaponWheel::SHOP_MENU) && shown(WeaponWheel::WHEEL)
+    }
+}
+
+/// Whether the HUD component `hash` shows, from the HUD manager's table of
+/// `count` entries at `entries` (sorted by hash) whose standard components
+/// have `getter` at +0x28 of their vtable (`larp_game::hooks::WeaponWheel`).
+///
+/// # Safety
+/// `entries` is the HUD manager's table of `count` entries.
+unsafe fn hud_component_shown(getter: usize, entries: u64, count: usize, hash: u32) -> bool {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let entry = entries + middle as u64 * 16;
+        // SAFETY: inside the table; each pointer is checked before it is
+        // read through.
+        unsafe {
+            match ((entry) as *const u32).read_unaligned().cmp(&hash) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => {
+                    let component = ((entry + 8) as *const u64).read_unaligned();
+                    if !pointer_like(component) {
+                        return false;
+                    }
+                    let vtable = (component as *const u64).read_unaligned();
+                    if !pointer_like(vtable) || ((vtable + 0x28) as *const u64).read_unaligned() != getter as u64 {
+                        return false;
+                    }
+                    if ((component + 0x3A) as *const u8).read() != 2 || ((component + 0x38) as *const u16).read_unaligned() != 0 {
+                        return false;
+                    }
+                    let visible = ((component + 0x34) as *const u32).read_unaligned();
+                    return visible & 2 != 0 || visible & 1 == 0;
+                }
+            }
+        }
+    }
+    false
+}

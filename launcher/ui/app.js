@@ -1299,6 +1299,9 @@
       const noMouse = why || (c.mouseLook ? '' : 'Mouse look is off.');
       h += srow('Mouse look', small('The mouse turns the camera. In the game the pointer is hidden while its window has focus; Alt+Tab lets it go.'),
         togHTML(c.mouseLook, 'Mouse look', 'data-act="ctog" data-ctl="mouse_look"' + (why ? off(why) : ''), 'mouseLook'));
+      h += srow('Raw mouse look', small(c.mouseLook ? 'On: the camera turns as far as the mouse moves, with no speed-up or top speed, and stops when the mouse stops. ' +
+        'Off: the mouse moves the camera as the right stick does. Menus and the weapon wheel take the mouse as the stick either way.' : 'Mouse look is off.'),
+        togHTML(c.mouseLook && c.rawMouse, 'Raw mouse look', 'data-act="ctog" data-ctl="raw_mouse"' + (noMouse ? off(noMouse) : ''), 'rawMouse'), c.mouseLook ? '' : 'is-off');
       h += srow('<span id="l-sens">Look sensitivity</span>', small(c.mouseLook ? '1.00 is the default.' : 'Mouse look is off.'),
         '<span class="range"><input type="range" min="0.25" max="3" step="0.05" data-in="sens" data-key="sens" aria-labelledby="l-sens"' +
         (noMouse ? ' disabled title="' + esc(noMouse) + '"' : '') + '><output data-out="sens" aria-hidden="true"></output></span>', c.mouseLook ? '' : 'is-off');
@@ -1426,7 +1429,7 @@
   let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
   let pending = null;            // {id, keys, read}: a key just set, until the host's next read
   function ctl(s) {
-    const c = Object.assign({ layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', actions: [], shown: {}, running: false,
+    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', actions: [], shown: {}, running: false,
                               error: null, read: 0 },
                             (s && s.controls) || {});
     if (pending && pending.read !== c.read) pending = null;

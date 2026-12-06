@@ -7,7 +7,9 @@
 //! presses every one of them. The keyboard is a device of its own too. A
 //! poll thread turns host state into readings (a new one per change) and
 //! runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! plays a script of presses on host slot 0 (`script`). In the world the
+//! mouse can turn the title's camera directly instead of the right stick
+//! (`camera`, raw mouse look).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -26,6 +28,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod camera;
 pub(crate) mod keys;
 mod prompt_keys;
 mod script;
@@ -186,6 +189,11 @@ trait Source: Send {
     fn mouse(&mut self, _hold: bool) -> Mouse {
         Mouse::default()
     }
+    /// Whether the mouse's motion is the game's: the pointer is held in its
+    /// window (or a script moves the mouse).
+    fn mouse_is_ours(&self) -> bool {
+        host::pointer_held()
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -255,8 +263,9 @@ type Polled = ([Option<PadState>; PADS], Vec<KeyState>, Mouse);
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard, and every key, mouse button and
 /// wheel notch down (for a key the menu waits for). While the menu takes
-/// the input the title gets pads at rest, no keys and a still mouse.
-fn menu_input((pads, keys, mouse): Polled) -> Polled {
+/// the input the title gets pads at rest, no keys and a still mouse (and
+/// the second value is true).
+fn menu_input((pads, keys, mouse): Polled) -> (Polled, bool) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Delete, Insert.
@@ -306,9 +315,9 @@ fn menu_input((pads, keys, mouse): Polled) -> Polled {
     }
     let anything = !keys.is_empty() || mouse.buttons != 0 || pads.iter().flatten().any(PadState::pressed);
     if menu::input(held, anything, &down) {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), Mouse::default())
+        ((pads.map(|p| p.map(|_| PadState::default())), Vec::new(), Mouse::default()), true)
     } else {
-        (pads, keys, mouse)
+        ((pads, keys, mouse), false)
     }
 }
 
@@ -626,7 +635,7 @@ impl Hub {
         // not while the title is held at its menu (the player waits, and
         // may use the computer meanwhile).
         let hold = keys::mouse_look() && !larp_gpu::pipeline::holding_input();
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, ours) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -634,12 +643,20 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             let mouse = source.mouse(hold);
+            let ours = source.mouse_is_ours();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys, mouse)
+            (pads, keys, mouse, ours)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys, mouse) = held_at_menu(menu_input((pads, perf_key(keys), mouse)));
+        let (polled, menu) = menu_input((pads, perf_key(keys), mouse));
+        let (pads, keys, mut mouse) = held_at_menu(polled);
+        // In the world the camera may take the mouse's motion straight from
+        // the raw input (`camera`): the right stick then gets none of it.
+        let captured = ours && !menu && !larp_gpu::pipeline::holding_input();
+        if camera::poll(captured, now()) {
+            (mouse.dx, mouse.dy) = (0, 0);
+        }
         let events = self.state().poll(&self.devices, pads, keys, mouse);
         stats::polled();
         self.deliver(events);
@@ -1542,6 +1559,15 @@ mod host {
         }
     }
 
+    /// A [`Pointer`] holds the pointer in one of our windows, which has
+    /// focus: the mouse's motion is the game's.
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Whether the pointer is held in the game's window ([`HELD`]).
+    pub(super) fn pointer_held() -> bool {
+        HELD.load(Ordering::Relaxed)
+    }
+
     /// The mouse, for either source: raw motion from a thread of its own
     /// ([`RawMouse`]), the buttons asked as keys are, and the pointer held
     /// in the title's window while the mouse looks around.
@@ -1578,6 +1604,7 @@ mod host {
             } else {
                 self.let_go();
             }
+            HELD.store(self.held_at.is_some(), Ordering::Relaxed);
             let buttons = keys::MOUSE_BUTTONS
                 .iter()
                 .enumerate()
@@ -1622,6 +1649,7 @@ mod host {
         }
 
         fn let_go(&mut self) {
+            HELD.store(false, Ordering::Relaxed);
             if self.held_at.take().is_some() {
                 // SAFETY: null frees the pointer.
                 unsafe { ClipCursor(std::ptr::null()) };
@@ -1715,6 +1743,13 @@ mod host {
             if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
                 RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
                 RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+                // The camera's share, as it arrives (raw mouse look), only
+                // while one of our windows has focus: raw input arrives in
+                // the background too (RIDEV_INPUTSINK), and the poll that
+                // lets go after Alt+Tab can be 8 ms away.
+                if super::camera::live() && focused() {
+                    super::camera::add(mouse.lLastX, mouse.lLastY);
+                }
             }
             // SAFETY: the button fields of the report.
             let buttons = unsafe { mouse.Anonymous.Anonymous };

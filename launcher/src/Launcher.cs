@@ -852,6 +852,7 @@ namespace LarpSlop
             Dictionary<string, object> c = new Dictionary<string, object>();
             c["layout"] = v.Layout;
             c["mouseLook"] = v.MouseLook;
+            c["rawMouse"] = v.RawMouse;
             c["sensitivity"] = v.Sensitivity;
             c["invert"] = v.Invert;
             c["steeringEase"] = v.Ease;

@@ -206,7 +206,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // `pc` or `pad`.
         Target::KeysLayout => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // `0`, `off` turn it off; `1`, `on` on.
-        Target::MouseLook | Target::MouseInvert => match text.trim() {
+        Target::MouseLook | Target::RawMouse | Target::MouseInvert => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -253,6 +253,7 @@ fn ours(target: Target, value: Option<f64>) {
             c.layout = if value == Some(1.0) { keys::Layout::Pad } else { keys::Layout::Pc };
         }),
         Target::MouseLook => keys::update(|c| c.mouse_look = value != Some(0.0)),
+        Target::RawMouse => keys::update(|c| c.raw_look = value != Some(0.0)),
         Target::MouseSensitivity => keys::update(|c| c.sensitivity = value.unwrap_or(1.0) as f32),
         Target::MouseInvert => keys::update(|c| c.invert = value == Some(1.0)),
         Target::SteerEase => keys::update(|c| c.steer_ms = value.unwrap_or(200.0) as u32),
@@ -274,6 +275,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::KeysLayout => keys::status(),
         Target::ButtonPrompts => larp_game::prompts::status(),
+        Target::RawMouse => crate::modules::gameinput::camera::status(),
         Target::MouseLook
         | Target::MouseSensitivity
         | Target::MouseInvert
@@ -631,6 +633,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::KeysLayout
             | Target::MouseLook
+            | Target::RawMouse
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
@@ -672,6 +675,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::KeysLayout
             | Target::MouseLook
+            | Target::RawMouse
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase

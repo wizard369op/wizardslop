@@ -69,6 +69,17 @@ of the game.
   game starts, so a pad connected or a key changed later shows at the next
   start. `LARP_PROMPTS` (auto, xbox, playstation, keys) in the Extra switches
   overrides it. Ported from upstream larp's prompts, both styles.
+- Raw mouse look (from 0.3.1): in the world the mouse turns the camera by
+  exactly as far as it moves, as raw input does in a PC game: no stick dead
+  zone, curve, top speed or speed-up, and the camera stops when the mouse
+  stops. Look sensitivity scales it, and aiming slows it as it slows the
+  stick. Menus and the weapon wheel take the mouse as the right stick still.
+  Settings, Controls, Raw mouse look (and F10, Controls) turns it off: the
+  mouse is the right stick everywhere, as before. `LARP_RAW_MOUSE` (on, off)
+  in the Extra switches overrides it. It works on the version of the game
+  larp knows; on another the mouse stays the right stick. The camera hook is
+  upstream larp's direct mouse camera, [IndianStalker](https://github.com/IndianStalker)'s
+  port of Darner's.
 - Each session's log is kept, with its frame rate, how much of the time it was
   at its cap and, when the game ends with an error, the cause larp's output
   names. A log can be exported as a zip, with your Windows user name, PC name

@@ -6,7 +6,9 @@
 //! player changes the layout, the mouse and every action's keys in the
 //! settings file, from the settings menu over the game (F10) or from the
 //! launcher (`crate::settings`), which hands them here ([`update`]); the
-//! poll thread takes a change at its next poll.
+//! poll thread takes a change at its next poll. With raw look on, in the
+//! world the mouse turns the camera directly instead (`super::camera`), and
+//! [`Look`] serves where that does not (menus, the weapon wheel).
 //!
 //! Ported from our AMD VIctory fork (crates/victory-hle/src/modules/gameinput.rs:
 //! `PC_LAYOUT`, `KeyPad`, `Look` with its curve, `FrameClock`, `Steer`,
@@ -372,6 +374,10 @@ pub(crate) fn action_of_key(key: &str) -> Option<usize> {
 pub(crate) struct Controls {
     pub(crate) layout: Layout,
     pub(crate) mouse_look: bool,
+    /// The mouse look turns the title's camera directly in the world
+    /// (`super::camera`), as the right stick elsewhere; off, as the right
+    /// stick everywhere.
+    pub(crate) raw_look: bool,
     /// A factor on the look's speed, 0.05 to 10.
     pub(crate) sensitivity: f32,
     pub(crate) invert: bool,
@@ -386,6 +392,7 @@ impl Default for Controls {
         Controls {
             layout: Layout::Pc,
             mouse_look: true,
+            raw_look: true,
             sensitivity: 1.0,
             invert: false,
             steer_ms: 200,
@@ -426,6 +433,7 @@ pub(crate) fn update(change: impl FnOnce(&mut Controls)) {
     change(&mut c);
     c.sensitivity = if c.sensitivity.is_finite() { c.sensitivity.clamp(0.05, 10.0) } else { 1.0 };
     MOUSE_LOOK.store(c.mouse_look, Ordering::Release);
+    super::camera::set(c.mouse_look, c.raw_look, c.sensitivity, c.invert);
     VERSION.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -766,6 +774,7 @@ impl KeyPad {
         tracing::info!(
             layout = c.layout.name(),
             mouse_look = c.mouse_look,
+            raw_look = c.raw_look,
             sensitivity = c.sensitivity,
             invert = c.invert,
             steering_ease_ms = c.steer_ms,

@@ -1174,6 +1174,67 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's look input, for raw mouse look (`apps/larp` `hooks.rs`
+/// `mouse_look`, `larp_hle` `gameinput::camera`). Found by upstream larp
+/// (41d8c5f, from Darner's mouse camera, GPL-3.0); checked against this
+/// build's code here.
+///
+/// `look_pull(block, flag)` (title+0xE4_E3D0) fills a look camera's input
+/// block from the pad each frame: `block+0x00` the heading change and
+/// `+0x04` the pitch change of this frame in radians, made from the right
+/// stick with the title's own response and last multiplied by the block's
+/// scales `+0x30` (heading) and `+0x34` (pitch), the camera's slowing while
+/// aiming or through a scope; `+0x8C` the stick's squared size, `+0x90` the
+/// engine's time (ms, [`LookInput::engine_time_ms`]) when the player last
+/// looked, and the byte `+0x94` whether they look this frame. It is called
+/// from two places, each a look camera's update, which add the two changes
+/// to the camera's heading and pitch at once (the first clamps the pitch to
+/// the camera's limits), with no smoothing in between: a change added to
+/// the block after the call turns the camera by exactly that much.
+#[derive(Debug, Clone, Copy)]
+pub struct LookInput {
+    /// The two `call look_pull`, each with the block in rcx (`camera+0x2D0`
+    /// and `camera+0xA70` of their callers).
+    pub calls: [crate::mips::CallSite; 2],
+    /// Offset in the image of the engine's time in ms (a u32), what the
+    /// title writes at `block+0x90`.
+    pub engine_time_ms: usize,
+    pub wheel: WeaponWheel,
+}
+
+/// Whether the title shows its weapon wheel (the HUD component
+/// `hud_quick_select`, the weapon, equipment and radio wheel), where the
+/// right stick picks: the mouse is the stick then. Upstream larp's check,
+/// as Darner's.
+///
+/// No wheel while the front end (+`frontend_active`, a byte), a pause
+/// (`user_pause` and `menu_pause`, bytes, and `system_pause`, a byte) is on
+/// or there is no local player (`local_player`, a pointer). Else the HUD
+/// manager (`hud_manager`, a pointer) keeps its components in a table
+/// sorted by name hash (joaat): `manager+0x20` the entries, `+0x28` their
+/// count (a u16), each entry 16 bytes, a u32 hash and at +8 the component.
+/// A component of the standard kind has `hud_state_getter` at +0x28 of its
+/// vtable; it shows when its byte +0x3A is 2, its u16 +0x38 is 0 and its
+/// u32 +0x34 has bit 2 set or bit 1 clear. The pause and shop menus showing
+/// (`pause_menu`, `shop_menu`) is no wheel either.
+#[derive(Debug, Clone, Copy)]
+pub struct WeaponWheel {
+    pub frontend_active: usize,
+    pub user_pause: usize,
+    pub menu_pause: usize,
+    pub system_pause: usize,
+    pub local_player: usize,
+    pub hud_manager: usize,
+    pub hud_state_getter: usize,
+}
+
+impl WeaponWheel {
+    /// joaat of `hud_quick_select`, `pause_menu`, `shop_menu`.
+    pub const WHEEL: u32 = 0x2C79_0E9C;
+    pub const PAUSE_MENU: u32 = 0x01C4_6AD2;
+    pub const SHOP_MENU: u32 = 0x4CE0_2008;
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1256,6 +1317,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub look_input: Option<LookInput>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1954,6 +2016,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    look_input: Some(LookInput {
+        calls: [
+            crate::mips::CallSite { rva: 0x322_0CD3, bytes: [0xE8, 0xF8, 0xD6, 0xC2, 0xFD] },
+            crate::mips::CallSite { rva: 0x420_A142, bytes: [0xE8, 0x89, 0x42, 0xC4, 0xFC] },
+        ],
+        engine_time_ms: 0xABB_EF40,
+        wheel: WeaponWheel {
+            frontend_active: 0x984_8C01,
+            user_pause: 0xABB_E2E0,
+            menu_pause: 0xABB_E2E1,
+            system_pause: 0x744_6278,
+            local_player: 0xAB5_6E38,
+            hud_manager: 0x999_ABD8,
+            hud_state_getter: 0x4DF_8430,
+        },
+    }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -1964,6 +2042,19 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both look calls name the same function, `look_pull`.
+    #[test]
+    fn the_look_calls_call_look_pull() {
+        let look = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.look_input)
+            .expect("the build's entry");
+        for c in look.calls {
+            assert_eq!(c.bytes[0], 0xE8, "a call rel32");
+            let rel = i32::from_le_bytes(c.bytes[1..].try_into().unwrap()) as i64;
+            assert_eq!(c.rva as i64 + 5 + rel, 0xE4_E3D0);
+        }
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.

@@ -157,6 +157,7 @@ const SWITCHES: &[(&str, About)] = &[
     off("PIX", Set, "PIX's capture libraries are loaded before the device is made."),
     off("PLAIN_SAVES", One, "Saves are written and read unencrypted (a patch of one function of the title, refused on any other build of it)."),
     value("PROMPTS", "the saved setting (auto)", "Overrides the setting for this run: the game's button pictures, chosen at the start: auto (PlayStation symbols with a PlayStation pad connected, key caps with no pad, else the game's own), xbox (the game's own), playstation, or keys (key caps of the keys bound in the settings, LMB and RMB for the mouse)."),
+    value("RAW_MOUSE", "the saved setting (on)", "Overrides the setting for this run: 1 or on, in the world the mouse turns the camera directly, by how far it moves (raw input, through a hook of the title's look on the known build), as the right stick in menus and the weapon wheel; 0 or off, as the right stick everywhere."),
     value("RDNA_FLOAT", "0xf on an AMD card with waves of 32 and 64, 0 elsewhere", "Which of the console's float instructions are written as an RDNA card's own: bits 1 max and min, 2 legacy products, 4 medians, 8 fractions; 0 spells them all out. Part of the shader translations."),
     value("RECORD","unset", "Diagnostics builds: the pass recorder. A list of program hashes (8 or 16 hex digits, :c for constants only): everything their executions read and write is copied on the card."),
     value("RECORD_BACKLOG_MB", "1536", "The pass recorder: the most read-back memory that may wait for its writer, in MB."),

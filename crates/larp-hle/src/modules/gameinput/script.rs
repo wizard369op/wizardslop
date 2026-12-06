@@ -17,7 +17,14 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         mouse <x> <y>           the mouse moving at a steady speed, in
+//!                                 counts a second (right and down
+//!                                 positive), until the next; 0 0 stops
 //! ```
+//!
+//! The script's mouse is the game's whether or not its window has focus
+//! (runs nobody plays never focus it): its motion turns the camera, raw or
+//! as the right stick, as a held mouse's does.
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
@@ -67,6 +74,8 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    /// Counts a second, right and down.
+    Mouse(f32, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +100,7 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::Mouse(x, y) => write!(f, "mouse {x} {y}"),
         }
     }
 }
@@ -147,6 +157,14 @@ fn level(word: &str, low: f32) -> Result<f32, String> {
         .ok_or_else(|| format!("`{word}` is not a number from {low} to 1"))
 }
 
+/// A mouse speed, counts a second.
+fn speed(word: &str) -> Result<f32, String> {
+    word.parse::<f32>()
+        .ok()
+        .filter(|v| v.abs() <= 1e6)
+        .ok_or_else(|| format!("`{word}` is no speed in counts a second (up to a million)"))
+}
+
 fn what(words: &[&str]) -> Result<What, String> {
     Ok(match words {
         ["press", b] => What::Press(button(b)?, PRESS),
@@ -162,7 +180,8 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["mouse", x, y] => What::Mouse(speed(x)?, speed(y)?),
+        _ => return Err("not a step (press, down, up, stick, trigger, mouse)".into()),
     })
 }
 
@@ -192,6 +211,12 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// The mouse's speed (counts a second), since when, and the fraction
+    /// of a count not yet given; `moved`, a mouse step has happened.
+    mouse: (f32, f32),
+    mouse_at: Instant,
+    mouse_rest: (f64, f64),
+    moved: bool,
     /// Whether the menu hold of pipeline making was seen, and when it ended.
     held: bool,
     released: Option<Instant>,
@@ -245,8 +270,25 @@ impl Scripted {
                 What::Up(bit) => self.buttons &= !bit,
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::Mouse(x, y) => {
+                    // The old speed up to now, the new one from now.
+                    self.mouse_counts(now);
+                    self.mouse = (x, y);
+                    self.moved = true;
+                }
             }
         }
+    }
+
+    /// The script's mouse counts from the last call to `now`.
+    fn mouse_counts(&mut self, now: Instant) -> (i32, i32) {
+        let seconds = now.saturating_duration_since(self.mouse_at).as_secs_f64();
+        self.mouse_at = now;
+        let x = self.mouse_rest.0 + f64::from(self.mouse.0) * seconds;
+        let y = self.mouse_rest.1 + f64::from(self.mouse.1) * seconds;
+        let (dx, dy) = (x.trunc(), y.trunc());
+        self.mouse_rest = (x - dx, y - dy);
+        (dx as i32, dy as i32)
     }
 
     /// The host pad with the script's state on top.
@@ -280,7 +322,18 @@ impl Source for Scripted {
         self.host.keys()
     }
     fn mouse(&mut self, hold: bool) -> super::Mouse {
-        self.host.mouse(hold)
+        let mut mouse = self.host.mouse(hold);
+        let (dx, dy) = self.mouse_counts(Instant::now());
+        if dx != 0 || dy != 0 {
+            mouse.dx = mouse.dx.saturating_add(dx);
+            mouse.dy = mouse.dy.saturating_add(dy);
+            // As the raw mouse thread hands the camera its counts.
+            super::camera::add(dx, dy);
+        }
+        mouse
+    }
+    fn mouse_is_ours(&self) -> bool {
+        self.moved || self.host.mouse_is_ours()
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
@@ -359,6 +412,10 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                mouse: (0.0, 0.0),
+                mouse_at: Instant::now(),
+                mouse_rest: (0.0, 0.0),
+                moved: false,
                 held: false,
                 released: None,
             })
@@ -367,5 +424,21 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_steps_parse_and_give_their_speed_in_whole_counts() {
+        let steps = parse("h2 mouse 1500 -250.5\nh4 mouse 0 0  # stop").expect("a script");
+        assert_eq!(steps[0].what, What::Mouse(1500.0, -250.5));
+        assert_eq!(steps[1].what, What::Mouse(0.0, 0.0));
+        assert_eq!(steps[0].what.to_string(), "mouse 1500 -250.5");
+        assert!(parse("1s mouse fast 0").is_err());
+        assert!(parse("1s mouse 2e6 0").is_err());
+        assert!(parse("1s mouse 10").is_err());
     }
 }
