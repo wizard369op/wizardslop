@@ -772,6 +772,46 @@ fn host() -> Box<dyn Source> {
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
 
+/// Detects Sony controllers before the title loads its prompts, without opening a device.
+pub fn playstation_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIM_TYPEHID,
+    };
+
+    let entry_size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut count = 0;
+    // SAFETY: a null list asks Windows for the entry count.
+    if unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut count, entry_size) } != 0
+        || count == 0
+    {
+        return false;
+    }
+    let mut devices = vec![RAWINPUTDEVICELIST::default(); count as usize];
+    // SAFETY: the list has room for the given number of entries.
+    let found = unsafe { GetRawInputDeviceList(devices.as_mut_ptr(), &mut count, entry_size) };
+    let Some(devices) = devices.get(..found as usize) else {
+        return false;
+    };
+    devices.iter().filter(|device| device.dwType == RIM_TYPEHID).any(|device| {
+        let mut size = size_of::<RID_DEVICE_INFO>() as u32;
+        let mut info = RID_DEVICE_INFO { cbSize: size, ..Default::default() };
+        // SAFETY: the buffer is the advertised size and matches RIDI_DEVICEINFO.
+        let result = unsafe {
+            GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICEINFO, (&mut info as *mut RID_DEVICE_INFO).cast(), &mut size)
+        };
+        if result == u32::MAX || info.dwType != RIM_TYPEHID {
+            return false;
+        }
+        // SAFETY: Windows identified the returned union variant as HID.
+        let hid = unsafe { info.Anonymous.hid };
+        hid.dwVendorId == 0x054c
+            && matches!(hid.dwProductId, 0x05c4 | 0x09cc | 0x0ba0 | 0x0ce6 | 0x0df2)
+            && hid.usUsagePage == 1
+            && matches!(hid.usUsage, 4 | 5)
+    })
+}
+
 type This = *const Object;
 type Out = *mut *const c_void;
 

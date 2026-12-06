@@ -38,7 +38,8 @@ pub fn run(
         plain_saves::prepare(&mut prepared)?;
     }
     let hash = prepared.original_hash.to_hex();
-    match larp_game::identify(&hash) {
+    let build = larp_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -132,6 +133,18 @@ pub fn run(
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
+    }
+    let playstation_prompts = match std::env::var("LARP_PROMPTS").as_deref().map(str::trim) {
+        Ok(style) if style.eq_ignore_ascii_case("playstation") => true,
+        Ok(style) if style.eq_ignore_ascii_case("xbox") => false,
+        _ => larp_hle::modules::gameinput::playstation_pad_present(),
+    };
+    if playstation_prompts && let Some(build) = build {
+        // SAFETY: this is the mapped and bound image of the identified build, before any title thread runs.
+        match unsafe { larp_game::prompts::hook::install(&image, build.prompts) } {
+            Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
+            Err(error) => tracing::warn!(%error, "could not install PlayStation button prompts"),
+        }
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();

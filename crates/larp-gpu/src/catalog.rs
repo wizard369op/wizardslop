@@ -160,6 +160,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("RT_POSITIONS_MB", "512", "The size of the ray tracing positions pool, in MiB (1 to 4095)."),
     off("RT_WHOLE", Set, "Ray tracing's buffers are made whole, not reserved and mapped piece by piece, whatever the device has (for a frame capture)."),
     value("SDL_PATH", "the program's folder", "The folder SDL3.dll is loaded from, for pads XInput does not see."),
+    value("PROMPTS", "auto", "Controller icons at launch: auto detects a PlayStation pad, playstation forces its icons, and xbox keeps the original icons."),
     value("SHADER_LOOP_LIMIT", "1048576", "Diagnostics builds: the most times a translated loop runs per entry (decimal or 0x hex, at least 1). Part of the shader translations."),
     value("SHADER_NAMES", "unset", "A file of lines hash<TAB>name: the names programs carry in the card's time sums and in marks."),
     value("SHADER_OPT", "every pass", "Which clean-up passes run over a translated shader: 0 none, or a number of bits (1 dead code, 2 constants, 4, 8, 16, 32, 64). Part of the shader translations."),

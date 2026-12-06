@@ -16,6 +16,8 @@ developer or publisher.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
+- The PlayStation prompt renderer and movie hook are adapted from
+  [larp-amd](https://github.com/iceboerg00/larp-amd/tree/3f3763a) (GPL-3.0-or-later).
 
 ## LARPSLOP
 
@@ -47,6 +49,15 @@ folder of your own copy of the game.
 - It needs the WebView2 runtime, which Windows 11 has. Build it with
   `launcher\build-launcher.ps1` (the .NET Framework's own C# compiler, nothing
   downloaded) and `scripts\stage-larpslop.ps1`.
+
+## Controllers
+
+DualSense and DualShock 4 input uses SDL3. Put the Windows x64 `SDL3.dll`
+beside `larp.exe` or set `LARP_SDL_PATH` to the folder holding the DLL.
+Connect the controller before pressing Play to select PlayStation button
+prompts on supported game builds. Set `LARP_PROMPTS=playstation` in the
+launcher's Extra switches to force them, or `LARP_PROMPTS=xbox` to use the
+original prompts.
 
 ## AMD
 
