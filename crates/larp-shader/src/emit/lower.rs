@@ -2099,11 +2099,15 @@ impl HeapNonuniform {
 }
 
 /// The programs an RX 6000 host marks non-uniform unless asked otherwise ([`heap_nonuniform`]):
-/// compute 3e28ebd6128bd351. With the first-lane read it still faulted far past the view heap's
-/// end about 20 s into the opening scene for a tester of iceboerg00/larp-amd (issue 13, RX 6650
-/// XT, found by leaving pipelines out); translated with the mark instead (after the same clamp)
-/// it ran through, nothing left out, and that card's compiler made it.
-const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
+/// - compute 3e28ebd6128bd351 (projected decals): with the first-lane read it still faulted far
+///   past the view heap's end about 20 s into the opening scene for a tester of
+///   iceboerg00/larp-amd (issue 13, RX 6650 XT, found by leaving pipelines out); translated with
+///   the mark instead (after the same clamp) it ran through, and that card's compiler made it.
+/// - compute 3e7c51f5a390d0f0 (indirect diffuse lighting, screen tile arguments): the one program
+///   of a list in flight when an RX 6800 XT with the first-lane read faulted the same way 30 s
+///   into the world (wizardslop #1, crash data on), as at a late fault on another 6800 XT
+///   (larp-amd issue 19).
+const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
 
 /// Which programs make their heap handles with the non-uniform mark ([`HeapNonuniform`]): on an
 /// RX 6000 host ([`set_host_rdna2`]) the programs of [`RDNA2_NONUNIFORM`], none elsewhere.

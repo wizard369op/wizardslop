@@ -9,7 +9,13 @@
 #   LARPSLOP\D3D12\D3D12Core.dll           <target>\release\D3D12\: the D3D12 runtime larp.exe makes its device with
 #   LARPSLOP\D3D12\d3d12SDKLayers.dll      (apps\larp\src\agility.rs: the package Microsoft.Direct3D.D3D12 1.620.2
 #                                          on nuget.org, its build\native\bin\x64, put beside larp.exe by hand)
-#   LARPSLOP\shader-replace\               <repo>\target\shader-replace: larp's build writes it there whatever the
+#   LARPSLOP\fsr\amd_fidelityfx_*_dx12.dll <target>\release\fsr\: AMD's FidelityFX runtime for FSR upscaling and frame
+#   LARPSLOP\fsr\license.md                generation (crates\larp-gpu\src\ffx.rs looks in fsr\ beside larp.exe first):
+#                                          the signed loader, upscaler and framegeneration DLLs of AMD's FidelityFX SDK
+#                                          (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, Kits\FidelityFX\signedbin)
+#                                          and its Kits\FidelityFX\docs\license.md, the notice they are passed on with;
+#                                          put beside larp.exe by hand
+#   LARPSLOP\shader-replace\              <repo>\target\shader-replace: larp's build writes it there whatever the
 #                                          target folder is; larp.exe does not run without it
 #   LARPSLOP\LICENSE, LARPSLOP\README.md   the repository's
 #   LARPSLOP\saves\                        -Saves <folder>: a save the launcher places before the first start (only
@@ -32,6 +38,10 @@ $files = @(
     @((Join-Path $release 'larp.exe'), 'larp.exe', 'cargo build --release makes it'),
     @((Join-Path $release 'D3D12\D3D12Core.dll'), 'D3D12\D3D12Core.dll', 'from the package Microsoft.Direct3D.D3D12 1.620.2'),
     @((Join-Path $release 'D3D12\d3d12SDKLayers.dll'), 'D3D12\d3d12SDKLayers.dll', 'from the package Microsoft.Direct3D.D3D12 1.620.2'),
+    @((Join-Path $release 'fsr\amd_fidelityfx_loader_dx12.dll'), 'fsr\amd_fidelityfx_loader_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
+    @((Join-Path $release 'fsr\amd_fidelityfx_upscaler_dx12.dll'), 'fsr\amd_fidelityfx_upscaler_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
+    @((Join-Path $release 'fsr\amd_fidelityfx_framegeneration_dx12.dll'), 'fsr\amd_fidelityfx_framegeneration_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
+    @((Join-Path $release 'fsr\license.md'), 'fsr\license.md', 'AMD''s FidelityFX SDK, Kits\FidelityFX\docs\license.md'),
     @((Join-Path $repo 'LICENSE'), 'LICENSE', 'the repository''s'),
     @((Join-Path $repo 'README.md'), 'README.md', 'the repository''s')
 )
@@ -59,6 +69,7 @@ if (Test-Path -LiteralPath $stage) {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }
 New-Item -ItemType Directory -Force (Join-Path $stage 'D3D12') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $stage 'fsr') | Out-Null
 foreach ($f in $files) { Copy-Item -LiteralPath $f[0] -Destination (Join-Path $stage $f[1]) }
 Copy-Item -LiteralPath $ShaderReplace -Destination (Join-Path $stage 'shader-replace') -Recurse
 if ($Saves) { Copy-Item -LiteralPath $Saves -Destination (Join-Path $stage 'saves') -Recurse }
@@ -71,13 +82,13 @@ $sum = ($all | Measure-Object -Property Length -Sum).Sum
 Write-Host "Staged $stageFull"
 foreach ($f in $files) {
     $item = Get-Item -LiteralPath (Join-Path $stageFull $f[1])
-    Write-Host ([string]::Format($inv, '  {0,-26} {1,12:N0} bytes', $f[1], $item.Length))
+    Write-Host ([string]::Format($inv, '  {0,-44} {1,12:N0} bytes', $f[1], $item.Length))
 }
 $dirs = @('shader-replace')
 if ($Saves) { $dirs += 'saves' }
 foreach ($d in $dirs) {
     $in = @(Get-ChildItem -LiteralPath (Join-Path $stageFull $d) -Recurse -File)
     $word = if ($in.Count -eq 1) { 'file' } else { 'files' }
-    Write-Host ([string]::Format($inv, '  {0,-26} {1,12:N0} bytes in {2} {3}', ($d + '\'), ($in | Measure-Object -Property Length -Sum).Sum, $in.Count, $word))
+    Write-Host ([string]::Format($inv, '  {0,-44} {1,12:N0} bytes in {2} {3}', ($d + '\'), ($in | Measure-Object -Property Length -Sum).Sum, $in.Count, $word))
 }
 Write-Host ([string]::Format($inv, '  {0} files, {1:N1} MB in all', $all.Count, ($sum / 1MB)))

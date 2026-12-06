@@ -668,8 +668,18 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    // The model's folder, searched after the program's own: the one
+    // LARP_DLSS_PATH names, else the first of `dlss\` beside larp.exe and
+    // the game's folder that holds the model (where a package ships it and
+    // where players put it).
+    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty()).or_else(|| {
+        let program = crate::ffx::program_folder().map(|p| p.join("dlss"));
+        [program, crate::ffx::game_folder()]
+            .into_iter()
+            .flatten()
+            .find(|folder| folder.join("nvngx_dlss.dll").is_file())
+            .map(|folder| folder.display().to_string())
+    });
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -723,7 +733,7 @@ pub fn prepare() -> Result<String, String> {
         return Err(format!(
             "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
              model folder {})",
-            model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
+            model.as_deref().unwrap_or(r"none: LARP_DLSS_PATH unset, and no nvngx_dlss.dll in dlss\ beside larp.exe or in the game's folder")
         ));
     }
     let preset = preset();

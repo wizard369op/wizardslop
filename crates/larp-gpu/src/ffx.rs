@@ -1,7 +1,9 @@
 //! AMD's FidelityFX runtime on the host: the loader
 //! `amd_fidelityfx_loader_dx12.dll` and the effect libraries beside it
 //! (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`),
-//! from the folder `LARP_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
+//! from the folder `LARP_FSR_PATH` names, else from `fsr\` beside
+//! `larp.exe`, `larp.exe`'s folder or the game's ([`loader_path`]).
+//! FSR upscaling ([`crate::dlss`])
 //! and FSR frame generation ([`crate::dlssfg`]) call it through [`api`].
 //!
 //! The runtime is loaded and called by function pointer, not linked:
@@ -315,22 +317,67 @@ pub fn provider(context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
-/// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
-/// Ok: the line to print, with the versions offered on this device; Err:
-/// why FSR is not there. Calling again returns the first answer.
+/// Loads the runtime once the host device is made, from the folder
+/// [`loader_path`] finds. Ok: the line to print, with the versions offered
+/// on this device; Err: why FSR is not there. Calling again returns the
+/// first answer.
 pub fn prepare() -> Result<String, String> {
     static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
     ANSWER.get_or_init(load).clone()
 }
 
+/// The loader's file name.
+const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
+
+/// The title's folder, where players put the runtime too
+/// ([`set_game_folder`]).
+static GAME_FOLDER: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Tells where the title's own files are: the last folder the loader is
+/// looked for in. The first call counts.
+pub fn set_game_folder(folder: &std::path::Path) {
+    let _ = GAME_FOLDER.set(folder.to_owned());
+}
+
+/// The title's folder, once [`set_game_folder`] told it.
+pub(crate) fn game_folder() -> Option<std::path::PathBuf> {
+    GAME_FOLDER.get().cloned()
+}
+
+/// The program's folder (`larp.exe`'s), where a package keeps the runtimes
+/// it ships: `fsr\`, and the DLSS model's `dlss\` ([`crate::dlss`]).
+pub(crate) fn program_folder() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()?.parent().map(std::path::Path::to_owned)
+}
+
+/// The loader to load: in the folder `LARP_FSR_PATH` names; without it, the
+/// first of `fsr\` beside `larp.exe`, `larp.exe`'s own folder and the
+/// title's folder that holds one (where players put the runtime they
+/// download: LARPSLOP's folder, or the game's). Err: why there is none.
+fn loader_path() -> Result<String, String> {
+    if let Some(folder) = std::env::var("LARP_FSR_PATH").ok().filter(|p| !p.trim().is_empty()) {
+        return Ok(format!(r"{}\{LOADER}", folder.trim_end_matches(['\\', '/'])));
+    }
+    let program = program_folder();
+    let folders = [program.as_ref().map(|p| p.join("fsr")), program, game_folder()];
+    folders
+        .into_iter()
+        .flatten()
+        .map(|folder| folder.join(LOADER))
+        .find(|file| file.is_file())
+        .map(|file| file.display().to_string())
+        .ok_or_else(|| {
+            format!(
+                "no {LOADER} in fsr\\ beside larp.exe, beside larp.exe or in the game's folder, \
+                 and LARP_FSR_PATH unset (the folder of {LOADER})"
+            )
+        })
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+    let path = loader_path()?;
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.

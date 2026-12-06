@@ -20,9 +20,10 @@ developer or publisher.
 ## LARPSLOP
 
 LARPSLOP is a launcher for larp (`launcher\`). Its zip on the Releases page
-holds larpslop.exe, larp.exe, the DirectX 12 runtime larp brings and the
-replacement shaders. Unzip it anywhere, start larpslop.exe and choose the
-folder of your own copy of the game.
+holds larpslop.exe, larp.exe, the DirectX 12 runtime larp brings, AMD's
+FidelityFX runtime for FSR (`fsr\`, with AMD's license) and the replacement
+shaders. Unzip it anywhere, start larpslop.exe and choose the folder of your
+own copy of the game.
 
 - Play starts larp.exe with the game. The first start translates the shaders
   and compiles the pipelines for your card and driver (about 15 minutes on the
@@ -30,7 +31,9 @@ folder of your own copy of the game.
   the time left. Both are kept for the next starts.
 - It checks the PC against what larp needs: a DirectX 12 card with shader
   model 6.6, mesh shaders and wave operations, a processor with AVX2, 64-bit
-  Windows 10 1909 or newer, and 12 GB of memory or more.
+  Windows 10 1909 or newer, and 12 GB of memory or more. On Windows 10, whose
+  own DirectX can't report shader model 6.6 for every card, a lower answer
+  is shown as unknown, not as a card too old (larp brings a newer DirectX).
 - Each session's log is kept, with its frame rate and, when the game ends with
   an error, the cause larp's output names. A log can be exported as a zip,
   with your Windows user name, PC name and folders taken out if you like.
@@ -71,14 +74,23 @@ run waves of 32 and 64 lanes:
   [larp-amd](https://github.com/iceboerg00/larp-amd) (their 4.2 has it too).
   One compute program still faulted with it on an RX 6650 XT and ran with its
   heap indices marked non-uniform instead, so on an RX 6000 card that program
-  (`3e28ebd6128bd351`) is marked so (`LARP_HEAP_NONUNIFORM`: `0`, program
-  hashes, or as a test `compute` or `all`; AMD's compiler crashes on one
-  compute program marked so on an RX 7900 XTX). Other cards translate as
-  before.
+  (`3e28ebd6128bd351`) is marked so, as is one that hung an RX 6800 XT
+  minutes into the world (`3e7c51f5a390d0f0`). `LARP_HEAP_NONUNIFORM` sets
+  the list: `0`, program hashes, or as a test `compute` or `all` (AMD's
+  compiler crashes on one compute program marked so on an RX 7900 XTX). Other
+  cards translate as before.
 - RX 9000 cards (RDNA4, device ids 0x75xx): AMD's compiler crashes making a
   pipeline before the menu when a buffer's size is read through the handle its
   loads use. There a buffer is measured through a handle of its own
   (`LARP_SIZE_HANDLE=1`, on there and off elsewhere), from upstream larp.
+- FSR and DLSS are found without a switch: AMD's FidelityFX runtime
+  (`amd_fidelityfx_loader_dx12.dll`, FSR upscaling and frame generation) in
+  `fsr\` beside larp.exe, beside larp.exe itself or in the game's folder, and
+  NVIDIA's DLSS model (`nvngx_dlss.dll`) in `dlss\` beside larp.exe or in the
+  game's folder. `LARP_FSR_PATH` and `LARP_DLSS_PATH` still name a folder.
+  LARPSLOP's zip brings AMD's signed FidelityFX DLLs in `fsr\`, with AMD's
+  license (`fsr\license.md`).
+- Phone calls play their voices (from upstream larp).
 - The title's idle and lowest threads run at below normal, so they are not
   starved behind the layer's own threads (`LARP_TITLE_PRIORITIES=0` leaves the
   title's priorities as asked; `LARP_TITLE_PRIORITY_CAP=1` also makes its

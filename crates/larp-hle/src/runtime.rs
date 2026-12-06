@@ -27,6 +27,13 @@ static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 /// cache copy.
 pub fn set_image_path(base: usize, path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // The main image's folder, the game's: FSR's runtime and the DLSS model
+    // are looked for there too.
+    if main_image() == Some(base)
+        && let Some(folder) = path.parent()
+    {
+        larp_gpu::ffx::set_game_folder(folder);
+    }
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));

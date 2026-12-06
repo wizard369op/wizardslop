@@ -521,7 +521,8 @@ namespace LarpSlop
         // knows it answers min(preset, the driver's highest). This is Windows' own D3D12 runtime: larp brings a newer one,
         // D3D12\D3D12Core.dll, which the launcher does not load. Windows 10's own knows 6.5 at most (6.6 came with
         // Windows 11 and the Agility SDK), so there the first preset that answers is 0x65 whatever the card: that answer
-        // is the runtime's ceiling (SmCapped), not a "no". Only an answer under 0x66 to a preset of 0x66 or more is one.
+        // is the runtime's ceiling (SmCapped), not a "no". Only an answer under 0x66 to a preset of 0x66 or more is one,
+        // and on Windows 11 only: Windows 10's may take that preset and still answer 6.5 (the verdict, ---- gpu).
         static readonly int[] ShaderModels = { 0x69, 0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60, 0x51 };
 
         static void Features(IntPtr device, Card c)
@@ -836,11 +837,15 @@ namespace LarpSlop
             // reported and not solved: a GPU hang about 13 s into the world on RX 6800 XT cards (RX 6000, 0x73xx), a
             // driver crash before the menu on RX 9000 cards (0x75xx; LARP_PIPELINE_WORKERS=1 may avoid it).
             Row gpu = new Row("gpu");
+            // Windows 10's own runtime never reads past 6.5, whatever the preset it takes: an answer under 6.6 there is its
+            // ceiling too, not the card's. (0.2.2 took only a failed 6.6 preset for that; a Windows 10 22H2 PC with an RX
+            // 6600 XT still read "card too old" with it: wizardslop #5.)
+            bool smCapped = g != null && (g.SmCapped || (f.Build >= 0 && f.Build < 22000 && g.ShaderModel >= 0 && g.ShaderModel < 0x66));
             if (!f.GpuProbed) gpu.Add("unknown", null);
             else if (!device) gpu.Add("fail", "no-card");
             else
             {
-                if (g.ShaderModel < 0x66 && !g.SmCapped) gpu.Add("fail", "no-sm66");
+                if (g.ShaderModel < 0x66 && !smCapped) gpu.Add("fail", "no-sm66");
                 if (g.BindingTier < 3) gpu.Add("fail", "no-tier3");
                 if (g.MeshTier <= 0) gpu.Add("fail", "no-mesh");
                 if (g.WaveOps != 1) gpu.Add("fail", "no-waveops");
@@ -856,7 +861,7 @@ namespace LarpSlop
                     if (g.Vendor == 0x1002 && (g.Device & 0xff00) == 0x7300) gpu.Add("warn", "rdna2-hang");
                     if (g.Vendor == 0x1002 && (g.Device & 0xff00) == 0x7500) gpu.Add("warn", "rdna4-crash");
                     if (g.RtTier >= 0 && g.RtTier < 11) gpu.Add("warn", "no-rt11");
-                    if (g.SmCapped) gpu.Note("sm-unknown");
+                    if (smCapped) gpu.Note("sm-unknown");
                     if (g.Barriers < 0) gpu.Note("barriers-unknown");
                 }
             }
@@ -865,7 +870,7 @@ namespace LarpSlop
             if (g != null)
             {
                 gpu.Put("name", g.Name).Put("vendorId", Hex4(g.Vendor)).Put("deviceId", Hex4(g.Device)).Put("driver", g.Driver)
-                   .Put("shaderModel", ShaderModelText(g.ShaderModel)).Put("shaderModelCapped", g.SmCapped).Put("featureLevel", LevelText(g.FeatureLevel))
+                   .Put("shaderModel", ShaderModelText(g.ShaderModel)).Put("shaderModelCapped", smCapped).Put("featureLevel", LevelText(g.FeatureLevel))
                    .Put("lanesMin", N(g.LanesMin)).Put("lanesMax", N(g.LanesMax)).Put("software", g.Software)
                    .Put("barriers", Bool(g.Barriers)).Put("rtTier", N(g.RtTier));
             }
@@ -1432,6 +1437,25 @@ namespace LarpSlop
                 return r.Verdict == "should" && gpu.Status == "warn" && !gpu.Reasons.Contains("no-sm66") && gpu.Reasons.Contains("sm-unknown") &&
                        gpu.Reasons.Contains("barriers-unknown") && (bool)gpu.Numbers["shaderModelCapped"] ? null : Said(r);
             });
+            test("Windows 10 22H2, RX 6600 XT: its own D3D12 takes the 6.6 preset and answers 6.5: should, sm-unknown, not no-sm66 (wizardslop #5)", delegate
+            {
+                Facts f = TestedPc();
+                f.Product = "Windows 10 Pro"; f.DisplayVersion = "22H2"; f.Build = 19045;
+                f.Gpu = TestCard("AMD Radeon RX 6600 XT", 0x1002, 0x73ff, 8176, 32, 64);
+                f.Gpu.ShaderModel = 0x65; f.Gpu.SmCapped = false; f.Gpu.Barriers = -1;
+                f.Adapters.Clear(); f.Adapters.Add(f.Gpu);
+                Result r = JudgeAll(f);
+                Row gpu = r.Find("gpu");
+                return r.Verdict != "cant" && gpu.Status == "warn" && !gpu.Reasons.Contains("no-sm66") && gpu.Reasons.Contains("sm-unknown") &&
+                       gpu.Reasons.Contains("rdna2-hang") && (bool)gpu.Numbers["shaderModelCapped"] ? null : Said(r);
+            });
+            test("Windows 11: an answer of 6.5 to the 6.6 preset is still a card without SM 6.6", delegate
+            {
+                Facts f = TestedPc();
+                f.Gpu.ShaderModel = 0x65; f.Gpu.SmCapped = false;
+                Result r = JudgeAll(f);
+                return r.Verdict == "cant" && r.Find("gpu").Reason == "no-sm66" ? null : Said(r);
+            });
             test("Windows 10, a card without mesh shaders: capped SM 6.5 still fails on the mesh tier, no sm-unknown note", delegate
             {
                 Facts f = TestedPc();
@@ -1443,17 +1467,23 @@ namespace LarpSlop
                 Row gpu = r.Find("gpu");
                 return r.Verdict == "cant" && gpu.Reason == "no-mesh" && !gpu.Reasons.Contains("no-sm66") && !gpu.Reasons.Contains("sm-unknown") ? null : Said(r);
             });
-            test("card fails: no SM 6.6, tier 2, no mesh, no wave ops, no barriers; old Windows marked", delegate
+            test("card fails: no SM 6.6, tier 2, no mesh, no wave ops, no barriers; on old Windows marked, its SM not read", delegate
             {
                 Facts f = TestedPc();
                 f.Gpu = TestCard("Old card", 0x10de, 0x1b80, 8192, 32, 32);
                 f.Gpu.ShaderModel = 0x65; f.Gpu.BindingTier = 2; f.Gpu.MeshTier = 0; f.Gpu.WaveOps = 0; f.Gpu.Barriers = 0;
                 f.Adapters.Clear(); f.Adapters.Add(f.Gpu);
-                f.Build = 18363;
                 Result r = JudgeAll(f);
                 Row gpu = r.Find("gpu");
-                return r.Verdict == "cant" && gpu.Reason == "no-sm66" && string.Join(",", gpu.Reasons.ToArray()) == "no-sm66,no-tier3,no-mesh,no-waveops,no-barriers" &&
-                       (bool)gpu.Numbers["oldWindows"] ? null : Said(r);
+                bool eleven = r.Verdict == "cant" && gpu.Reason == "no-sm66" &&
+                              string.Join(",", gpu.Reasons.ToArray()) == "no-sm66,no-tier3,no-mesh,no-waveops,no-barriers" && !(bool)gpu.Numbers["oldWindows"];
+                // (Windows 10 1909: its own D3D12 can't read past 6.5, so the shader model is no reason there; the rest are)
+                f.Build = 18363;
+                Result o = JudgeAll(f);
+                Row old = o.Find("gpu");
+                bool ten = o.Verdict == "cant" && old.Reason == "no-tier3" &&
+                           string.Join(",", old.Reasons.ToArray()) == "no-tier3,no-mesh,no-waveops,no-barriers" && (bool)old.Numbers["oldWindows"];
+                return eleven && ten ? null : Said(r) + " / " + Said(o);
             });
             test("software adapter only: no-card, card memory unknown", delegate
             {
