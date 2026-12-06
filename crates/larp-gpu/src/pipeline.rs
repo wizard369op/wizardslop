@@ -627,17 +627,26 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Pipelines left out by default on an RX 9000 card (see [`skipped_shader`]).
-const RDNA4_SKIP: &str = "06a8af4c912176a2";
+/// Pipelines left out by default on an RX 7000 or RX 9000 card (see [`skipped_shader`]).
+const AMD_SKIP: &str = "06a8af4c912176a2";
+
+/// Whether the host is an AMD card that takes [`AMD_SKIP`] by default.
+static AMD_SKIP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the host device before any draw: an AMD card that is not an RX 6000.
+pub(crate) fn set_amd_skip(on: bool) {
+    AMD_SKIP_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        // Unset: on an RX 9000 card (RDNA 4), the pipelines AMD's driver crashes on
-        // are left out by default (issue #10: 06a8af4c912176a2, the zoom-in at the
-        // bachelor party in "Island Dreams"). Set, even empty, it replaces that list.
+        // Unset: on an RX 7000 or RX 9000 card, the pipelines AMD's driver crashes on
+        // are left out by default (06a8af4c912176a2: the zoom-in at the bachelor party
+        // in "Island Dreams" on an RX 9070 XT, #10, and story missions on an RX 7900 XTX,
+        // #8). Set, even empty, it replaces that list.
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_else(|_| {
-            if larp_shader::emit::host_rdna4() { RDNA4_SKIP.to_owned() } else { String::new() }
+            if AMD_SKIP_ON.load(std::sync::atomic::Ordering::Relaxed) { AMD_SKIP.to_owned() } else { String::new() }
         });
         parse_skip_hashes(&value)
     });

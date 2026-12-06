@@ -1505,6 +1505,9 @@ fn create() -> windows::core::Result<Host> {
             // `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`. Set before any translation.
             let rdna2 = amd && !rdna4 && !crate::byteviews::offered(&device);
             larp_shader::emit::set_host_rdna2(rdna2);
+            // An AMD card that is not an RX 6000 (RX 7000, RX 9000) leaves out the pipelines
+            // AMD's newer drivers crash on (`LARP_SKIP_PIPELINES`'s default; #8, #10).
+            crate::pipeline::set_amd_skip(amd && !rdna2);
             if rdna {
                 tracing::info!(
                     forms = larp_shader::emit::host_rdna_float(),

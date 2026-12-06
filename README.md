@@ -141,8 +141,8 @@ When something goes wrong:
   folder) names the host pipelines being made at that moment, with their
   shaders: a driver that faults while it compiles points at them.
   `LARP_SKIP_PIPELINES=<hash>,...` leaves out the pipelines with those
-  shaders (on an RX 9000 card it defaults to `06a8af4c912176a2`, which AMD's
-  driver crashes on in "Island Dreams"; set it empty to draw it);
+  shaders (on an RX 7000 or RX 9000 card it defaults to `06a8af4c912176a2`,
+  which AMD's driver crashes on in story missions; set it empty to draw it);
   `LARP_PIPELINE_WORKERS=1` makes pipelines one at a time.
 - The log starts with the build and every `LARP_*` variable the run was given
   (`config:` lines; `LARP_CONFIG_LINE=0` leaves them out). They show your
