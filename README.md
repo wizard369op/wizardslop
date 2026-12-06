@@ -41,12 +41,17 @@ of the game.
   offers it where card memory or memory is low. A Series S upscales with the
   game's FidelityFX upscaler, which larp answers with FSR or DLSS, so it is
   offered only where one of them is found (the zip's `fsr\` is).
+- Settings, Display, Frame-rate cap picks the most frames a second the game
+  draws (from 0.2.6): 30, the default and what LARPSLOP is tested at, or 40 or
+  60, the game's own steps. `LARP_FRAME_RATE` in the Extra switches (a whole
+  number from 1 to 60) overrides it, and the setting says so.
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it.
-- Each session's log is kept, with its frame rate and, when the game ends with
-  an error, the cause larp's output names. A log can be exported as a zip,
-  with your Windows user name, PC name and folders taken out if you like.
+- Each session's log is kept, with its frame rate, how much of the time it was
+  at its cap and, when the game ends with an error, the cause larp's output
+  names. A log can be exported as a zip, with your Windows user name, PC name
+  and folders taken out if you like.
 - It keeps itself up to date (from 0.2.0 on): at each start, and every six
   hours while it is open, it asks GitHub's API for this repository's releases,
   downloads a newer LARPSLOP zip in the background and puts it in its folder at

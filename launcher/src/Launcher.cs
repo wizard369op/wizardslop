@@ -432,6 +432,8 @@ namespace LarpSlop
             string seriesSBlocked = SeriesSBlocked();
             set["console"] = Switches.ConsoleOf(store) == Switches.SeriesS && seriesSBlocked == null ? Switches.SeriesS : Switches.SeriesX;
             set["seriesSBlocked"] = seriesSBlocked;
+            set["frameRate"] = Switches.FrameRate(store);
+            set["frameRateExtra"] = Switches.ExtraFrameRate(store.Text("extra", "")) ?? "";      // (it wins over frameRate)
             set["extra"] = store.Text("extra", "");
             set["lastTab"] = store.Text("last_tab", "play");
             s["settings"] = set;
@@ -606,6 +608,11 @@ namespace LarpSlop
                 case "console":
                     // (the Series S, or nothing: the Series X)
                     store.Set("console", Convert.ToString(value, CultureInfo.InvariantCulture) == Switches.SeriesS ? Switches.SeriesS : null);
+                    break;
+                case "frameRate":
+                    // (one of the title's caps; the default one, or anything else, is kept as none picked)
+                    string rate = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    store.Set("frame_rate", Array.IndexOf(Switches.FrameRates, rate) >= 0 && rate != Switches.FrameRateDefault ? rate : null);
                     break;
                 case "extra": store.Set("extra", (Convert.ToString(value) ?? "").Replace("\r", "")); break;
                 case "autoUpdate":
@@ -890,10 +897,10 @@ namespace LarpSlop
             List<string> parts = new List<string>();
             foreach (KeyValuePair<string, string> p in env) if (p.Key != "LARP_DATA_DIR" && p.Key != "LARP_CACHE_DIR") parts.Add(p.Key + "=" + p.Value);
             parts.Sort(StringComparer.Ordinal);
-            File.WriteAllText(log, "# LARPSLOP launcher " + Build.Version + "; console " + console + "; switches: " + string.Join(" ", parts.ToArray()) +
+            string header = "# LARPSLOP launcher " + Build.Version + "; console " + console + "; switches: " + string.Join(" ", parts.ToArray()) +
                 (refused.Count > 0 ? "; not passed on: " + string.Join("; ", refused.ToArray()) : "") +
-                (warned.Count > 0 ? "; changing the shader cache: " + string.Join(", ", warned.ToArray()) : "") + Environment.NewLine +
-                (placed != null ? "# LARPSLOP: " + placed + Environment.NewLine : ""), new UTF8Encoding(false));
+                (warned.Count > 0 ? "; changing the shader cache: " + string.Join(", ", warned.ToArray()) : "");
+            File.WriteAllText(log, header + Environment.NewLine + (placed != null ? "# LARPSLOP: " + placed + Environment.NewLine : ""), new UTF8Encoding(false));
             Ui(delegate { lastLog = log; runningLog = id; RefreshSessions(); });
             starting = new Dictionary<string, object>(starting);
             starting["log"] = id;
@@ -904,7 +911,9 @@ namespace LarpSlop
             run.Followed = delegate (int pid) { LauncherLog.Write("larp.exe started itself again: process " + pid + " is the game now"); };
             // every line of the game's output also goes to SessionStats (the figures and the first fatal cause) and to
             // Progress (the stage on show); both pipes call this, so one line at a time
+            // (the log's first line too, as a log read later gives it: the frame-rate cap the figures are measured against)
             SessionStats stats = new SessionStats(Redact.Who.Here(g.Dir));
+            stats.Line(header);
             object one = new object();
             int code = run.Wait(Run.Info(release.Larp, release.Root, "run \"" + g.Exe + "\" --execute --console " + console, env), log, true,
                 delegate (string line) { lock (one) { stats.Line(line); progress.Line(line); } });

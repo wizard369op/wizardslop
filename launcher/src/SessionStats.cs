@@ -21,7 +21,9 @@ namespace LarpSlop
         public long PlaySeconds;                 // from the first fps line with 1,000 draws or more to the last line
         public long Frames;                      // frames counted (the frame-times lines after the first one)
         public double FpsAvg;                    // Frames over the seconds those lines cover
-        public double At30Pct;                   // % of the fps lines (one every 5 s) at 29.5 fps or more
+        public int Cap = 30;                     // the session's frame-rate cap (30 when its log does not say: the one
+                                                 // cap of the launchers before Settings had a choice)
+        public double AtCapPct;                  // % of the fps lines (one every 5 s) at the cap: half a frame under it or more
         public double? Median;                   // ms between presents: the median of the lines' medians
         public double? P99;                      // ms: the median of the lines' 99th percentiles
         public double? Longest;                  // ms: the longest time between two presents
@@ -35,7 +37,8 @@ namespace LarpSlop
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["playSeconds"] = PlaySeconds;
             d["fpsAvg"] = FpsAvg;
-            d["at30Pct"] = At30Pct;
+            d["cap"] = Cap;
+            d["atCapPct"] = AtCapPct;
             d["median"] = Median.HasValue ? (object)Median.Value : null;
             d["p99"] = P99.HasValue ? (object)P99.Value : null;
             d["longest"] = Longest.HasValue ? (object)Longest.Value : null;
@@ -71,7 +74,8 @@ namespace LarpSlop
     class SessionStats
     {
         public const int PlayDraws = 1000;       // playing starts at the first fps line with this many draws
-        public const double At30 = 29.5;         // an fps line counted as at the 30 fps cap
+        public const double CapSlack = 0.5;      // an fps line this far under the cap or less is counted as at it (29.5 for 30)
+        public const int CapUnsaid = 30;         // the cap of a session whose log does not say one
         public const double ShortestPlay = 30;   // seconds of play under which there are no figures
         public const int LongestLine = 300;      // a cause's line is cut to this (after the redaction)
         const int KeptLine = 2000;               // a candidate line is kept this long until then
@@ -101,6 +105,12 @@ namespace LarpSlop
         static readonly Regex PanicRx = new Regex(@"^thread '[^']*' panicked at ", RegexOptions.CultureInvariant);
         // the title's storage (apps\larp\src\run.rs, on stdout)
         static readonly Regex TitleRx = new Regex(@"^title\s+([0-9A-Fa-f]{8})\b", RegexOptions.CultureInvariant);
+        // the frame-rate cap: the switch in the launcher's first line of the log ("# LARPSLOP launcher <version>;
+        // switches: ... LARP_FRAME_RATE=60 ..."), and larp's settings line, which says what it took ("...; fixed by the
+        // environment: frame_rate=60 (LARP_FRAME_RATE)", crates\larp-hle\src\settings.rs, on stdout)
+        const string Header = "# LARPSLOP launcher ";
+        static readonly Regex HeaderCapRx = new Regex(@"; switches: (?:\S+ )*?LARP_FRAME_RATE=(\d{1,4})(?:[ ;]|$)", RegexOptions.CultureInvariant);
+        static readonly Regex LarpCapRx = new Regex(@"\bframe_rate=(\d{1,4}) \(LARP_FRAME_RATE\)", RegexOptions.CultureInvariant);
 
         readonly object gate = new object();
         readonly Redact.Who who;
@@ -111,7 +121,9 @@ namespace LarpSlop
         // the figures
         bool playing, anchored;
         long playFrom, lastPlay, anchorAt, lastCounted;
-        long fpsLines, at30Lines, droppedLines, droppedMax = -1;
+        long fpsLines, droppedLines, droppedMax = -1;
+        readonly List<double> rates = new List<double>();      // each fps line's (at the cap or not, once the cap is known)
+        int capSaid, capTaken;                                  // the cap: the launcher's first line's, larp's (0: not said)
         long frames, counted;
         double longest = -1;
         readonly List<double> medians = new List<double>(), p99s = new List<double>();
@@ -169,6 +181,9 @@ namespace LarpSlop
 
         void Take(string s)
         {
+            // (the launcher's own line: the run's switches, and the Extra lines not passed on, which are nobody's cause)
+            if (s.StartsWith(Header, StringComparison.Ordinal)) { if (capSaid == 0) capSaid = Cap(HeaderCapRx.Match(s)); return; }
+            if (capTaken == 0 && s.IndexOf("(LARP_FRAME_RATE)", StringComparison.Ordinal) > 0) capTaken = Cap(LarpCapRx.Match(s));
             long at;
             if (Stamp(s, out at)) { lastStamp = at; stamped = true; }
             else at = lastStamp;
@@ -192,7 +207,7 @@ namespace LarpSlop
                 playFrom = at;
             }
             fpsLines++;
-            if (fps >= At30) at30Lines++;
+            rates.Add(fps);
             Match d = DroppedRx.Match(s);
             if (d.Success)
             {
@@ -222,6 +237,13 @@ namespace LarpSlop
             }
             counted++;
             lastCounted = at;
+        }
+
+        // A cap said in a line: a whole number from 1 to 1000 (what larp takes), else 0.
+        static int Cap(Match m)
+        {
+            int n;
+            return m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.None, Inv, out n) && n >= 1 && n <= 1000 ? n : 0;
         }
 
         void Memory(Match m)
@@ -377,7 +399,10 @@ namespace LarpSlop
                 f.PlaySeconds = (long)Math.Round(play);
                 f.Frames = frames;
                 f.FpsAvg = Fix(frames / span, "0.##");
-                f.At30Pct = fpsLines > 0 ? Fix(100.0 * at30Lines / fpsLines, "0.#") : 0;
+                // (larp's word on the cap it took over the launcher's on the one it passed)
+                f.Cap = capTaken > 0 ? capTaken : capSaid > 0 ? capSaid : CapUnsaid;
+                int atCap = rates.FindAll(delegate (double r) { return r >= f.Cap - CapSlack; }).Count;
+                f.AtCapPct = rates.Count > 0 ? Fix(100.0 * atCap / rates.Count, "0.#") : 0;
                 if (medians.Count > 0) f.Median = Fix(Median(medians), "0.#");
                 if (p99s.Count > 0) f.P99 = Fix(Median(p99s), "0.#");
                 if (longest >= 0) f.Longest = Fix(longest, "0.#");
@@ -449,7 +474,7 @@ namespace LarpSlop
                 check("play seconds", f.PlaySeconds == 60, f.PlaySeconds.ToString(Inv));
                 check("frames", f.Frames == 1750, f.Frames.ToString(Inv));
                 check("fps", f.FpsAvg == 29.17, f.FpsAvg.ToString(Inv));
-                check("at30", f.At30Pct == 69.2, f.At30Pct.ToString(Inv));
+                check("at the cap", f.Cap == 30 && f.AtCapPct == 69.2, f.Cap + " " + f.AtCapPct.ToString(Inv));
                 check("median", f.Median == 34, Convert.ToString(f.Median, Inv));
                 check("99th", f.P99 == 49.5, Convert.ToString(f.P99, Inv));
                 check("longest", f.Longest == 120.4, Convert.ToString(f.Longest, Inv));
@@ -458,6 +483,31 @@ namespace LarpSlop
                 check("card", f.Card == null, f.Card);
             }
             check("closed: no cause", s.CauseOf(0, "closed") == null, null);
+
+            // the frame-rate cap: a session at 60 (each fps line twice the 30 one's: 7 of 13 at 59.5 or more = 53.8 %);
+            // larp's settings line over the launcher's switch; neither said: 30
+            Func<int, int, string, SessionFigures> capped = delegate (int said, int taken, string extra)
+            {
+                SessionStats c = new SessionStats(avery);
+                foreach (string line in MadeUpSession(13, said, taken)) c.Line(line);
+                if (extra != null) c.Line(extra);
+                return c.Figures();
+            };
+            SessionFigures at60 = capped(60, 60, null);
+            check("cap 60", at60 != null && at60.Cap == 60 && at60.AtCapPct == 53.8 && at60.FpsAvg == 29.17,
+                  at60 == null ? "none" : at60.Cap + " " + at60.AtCapPct.ToString(Inv));
+            SessionFigures taken40 = capped(60, 40, null);
+            check("cap: larp's word", taken40 != null && taken40.Cap == 40, taken40 == null ? "none" : taken40.Cap.ToString(Inv));
+            SessionFigures said60 = capped(60, 0, null);
+            check("cap: the launcher's switch", said60 != null && said60.Cap == 60 && said60.AtCapPct == 53.8, said60 == null ? "none" : said60.Cap.ToString(Inv));
+            SessionFigures unsaid = capped(0, 0, null);
+            check("cap: not said", unsaid != null && unsaid.Cap == CapUnsaid, unsaid == null ? "none" : unsaid.Cap.ToString(Inv));
+            // (the launcher's line again, its Extra lines not passed on looking like a cause, is no cause, nor a cap)
+            SessionStats header = new SessionStats(avery);
+            header.Line("# LARPSLOP launcher 0.2.6; console series-s; switches: LARP_FRAME_RATE=40 LARP_LOG=info; not passed on: " +
+                        "larp: unhandled exception 0xc0000005 at amdxc64.dll+0x10 LARP_FRAME_RATE=50 x: not a NAME=value line for a LARP_ switch");
+            check("header: no cause", header.CauseOf(unchecked((int)0xC0000005), "crashed") == null, null);
+            check("header: its cap", header.capSaid == 40, header.capSaid.ToString(Inv));
 
             // (2) 20 s of play: no figures
             SessionStats shortOne = new SessionStats(avery);
@@ -566,6 +616,16 @@ namespace LarpSlop
                 check("end line figures", e.Figures != null && SameJson(e.Figures.ToJson(), f.ToJson()), e.Figures == null ? "none" : Json.Write(e.Figures.ToJson()));
                 check("end line cause", e.Cause != null && SameJson(e.Cause.ToJson(), cause.ToJson()), e.Cause == null ? "none" : Json.Write(e.Cause.ToJson()));
             }
+            if (at60 != null)
+            {
+                Sessions.End e60 = Sessions.ReadEnd(Sessions.Footer(600, "0", "closed", at60, null));
+                check("end line at the 60 cap", e60 != null && e60.Figures != null && SameJson(e60.Figures.ToJson(), at60.ToJson()),
+                      e60 == null || e60.Figures == null ? "none" : Json.Write(e60.Figures.ToJson()));
+            }
+            Sessions.End older = Sessions.ReadEnd("x\n# LARPSLOP: ended 2026-12-05T19:21:08.5118157Z after 1800 s, code 0, closed; play 1760; fps 29.07; at30 69.8; " +
+                                                  "median 34; frames 51153; cause none\n");
+            check("end line of an earlier launcher", older != null && older.Figures != null && older.Figures.Cap == 30 && older.Figures.AtCapPct == 69.8,
+                  older == null || older.Figures == null ? "none" : Json.Write(older.Figures.ToJson()));
             Sessions.End bare = Sessions.ReadEnd(Sessions.Footer(12, "0", "closed", null, null));
             check("end line, no figures", bare != null && bare.Measured && bare.Figures == null && bare.Cause == null && bare.How == "closed", null);
             Sessions.End plain = Sessions.ReadEnd("x\n# LARPSLOP: ended 2026-12-05T19:21:08.5118157Z after 169 s, code 0, closed\n");
@@ -593,10 +653,16 @@ namespace LarpSlop
         // each with its frame-times line, and the end. Figures over 13 lines (60 s): frames 1750 in 60 s (the first
         // frame-times line only starts the clock) = 29.17 fps; 9 of 13 fps lines at 29.5 or more = 69.2 %; median of
         // the medians 34 ms, of the 99th percentiles 49.5 ms; longest 120.4 ms; dropped 372 at most, in 2 of 13 lines =
-        // 15.4 %; card memory 15973 MB at most, shared 4906 MB (debug lines).
-        static List<string> MadeUpSession(int playing)
+        // 15.4 %; card memory 15973 MB at most, shared 4906 MB (debug lines). At the 30 fps cap, said by the launcher's
+        // switch and larp's settings line.
+        static List<string> MadeUpSession(int playing) { return MadeUpSession(playing, 30, 30); }
+
+        // The same at another cap: `said` in the launcher's switches, `taken` in larp's settings line (0: that line
+        // does not say one), each fps line's rate times said / 30 (the frame-times lines as they are).
+        static List<string> MadeUpSession(int playing, int said, int taken)
         {
             double[] fps = { 30.0, 30.1, 29.4, 30.0, 29.9, 25.2, 29.5, 28.0, 29.6, 30.0, 30.0, 29.0, 30.0 };
+            double scale = said > 0 ? said / 30.0 : 1;
             long[] dropped = { 0, 0, 12, 0, 0, 372, 0, 0, 0, 0, 0, 0, 0 };
             long[] n = { 120, 150, 150, 150, 150, 150, 150, 140, 140, 140, 140, 145, 145 };
             double[] median = { 40, 33, 33, 34, 33, 34, 35, 36, 36, 34, 33, 33, 34 };
@@ -617,9 +683,12 @@ namespace LarpSlop
                 return string.Format(Inv, "times between presents over {0} frames: shortest 30.1 ms, median {1:0.0}, 95th percentile 40.2, 99th {2:0.0}, longest {3:0.0}; " +
                     "change from one to the next: median 0.4 ms, 95th percentile 6.1, largest 30.2", frames, med, p, max);
             };
-            lines.Add("# LARPSLOP launcher 0.1; switches: LARP_FRAME_RATE=30 LARP_LOG=info LARP_PIPELINE_PROGRESS=1 LARP_PLAIN_SAVES=1");
+            lines.Add("# LARPSLOP launcher 0.1; switches: " + (said > 0 ? "LARP_FRAME_RATE=" + said.ToString(Inv) + " " : "") +
+                      "LARP_LOG=info LARP_PIPELINE_PROGRESS=1 LARP_PLAIN_SAVES=1");
             lines.Add("> larp.exe run \"D:\\Games\\Copy One\\game.exe\" --execute --console series-x   (2026-12-05 11:00:00)");
             lines.Add("title          7952987A, storage C:\\Users\\avery\\AppData\\Local\\larpslop\\data\\7952987A\\storage (2048 MB)");
+            lines.Add("settings       C:\\Users\\avery\\AppData\\Local\\larpslop\\data\\settings.txt: every option at default (the title's own values)" +
+                      (taken > 0 ? "; fixed by the environment: frame_rate=" + taken.ToString(Inv) + " (LARP_FRAME_RATE)" : ""));
             lines.Add("bound          game.exe: 1200 hle, 340 host, 12 title, 0 missing");
             lines.Add(at(1, " INFO", "host device: D3D12 device made"));
             lines.Add(at(1.5, " INFO", "host device: mesh shaders supported=true"));
@@ -635,7 +704,7 @@ namespace LarpSlop
             for (int i = 0; i < playing && i < fps.Length; i++)
             {
                 double sec = 15 + 5 * i;
-                lines.Add(at(sec, " INFO", FpsText(fps[i], 1000.0 / fps[i], 2110 + 300 * i, dropped[i])));
+                lines.Add(at(sec, " INFO", FpsText(fps[i] * scale, 1000.0 / (fps[i] * scale), 2110 + 300 * i, dropped[i])));
                 lines.Add(at(sec + 0.0001, " INFO", times(n[i], median[i], p99[i], longest[i])));
                 if (i == 5)
                     lines.Add(at(sec + 0.2, "DEBUG", "card memory: the system changed its budget from 23748 MB to 21356 MB (frame 2925); at the last look 15973 MB of the card's and " +

@@ -32,14 +32,15 @@ namespace LarpSlop
 
         // ...and after <how>, what the session's output said (SessionStats), so the list and Play read it without
         // the log: the figures
-        //   "; play <s>; fps <n>; at30 <%>; median <ms>; p99 <ms>; longest <ms>; dropped <n>; dropped-pct <%>;
-        //    frames <n>; card-mb <MB>; shared-mb <MB>; card <name>"     (a figure not known is left out)
+        //   "; play <s>; fps <n>; cap <fps>; at-cap <%>; median <ms>; p99 <ms>; longest <ms>; dropped <n>;
+        //    dropped-pct <%>; frames <n>; card-mb <MB>; shared-mb <MB>; card <name>"     (a figure not known is left out)
         // or "; stats none" (under 30 s of play), then "; cause <id>[; reason <code>][; module <dll>][; line <line>]"
         // or "; cause none". The line comes last and runs to the end of the line.
         //   # LARPSLOP: ended 2026-12-05T10:30:00.0000000Z after 1800 s, code 0x887A0005, crashed; play 1760;
-        //   fps 29.07; at30 69.8; median 34; p99 49.5; longest 120.4; dropped 372; dropped-pct 12.5; frames 51153;
-        //   card <name>; cause gpu-removed; reason 0x887A0006; line larp: host GPU failure: ...
-        // (one line in the log)
+        //   fps 29.07; cap 30; at-cap 69.8; median 34; p99 49.5; longest 120.4; dropped 372; dropped-pct 12.5;
+        //   frames 51153; card <name>; cause gpu-removed; reason 0x887A0006; line larp: host GPU failure: ...
+        // (one line in the log). The launchers before the frame-rate cap was a setting wrote "at30 <%>" in place of
+        // "cap <fps>; at-cap <%>": read as the 30 fps cap.
         public static string Footer(double seconds, string code, string how, SessionFigures figures, SessionCause cause)
         {
             return Footer(seconds, code, how) + Tail(figures, cause);
@@ -53,7 +54,8 @@ namespace LarpSlop
             {
                 s.Append("; play ").Append(f.PlaySeconds.ToString(Inv));
                 s.Append("; fps ").Append(f.FpsAvg.ToString("0.##", Inv));
-                s.Append("; at30 ").Append(f.At30Pct.ToString("0.#", Inv));
+                s.Append("; cap ").Append(f.Cap.ToString(Inv));
+                s.Append("; at-cap ").Append(f.AtCapPct.ToString("0.#", Inv));
                 if (f.Median.HasValue) s.Append("; median ").Append(f.Median.Value.ToString("0.#", Inv));
                 if (f.P99.HasValue) s.Append("; p99 ").Append(f.P99.Value.ToString("0.#", Inv));
                 if (f.Longest.HasValue) s.Append("; longest ").Append(f.Longest.Value.ToString("0.#", Inv));
@@ -137,7 +139,9 @@ namespace LarpSlop
                 f = new SessionFigures();
                 f.PlaySeconds = Whole(v, "play") ?? 0;
                 f.FpsAvg = Real(v, "fps") ?? 0;
-                f.At30Pct = Real(v, "at30") ?? 0;
+                long? cap = Whole(v, "cap");
+                f.Cap = cap.HasValue && cap.Value >= 1 && cap.Value <= 1000 ? (int)cap.Value : SessionStats.CapUnsaid;
+                f.AtCapPct = Real(v, "at-cap") ?? Real(v, "at30") ?? 0;
                 f.Median = Real(v, "median");
                 f.P99 = Real(v, "p99");
                 f.Longest = Real(v, "longest");

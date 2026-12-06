@@ -391,6 +391,28 @@ namespace LarpSlop
         // An NVIDIA RTX card (DLSS runs on RTX cards only): the PC check's first card, by its vendor and name.
         public static bool Rtx(uint vendor, string name) { return vendor == 0x10de && (name ?? "").IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0; }
 
+        // The frame-rate caps the title itself offers (crates\larp-game\src\settings.rs, the frame_rate setting: the
+        // frame interval the title asks for and the least step of its game clock). Settings, Display picks one; 30
+        // when none is picked. The Extra switches may set LARP_FRAME_RATE to any whole number up to the highest.
+        public static readonly string[] FrameRates = { "30", "40", "60" };
+        public const string FrameRateDefault = "30";
+        const int FrameRateMost = 60;
+
+        // The cap picked in Settings (one of FrameRates).
+        public static string FrameRate(Store store)
+        {
+            string rate = store.Text("frame_rate", FrameRateDefault);
+            return Array.IndexOf(FrameRates, rate) >= 0 ? rate : FrameRateDefault;
+        }
+
+        // The cap the Extra switches set, which wins over Settings' (the last LARP_FRAME_RATE passed on), or null.
+        public static string ExtraFrameRate(string extra)
+        {
+            string rate = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_FRAME_RATE") rate = p.Value;
+            return rate;
+        }
+
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
         public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_HEAP_FIRST_LANE", "LARP_HEAP_NONUNIFORM", "LARP_LOOP_LIMIT_KEEP",
@@ -422,7 +444,7 @@ namespace LarpSlop
             // plain saves in a data folder of their own (plain and encrypted saves do not read each other)
             e["LARP_DATA_DIR"] = Places.Data;
             e["LARP_PLAIN_SAVES"] = "1";
-            e["LARP_FRAME_RATE"] = "30";
+            e["LARP_FRAME_RATE"] = FrameRate(store);
             if (cacheDir != null) e["LARP_CACHE_DIR"] = cacheDir;
             if (store.Flag("perf_panel", false)) e["LARP_PERF_OVERLAY"] = "1";
             string size = store.Text("resolution", "");
@@ -435,7 +457,8 @@ namespace LarpSlop
         // launcher sets; plain saves (the data folder holds plain saves only, and encrypted and plain saves do not read
         // each other); the log's level and the progress lines (the launcher reads larp's INFO lines: the pipeline count,
         // when the title gets its input, the frame lines); larp's own relaunch handle; and a frame rate that is not a
-        // whole number from 1 to 30 (larp takes whole numbers only, crates\larp-game\src\settings.rs).
+        // whole number from 1 to 60 (larp takes whole numbers only, crates\larp-game\src\settings.rs; 60 is the highest
+        // cap the title offers). A frame rate passed on is written as a plain number ("060" is 60).
         public static List<KeyValuePair<string, string>> Further(string text, List<string> refused, List<string> warned)
         {
             List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
@@ -453,11 +476,12 @@ namespace LarpSlop
                 if (name == "LARP_FRAME_RATE")
                 {
                     int fps;
-                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out fps) || fps < 1 || fps > 30)
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out fps) || fps < 1 || fps > FrameRateMost)
                     {
-                        Add(refused, name + ": the frame rate stays at 30 fps or under");
+                        Add(refused, name + ": the frame rate is a whole number from 1 to " + FrameRateMost.ToString(CultureInfo.InvariantCulture));
                         continue;
                     }
+                    value = fps.ToString(CultureInfo.InvariantCulture);
                 }
                 if (Array.IndexOf(CacheKey, name) >= 0 && (warned == null || !warned.Contains(name))) Add(warned, name);
                 list.Add(new KeyValuePair<string, string>(name, value));
@@ -488,7 +512,7 @@ namespace LarpSlop
                 "LARP_PLAIN_SAVES=0\n" +
                 "larp_log=warn\n" +
                 "LARP_PIPELINE_PROGRESS=0\n" +
-                "LARP_FRAME_RATE=60\n" +
+                "LARP_FRAME_RATE=61\n" +
                 "LARP_FRAME_RATE=thirty\n" +
                 "LARP_FRAME_RATE=29.5\n" +
                 "LARP_FRAME_RATE=0\n" +
@@ -506,7 +530,7 @@ namespace LarpSlop
             check("refused: saves, log, progress", refused.Contains("LARP_PLAIN_SAVES: set by the launcher") && refused.Contains("LARP_LOG: set by the launcher") &&
                   refused.Contains("LARP_PIPELINE_PROGRESS: set by the launcher"), null);
             check("refused: relaunch", refused.Contains("LARP_RELAUNCHED_FROM: larp's own"), null);
-            check("refused: frame rate", refused.FindAll(delegate (string r) { return r == "LARP_FRAME_RATE: the frame rate stays at 30 fps or under"; }).Count == 4, null);
+            check("refused: frame rate", refused.FindAll(delegate (string r) { return r == "LARP_FRAME_RATE: the frame rate is a whole number from 1 to 60"; }).Count == 4, null);
             check("refused: not a switch", refused.Contains("RUST_LOG=info: not a NAME=value line for a LARP_ switch") &&
                   refused.Contains("LARP_LOG: not a NAME=value line for a LARP_ switch") && refused.Contains("LARP_A-B=1: not a NAME=value line for a LARP_ switch"), null);
             check("warned: cache key", warned.Count == 2 && warned[0] == "LARP_EARLY_DEPTH" && warned[1] == "LARP_SHADER_OPT", string.Join(" | ", warned.ToArray()));
@@ -533,7 +557,19 @@ namespace LarpSlop
             knows[Progress] = false;
             run = ForRun(s, knows, @"D:\caches", null, null);
             check("run, defaults", !run.ContainsKey("LARP_PIPELINE_PROGRESS") && !run.ContainsKey("LARP_PERF_OVERLAY") && !run.ContainsKey("LARP_RESOLUTION") &&
-                  Get(run, "LARP_CACHE_DIR") == @"D:\caches", Json.Write(run));
+                  Get(run, "LARP_CACHE_DIR") == @"D:\caches" && Get(run, "LARP_FRAME_RATE") == "30", Json.Write(run));
+
+            // the frame-rate cap: Settings' pick (one of the title's), the Extra switches' over it
+            s.Set("extra", "");
+            s.Set("frame_rate", "60");
+            check("frame rate: picked", Get(ForRun(s, knows, null, null, null), "LARP_FRAME_RATE") == "60" && FrameRate(s) == "60", FrameRate(s));
+            s.Set("frame_rate", "45");
+            check("frame rate: not one of the title's", Get(ForRun(s, knows, null, null, null), "LARP_FRAME_RATE") == "30" && FrameRate(s) == "30", FrameRate(s));
+            s.Set("frame_rate", "40");
+            s.Set("extra", "LARP_FRAME_RATE=050\nLARP_FRAME_RATE=61");
+            check("frame rate: the Extra switches win", Get(ForRun(s, knows, null, null, null), "LARP_FRAME_RATE") == "50", Get(ForRun(s, knows, null, null, null), "LARP_FRAME_RATE"));
+            check("frame rate: the Extra switches' one", ExtraFrameRate(s.Text("extra", "")) == "50" && ExtraFrameRate("LARP_PIPELINE_WORKERS=1") == null &&
+                  ExtraFrameRate("LARP_FRAME_RATE=0") == null && ExtraFrameRate(null) == null, ExtraFrameRate(s.Text("extra", "")));
 
             // the console: the Series X unless the store says the Series S
             Store c = new Store();

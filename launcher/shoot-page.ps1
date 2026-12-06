@@ -19,11 +19,11 @@ $all = @(
     'crash-self', 'crash-panic', 'crash-abort', 'crash-oldgpu', 'crash-nodevice', 'crash-nomesh', 'crash-error', 'crash-code',
     'pc-should', 'pc-tested', 'pc-cant', 'pc-fixable', 'pc-checking', 'pc-unknown', 'pc-extras', 'pc-more', 'pc-win10',
     'pc-fixable-two', 'pc-rechecking', 'pc-files', 'pc-rdna2', 'pc-rdna4', 'pc-laptop', 'pc-laptop-s', 'pc-laptop-nos',
-    'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-controls', 'settings-controls-keys', 'settings-caches',
+    'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-display-extra', 'settings-controls', 'settings-controls-keys', 'settings-caches',
     'settings-caches-running', 'settings-advanced', 'settings-advanced-note', 'settings-about',
     'update-ready', 'update-dialog', 'update-running', 'update-out', 'updated', 'settings-about-ready', 'settings-about-downloading',
     'settings-about-error', 'settings-about-out', 'settings-about-source', 'settings-about-off',
-    'log', 'log-crash', 'log-filtered', 'log-following', 'log-compiling', 'log-empty',
+    'log', 'log-crash', 'log-cap60', 'log-filtered', 'log-following', 'log-compiling', 'log-empty',
     'export', 'export-wait', 'export-done', 'export-failed', 'clear', 'clear-pipelines', 'stop',
     'import', 'import-wait', 'import-found', 'import-none', 'import-error', 'import-done', 'import-failed'
 )

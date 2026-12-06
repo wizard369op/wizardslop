@@ -13,9 +13,10 @@
 //            same, the game set to run as a Series S) pc-laptop-nos (the same, no FSR beside larp.exe: no Use Series S)
 //   settings settings (= settings-game) settings-earlier (the earlier launcher's saves) settings-display
 //            settings-display-s (the Series S picked) settings-display-nos (no FSR beside larp.exe: the Series S can't be picked)
-//            settings-controls settings-controls-keys settings-caches settings-caches-running settings-advanced
+//            settings-display-extra (a frame-rate cap the Extra switches set) settings-controls settings-controls-keys
+//            settings-caches settings-caches-running settings-advanced
 //            settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
-//   log      log (the last session) log-crash log-filtered (warnings, a search) log-following (the running game's)
+//   log      log (the last session) log-crash log-cap60 (a session at the 60 fps cap) log-filtered (warnings, a search) log-following (the running game's)
 //            log-compiling (the first start's count, live) log-empty
 //   dialogs  export export-wait export-done export-failed clear (= clear-shaders) clear-pipelines stop
 // ",focus=<key>" puts the keyboard on the control with that data-key.
@@ -160,12 +161,13 @@
   };
 
   // ---- the sessions: figures as SessionStats makes them (larp's release build gives no memory figures) ----
-  function figures(play, fps, at30, median, p99, longest, dropped, pct) {
-    return { playSeconds: play, fpsAvg: fps, at30Pct: at30, median: median, p99: p99, longest: longest, droppedMax: dropped, droppedPct: pct,
+  function figures(play, fps, atCap, median, p99, longest, dropped, pct, cap) {
+    return { playSeconds: play, fpsAvg: fps, cap: cap || 30, atCapPct: atCap, median: median, p99: p99, longest: longest, droppedMax: dropped, droppedPct: pct,
              frames: Math.round(play * fps), cardMbPeak: null, sharedMbPeak: null, card: 'AMD Radeon RX 7900 XTX' };
   }
   var stats = figures(2650, 29.4, 71.2, 33.4, 48.9, 118.2, 372, 4.1);
-  var stats2 = figures(3870, 28.6, 64.8, 33.6, 52.3, 160.4, 410, 5.2);
+  // (one session at the 60 fps cap)
+  var stats2 = figures(3870, 43.8, 6.4, 22.6, 38.1, 160.4, 410, 5.2, 60);
   var stats3 = figures(720, 27.9, 61.0, 33.8, 55.0, 201.7, 512, 6.3);
 
   // a cause's line as larp.exe writes it; reason and module as SessionStats takes them from it
@@ -222,7 +224,7 @@
     save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves' },
     lastSession: null,
     busy: null,
-    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, extra: '', lastTab: 'play' },
+    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
     extraNote: '',
@@ -276,6 +278,7 @@
   }
   if (hash.indexOf('log') === 0) drawerOf[hash] = 'log';
   if (hash === 'log-crash') drawerOpts = { id: sessions[1].id };
+  if (hash === 'log-cap60') drawerOpts = { id: sessions[2].id };
   if (hash.indexOf('pc-') === 0) drawerOf[hash] = 'pc';
   var running = null;
   if (hash === 'settings-earlier') { state.save.earlier = true; state.save.here = false; }
@@ -287,10 +290,11 @@
   if (hash.indexOf('import') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
   if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
   if (hash === 'settings-advanced-note') {
-    state.settings.extra = '# for a driver crash before the menu\nLARP_PIPELINE_WORKERS=1\nLARP_FRAME_RATE=60\nLARP_SHADER_OPT=3';
-    state.extraNote = 'Not passed on: LARP_FRAME_RATE: the frame rate stays at 30 fps or under. LARP_SHADER_OPT changes the shader cache: ' +
+    state.settings.extra = '# for a driver crash before the menu\nLARP_PIPELINE_WORKERS=1\nLARP_FRAME_RATE=120\nLARP_SHADER_OPT=3';
+    state.extraNote = 'Not passed on: LARP_FRAME_RATE: the frame rate is a whole number from 1 to 60. LARP_SHADER_OPT changes the shader cache: ' +
                       'the next start compiles every pipeline again (about 15 min).';
   }
+  if (hash === 'settings-display-extra') { state.settings.frameRate = '60'; state.settings.extra = 'LARP_FRAME_RATE=50'; state.settings.frameRateExtra = '50'; }
   if (hash === 'log-empty') state.sessions = [];
 
   if (hash.indexOf('first') === 0) {
@@ -407,12 +411,16 @@
     // tracing's format: the time, the level in five places, the target, the message, then the fields
     function ln(s, lv, target, msg) { return at(s) + ' ' + ('     ' + lv).slice(-5) + ' ' + target + ': ' + msg; }
     var make = 'larp_gpu::pipeline::make', host = 'larp_gpu::host';
-    var lines = ['# LARPSLOP launcher 0.1; switches: LARP_FRAME_RATE=30 LARP_LOG=info LARP_PIPELINE_PROGRESS=1 LARP_PLAIN_SAVES=1' +
+    // (a past session's cap from its figures; the running one's from the settings)
+    var cap = (x.stats && x.stats.cap) || +(b ? state.settings.frameRateExtra || state.settings.frameRate : 30) || 30;
+    var lines = ['# LARPSLOP launcher 0.1; switches: LARP_FRAME_RATE=' + cap + ' LARP_LOG=info LARP_PIPELINE_PROGRESS=1 LARP_PLAIN_SAVES=1' +
                    (hash === 'settings-advanced-note' ? ' LARP_PIPELINE_WORKERS=1' : ''),
                  '> larp.exe run "D:\\Games\\SeriesX\\Copy\\game.exe" --execute --console series-x   (' + at(0).slice(0, 19).replace('T', ' ') + ')'];
     // (stopped by Windows' loader before larp.exe said anything)
     if (x.cause && /^(vcrt|os)$/.test(x.cause.id)) return lines.concat([endLine(x, t0)]);
     lines.push('title          7952987A, storage %LOCALAPPDATA%\\larpslop\\data\\7952987A\\storage (2048 MB)');
+    lines.push('settings       %LOCALAPPDATA%\\larpslop\\data\\settings.txt: every option at default (the title\'s own values); fixed by the environment: frame_rate=' + cap +
+               ' (LARP_FRAME_RATE)');
     if (b && b.stage === 'starting') return lines;
     lines.push('bound          game.exe: 1214 hle, 352 host, 18 title, 0 missing');
     lines.push(ln(0.8, 'INFO', host, 'host device: wave lanes min=32 max=64'));
@@ -454,11 +462,13 @@
     var count = x.how === 'running' ? 500 : Math.max(0, Math.min(500, Math.floor(((x.seconds || 600) - t - 2) / 5)));
     for (var i = 0; i < count; i++) {
       var s = t + 5 * i, slow = i % 37 === 5;
-      var fps = slow ? 24.8 : 29.6 + (i % 3) * 0.2, ms = 1000 / fps;
+      // (at the 30 cap mostly at it; at a higher one under it, as on the tested PC)
+      var fps = cap === 30 ? (slow ? 24.8 : 29.6 + (i % 3) * 0.2) : (slow ? cap * 0.6 : cap * (0.7 + (i % 4) * 0.03)), ms = 1000 / fps;
+      var t1 = function (k) { return (ms * k).toFixed(1); };
       lines.push(ln(s, 'INFO', host, fps.toFixed(1) + ' fps, ' + ms.toFixed(1) + ' ms/frame (17.8 ms preparing: copies 9.8 ms 25.9 MB; 0.2 ms on the GPU; 3.3 ms copying back 0.3 MB), ' +
                                      (5100 + (i * 131) % 4300) + ' draws/frame; dropped per frame: ' + (slow ? 214 : 0) + ' without a host pipeline (0 being made), 0 indirect executions'));
-      lines.push(ln(s + 0.0001, 'INFO', host, 'times between presents over ' + Math.round(fps * 5) + ' frames: shortest 30.1 ms, median ' + (slow ? '36.4' : '33.4') + ', 95th percentile ' +
-                                             (slow ? '58.2' : '40.2') + ', 99th ' + (slow ? '88.1' : '48.6') + ', longest ' + (slow ? '140.3' : '51.0') +
+      lines.push(ln(s + 0.0001, 'INFO', host, 'times between presents over ' + Math.round(fps * 5) + ' frames: shortest ' + t1(0.9) + ' ms, median ' + t1(slow ? 0.9 : 1.0) +
+                                             ', 95th percentile ' + t1(slow ? 1.45 : 1.2) + ', 99th ' + t1(slow ? 2.2 : 1.45) + ', longest ' + t1(slow ? 3.5 : 1.55) +
                                              '; change from one to the next: median 0.4 ms, 95th percentile 6.1, largest 30.2'));
       if (i === 3) lines.push(ln(s + 0.2, 'WARN', 'larp_hle::modules::gameinput', 'input: reading callbacks are never called'));
     }
@@ -474,7 +484,7 @@
   // the launcher's end line (Sessions.Footer)
   function endLine(x, t0) {
     var f = x.stats, c = x.cause;
-    var tail = f ? '; play ' + f.playSeconds + '; fps ' + f.fpsAvg + '; at30 ' + f.at30Pct + '; median ' + f.median + '; p99 ' + f.p99 + '; longest ' + f.longest +
+    var tail = f ? '; play ' + f.playSeconds + '; fps ' + f.fpsAvg + '; cap ' + f.cap + '; at-cap ' + f.atCapPct + '; median ' + f.median + '; p99 ' + f.p99 + '; longest ' + f.longest +
                    '; dropped ' + f.droppedMax + '; dropped-pct ' + f.droppedPct + '; frames ' + f.frames + '; card ' + f.card : '; stats none';
     tail += c ? '; cause ' + c.id + (c.reason ? '; reason ' + c.reason : '') + (c.module ? '; module ' + c.module : '') + (c.line ? '; line ' + c.line : '') : '; cause none';
     return '# LARPSLOP: ended ' + new Date(t0 + x.seconds * 1000).toISOString() + ' after ' + x.seconds + ' s, code ' + x.code + ', ' + x.how + tail;
@@ -541,7 +551,16 @@
         break;
       case 'set':
         if (msg.key === 'autoUpdate') { U.auto = !!msg.value; push(); break; }
-        if (msg.key !== 'lastTab') { state.settings[msg.key] = msg.value; push(); }
+        if (msg.key !== 'lastTab') {
+          state.settings[msg.key] = msg.value;
+          // (as Switches.ExtraFrameRate: the last LARP_FRAME_RATE line of 1 to 60)
+          if (msg.key === 'extra') {
+            var r = '';
+            String(msg.value || '').split('\n').forEach(function (l) { var m = /^\s*LARP_FRAME_RATE\s*=\s*0*([1-9]\d?)\s*$/i.exec(l); if (m && +m[1] <= 60) r = m[1]; });
+            state.settings.frameRateExtra = r;
+          }
+          push();
+        }
         break;
       // the updater, pretended: a check that finds 0.2.1 and downloads it; Restart and update puts it in place
       case 'updateCheck':

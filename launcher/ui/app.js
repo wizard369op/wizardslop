@@ -1269,8 +1269,14 @@
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('resolution', size, '', 'The game’s own') +
         radio('resolution', size, '2560x1440', '1440p', '2560 × 1440') + radio('resolution', size, '1920x1080', '1080p', '1920 × 1080') +
         radio('resolution', size, '1664x936', '936p', '1664 × 936') + radio('resolution', size, '1280x720', '720p', '1280 × 720') + '</div></div></div>';
+      // (the caps the game itself offers; 30 unless another is picked. A LARP_FRAME_RATE line in the Extra switches wins)
+      const rate = set.frameRate || '30', over = set.frameRateExtra || '';
+      const overNote = over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_FRAME_RATE=' + esc(over) + ': the game uses that instead.</span></p>' : '';
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-fps">Frame-rate cap</span>' +
+        small('The most frames a second the game draws. LARPSLOP is tested at 30 fps; 40 and 60 need a faster PC, and when it can’t keep up, frames come less evenly.') + overNote + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-fps" data-set="frameRate">' + radio('frameRate', rate, '30', '30 fps') + radio('frameRate', rate, '40', '40 fps') +
+        radio('frameRate', rate, '60', '60 fps') + '</div></div></div>';
       h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
-      h += srow('Frame rate', small('Fixed.'), '<b>30 fps</b>');
       return h;
     },
     controls: function () {
@@ -1303,7 +1309,7 @@
     about: function (s) {
       const u = s.update || {};
       return '<div class="about"><p class="about-name">LARP<span class="thin">SLOP</span></p>' +
-        '<p class="about-say">Runs your own Xbox Series X copy of the game on Windows, at 30 fps. No game files come with it.</p></div>' +
+        '<p class="about-say">Runs your own Xbox Series X copy of the game on Windows. No game files come with it.</p></div>' +
         srow('Version', updNote(s), '<b>' + esc(s.version || '') + '</b>' + updButton(s)) +
         srow('Automatic updates', small(u.cant === 'source' ? 'This LARPSLOP is built from the source: git updates it.'
           : u.cant === 'readonly' ? 'Windows doesn’t let LARPSLOP write in its folder, so a new version is only said here. Move the folder somewhere of your own, such as your Documents.'
@@ -1499,7 +1505,8 @@
       const len = sesLen(x);
       if (len) meta.push(len);
       meta.push(HOW[x.how] || x.how || '');
-      if (x.stats) fig = '<p class="lh-fig"><span class="n">' + fps(x.stats.fpsAvg) + ' fps</span> on average' + SEP + '<span class="n">' + Math.round(x.stats.at30Pct) + ' %</span> of the time at 30 fps</p>';
+      if (x.stats) fig = '<p class="lh-fig"><span class="n">' + fps(x.stats.fpsAvg) + ' fps</span> on average' + SEP + '<span class="n">' + Math.round(x.stats.atCapPct) + ' %</span> of the time at the ' +
+        (x.stats.cap || 30) + ' fps cap</p>';
       if (x.cause || x.how === 'crashed' || x.how === 'failed') {
         const w = sessionCause(x);
         cause = '<div class="cause sm">' + icon('x') + '<p class="say' + (w.clamp ? ' clamp' : '') + '">' + esc(w.say) +
