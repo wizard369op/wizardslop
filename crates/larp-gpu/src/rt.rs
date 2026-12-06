@@ -191,9 +191,21 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// Host ray tracing is switched off for the run (`LARP_RAY_TRACING=0`): [`ready`] makes
+/// nothing, as on a device below tier 1.1, and the programs that trace rays are not made at all
+/// (`crate::pipeline`'s host pipelines), their draws and dispatches being dropped without host
+/// ray tracing anyway. A fault-finding switch: with the shadow rays' dispatches dropped, the
+/// lamps whose shadows are traced light nothing (6 Dec 2026, run rtoff-01: the street and the
+/// player dark at night).
+pub(crate) fn switched_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LARP_RAY_TRACING").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks, below ray-tracing tier 1.1, or switched off
+/// ([`switched_off`]).
 fn ready() -> Option<&'static Ready> {
     if !crate::bvh::hooked() {
         return None;
@@ -232,6 +244,10 @@ fn make_ready() -> Option<Ready> {
     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+    if switched_off() {
+        tracing::info!("host ray tracing: switched off for this run (LARP_RAY_TRACING=0)");
+        return None;
+    }
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;

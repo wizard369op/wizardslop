@@ -1277,6 +1277,12 @@
         small('The most frames a second the game draws. LARPSLOP is tested at 30 fps; 40 and 60 need a faster PC, and when it can’t keep up, frames come less evenly.') + overNote + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-fps" data-set="frameRate">' + radio('frameRate', rate, '30', '30 fps') + radio('frameRate', rate, '40', '40 fps') +
         radio('frameRate', rate, '60', '60 fps') + '</div></div></div>';
+      // (the game's own switch in its settings file, the F10 menu's too; written only while the game is closed, as Controls)
+      const c = ctl(s), shWhy = c.running ? 'The game is running: change this in its F10 menu.' : '';
+      h += srow('Ray-traced moving shadows', small('Shadows of things that move (people, vehicles), ray-traced as on the console. Off from the start: steadier frames ' +
+        'with fewer hitches. The same switch as in the game’s F10 menu.'),
+        togHTML(c.movingShadows !== false, 'Ray-traced moving shadows', 'data-act="ctog" data-ctl="rt_dynamic_shadows"' +
+          (shWhy ? ' title="' + esc(shWhy) + '"' : ''), 'movingShadows', !!shWhy));
       h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
       return h;
     },
@@ -1429,7 +1435,7 @@
   let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
   let pending = null;            // {id, keys, read}: a key just set, until the host's next read
   function ctl(s) {
-    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', actions: [], shown: {}, running: false,
+    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: true, actions: [], shown: {}, running: false,
                               error: null, read: 0 },
                             (s && s.controls) || {});
     if (pending && pending.read !== c.read) pending = null;

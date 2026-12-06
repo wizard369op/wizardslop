@@ -51,6 +51,10 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A making of it outlasted [`LET_GO_AFTER`] ([`watch_makings`]): from
+    /// then on nothing waits for it, and a draw or dispatch with it is
+    /// dropped while it is not made.
+    let_go: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -77,6 +81,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            let_go: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -95,6 +100,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            let_go: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -206,8 +212,7 @@ impl Pending {
     }
 
     /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// (diagnostics, and a making let go: [`watch_makings`]).
     fn named(&self) -> String {
         let named: Vec<String> = self
             .shaders
@@ -231,8 +236,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// container holds it ([`Pending::named`]).
 fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
@@ -323,12 +327,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if waits_for_all() {
-            wait_for(p, frame);
-        } else {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+        // One let go ([`watch_makings`]) is waited for no more: its draw or
+        // dispatch is dropped while it is not made.
+        if !p.let_go.load(Ordering::Relaxed) {
+            if waits_for_all() {
+                wait_for(p, frame);
+            } else {
+                wait(p, frame);
+                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    wait_lasting(p, frame);
+                }
             }
         }
     }
@@ -462,7 +470,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.let_go.load(Ordering::Relaxed) {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -663,13 +671,157 @@ fn claim(p: &Pending) -> bool {
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
-fn make_here(p: &Pending) {
+fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    let counted = make_watched(p);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    if counted {
+        finished();
+    }
 }
+
+/// A making under way ([`make_watched`]): the pipeline, since when, and
+/// whether [`watch_makings`] has said it and let it go.
+struct Making {
+    id: u64,
+    p: Arc<Pending>,
+    since: Instant,
+    said: bool,
+    let_go: bool,
+}
+
+/// The makings under way, by workers and by title threads (as many as
+/// there are makers).
+static MAKINGS: Mutex<Vec<Making>> = Mutex::new(Vec::new());
+static MAKING_IDS: AtomicU64 = AtomicU64::new(0);
+
+/// A making running this long (or half of [`let_go_after`], if that is
+/// shorter) is said in the log, with its shaders ([`watch_makings`]). The
+/// driver's compile takes well under it: graphics pipelines 2.1 s at most
+/// and compute ones 14 s at most in the runs measured ([`claim`]).
+const SAY_AFTER: Duration = Duration::from_secs(60);
+
+/// A making running this long is let go ([`watch_makings`]): it leaves the
+/// queue's count, so the menu's hold ([`holding_input`]) and the render
+/// phases' wait ([`wait_until_all_made`]) end without it, and nothing
+/// waits for the pipeline from then on. `LARP_PIPELINE_LET_GO_S` sets it
+/// ([`let_go_after`]).
+///
+/// Two runs on an RX 6000 card each had two pipelines whose making never
+/// ended, the process's memory flat meanwhile: in a first run the title
+/// stood on its loading screen 2 minutes after the rest of its second
+/// batch was made, in the next one at its menu with its input held,
+/// until the player closed it. Under NVIDIA's 616 drivers the compile of
+/// one compute program never returned either, its memory growing (upstream
+/// larp #249). A thread in a driver's compile cannot be called back; the
+/// pipeline it makes is used if the compile ever returns.
+const LET_GO_AFTER: Duration = Duration::from_secs(120);
+
+/// [`LET_GO_AFTER`], or `LARP_PIPELINE_LET_GO_S` (seconds, fractions taken);
+/// `None`: never (0).
+fn let_go_after() -> Option<Duration> {
+    static AFTER: OnceLock<Option<Duration>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let asked = std::env::var("LARP_PIPELINE_LET_GO_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0);
+        match asked {
+            Some(0.0) => None,
+            Some(s) => Some(Duration::from_secs_f64(s)),
+            None => Some(LET_GO_AFTER),
+        }
+    })
+}
+
+/// Makes `p` ([`Pending::make`]), listed in [`MAKINGS`] meanwhile. Whether
+/// it still counts among the queued ([`WAITING`]) when its making returns:
+/// not if it was let go then ([`watch_makings`] took it out of the count).
+fn make_watched(p: &Arc<Pending>) -> bool {
+    let id = MAKING_IDS.fetch_add(1, Ordering::Relaxed);
+    MAKINGS.lock().unwrap_or_else(|e| e.into_inner()).push(Making {
+        id,
+        p: p.clone(),
+        since: Instant::now(),
+        said: false,
+        let_go: false,
+    });
+    p.make();
+    let making = {
+        let mut makings = MAKINGS.lock().unwrap_or_else(|e| e.into_inner());
+        makings.iter().position(|m| m.id == id).map(|at| makings.swap_remove(at))
+    };
+    let Some(making) = making else { return true };
+    if making.said {
+        tracing::warn!(
+            s = format_args!("{:.1}", making.since.elapsed().as_secs_f64()),
+            made = matches!(p.made.get(), Some(Some(_))) || p.warmed.load(Ordering::Relaxed),
+            key = %p.key,
+            shaders = %p.named(),
+            "pipeline: its making returned after all"
+        );
+    }
+    !making.let_go
+}
+
+/// Says the makings that have run past [`SAY_AFTER`], and lets go those
+/// past [`LET_GO_AFTER`]: each leaves the queue's count, and the waits for
+/// it end. Called by the progress thread ([`progress`]).
+fn watch_makings() {
+    let after = let_go_after();
+    let say_after = after.map_or(SAY_AFTER, |after| SAY_AFTER.min(after / 2));
+    let mut said = Vec::new();
+    let mut let_go = Vec::new();
+    {
+        let mut makings = MAKINGS.lock().unwrap_or_else(|e| e.into_inner());
+        for m in makings.iter_mut() {
+            let s = m.since.elapsed();
+            if !m.said && s >= say_after {
+                m.said = true;
+                said.push((m.p.clone(), s));
+            }
+            if !m.let_go && after.is_some_and(|after| s >= after) {
+                // Under the list's lock, where its making's end looks
+                // ([`make_watched`]): it is taken out of the count once.
+                m.let_go = true;
+                m.p.let_go.store(true, Ordering::Relaxed);
+                let_go.push((m.p.clone(), s));
+            }
+        }
+    }
+    for (p, s) in &said {
+        tracing::warn!(
+            s = format_args!("{:.1}", s.as_secs_f64()),
+            compute = p.computes(),
+            key = %p.key,
+            shaders = %p.named(),
+            still_queued = waiting(),
+            "pipeline: still being made (a driver's compile that may not end)"
+        );
+    }
+    if let_go.is_empty() {
+        return;
+    }
+    for (p, s) in &let_go {
+        LET_GO.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            s = format_args!("{:.1}", s.as_secs_f64()),
+            compute = p.computes(),
+            key = %p.key,
+            shaders = %p.named(),
+            "pipeline: let go (LARP_PIPELINE_LET_GO_S): the title is not held for it, and its draws or dispatches \
+             are dropped while it is not made (LARP_SKIP_PIPELINES with one of its shaders' hashes leaves it out)"
+        );
+        finished();
+    }
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+}
+
+/// Makings let go so far ([`watch_makings`]).
+static LET_GO: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
@@ -763,12 +915,12 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Waits until `p` is made or `left` has passed.
+/// Waits until `p` is made or let go ([`watch_makings`]), or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.let_go.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -907,7 +1059,8 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// started 23 s later with the batch still being made. In a run whose
 /// list named the batch ([`listed`]) the queue is empty by then, and this
 /// returns at once; in a first run the title stands on its loading screen
-/// until the batch is made, the count at the top ([`progress`]).
+/// until the batch is made, the count at the top ([`progress`]). A making
+/// let go after [`LET_GO_AFTER`] is not waited for ([`watch_makings`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
@@ -938,7 +1091,8 @@ fn finished() {
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold;
+/// it also watches the makings under way ([`watch_makings`]).
 fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
@@ -952,6 +1106,7 @@ fn progress() {
         let mut said_at: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            watch_makings();
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1043,7 +1198,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1212,12 +1367,14 @@ fn workers() -> bool {
                         let p = next();
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        let counted = make_watched(&p);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        if counted {
+                            finished();
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -1259,6 +1416,7 @@ fn say_drained() {
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
+            let_go = LET_GO.load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
             resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
             workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,

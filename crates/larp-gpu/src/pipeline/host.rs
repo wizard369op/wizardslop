@@ -607,6 +607,23 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
+        // With host ray tracing switched off a program that traces a host structure, or
+        // picks structures from the view heap, is not made: without host ray tracing its
+        // draws and dispatches are dropped (`crate::rt::structure`, `heap_structures`), so
+        // the driver is not given its ray queries to compile.
+        if crate::rt::switched_off()
+            && stages.iter().any(|&(s, _, quad)| {
+                translation(s, quad)
+                    .is_some_and(|t| t.host.root_srvs.iter().any(|&slot| larp_shader::emit::sites::is_rtas_slot(slot)))
+                    || crate::shader_replace::heap_structures(&s.hash)
+            })
+        {
+            return refuse(
+                "host ray tracing is switched off (LARP_RAY_TRACING=0): a program that traces rays is not made, its \
+                 draws and dispatches are dropped",
+                shaders,
+            );
+        }
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.

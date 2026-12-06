@@ -2,7 +2,8 @@
 //
 // Their settings live in the game's own settings file, the one larp's F10 menu writes: <data>\<title id>\settings.ini
 // (crates\larp-hle\src\settings\file.rs), in two sections of their own. [controls] holds the keyboard's layout, mouse
-// look and its speed, steering ease, and the button prompts; [keys] one line per action, key_<id> = <keys>. The launcher reads that file
+// look and its speed, steering ease, and the button prompts; [keys] one line per action, key_<id> = <keys>; and one line of
+// the title's own graphics in its [untested] section, rt_dynamic_shadows (Settings, Display). The launcher reads that file
 // and changes it one line at a time the way larp does, so Settings, Controls and the F10 menu's Controls and Keys
 // pages change the same values. Nothing here is ever passed to larp.exe in its environment: an environment variable
 // would fix the option in the F10 menu. While the game runs the launcher writes nothing (larp would write over it at
@@ -297,6 +298,10 @@ namespace LarpSlop
         public const string Section = "controls", KeysSection = "keys";
         public const string Layout = "keyboard_layout", MouseLook = "mouse_look", RawMouse = "raw_mouse", Sensitivity = "mouse_sensitivity",
                             Invert = "mouse_invert", Ease = "steering_ease", Prompts = "button_prompts";
+        // One of the title's own graphics switches, on the F10 menu's Untested page (crates\larp-game\src\settings.rs): its
+        // ray-traced shadows of moving objects (Settings, Display). On is the console's own; off takes its hitches away on
+        // our card (6 Dec 2026: the longest frame 1.3 s -> 0.29 s, every 5 s in the world at the 30 cap).
+        public const string MovingShadows = "rt_dynamic_shadows", UntestedSection = "untested";
         public static readonly string[] Eases = { "off", "100", "150", "200", "250", "300" };
         // The button pictures the game shows (crates\larp-game\src\prompts.rs, Choice), read once as the game starts: auto
         // (PlayStation symbols with a PlayStation pad connected, the keys' caps with no pad, else Xbox), xbox, playstation, keys.
@@ -312,6 +317,7 @@ namespace LarpSlop
             public double Sensitivity = 1;
             public string Ease = "200";
             public string Prompts = "auto";
+            public bool MovingShadows = true;           // (`default`: the title's own, on)
             public readonly Dictionary<string, string[]> KeysOf = new Dictionary<string, string[]>(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Raw = new Dictionary<string, string>(StringComparer.Ordinal);   // the key's last line's value
             public readonly List<string> NotTaken = new List<string>();                                                 // "key = value", for the log
@@ -354,6 +360,7 @@ namespace LarpSlop
             if (v.Raw.TryGetValue(Invert, out raw)) v.Invert = Take(v, Invert, raw, OneOf(raw, "on", "off"), "off") == "on";
             if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
             if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, PromptOf(raw), "auto");
+            if (v.Raw.TryGetValue(MovingShadows, out raw)) v.MovingShadows = Take(v, MovingShadows, raw, OneOf(raw, "on", "off"), "on") == "on";
             if (v.Raw.TryGetValue(Sensitivity, out raw))
             {
                 double s = SensitivityOf(raw);
@@ -467,11 +474,11 @@ namespace LarpSlop
             value = (value ?? "").Trim();
             if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
                 return name == Layout || name == MouseLook || name == RawMouse || name == Invert || name == Ease || name == Sensitivity || name == Prompts ||
-                       IsKeyLine(name) ? "default" : null;
+                       name == MovingShadows || IsKeyLine(name) ? "default" : null;
             switch (name)
             {
                 case Layout: return OneOf(value, "pc", "pad");
-                case MouseLook: case RawMouse: case Invert: return OneOf(value, "on", "off");
+                case MouseLook: case RawMouse: case Invert: case MovingShadows: return OneOf(value, "on", "off");
                 case Ease: return OneOf(value, Eases);
                 case Prompts: return OneOf(value, PromptChoices);
                 case Sensitivity:
@@ -485,7 +492,18 @@ namespace LarpSlop
 
         static bool IsKeyLine(string name) { return name != null && name.StartsWith("key_", StringComparison.Ordinal) && Find(name.Substring(4)) != null; }
 
-        public static string SectionOf(string name) { return name.StartsWith("key_", StringComparison.Ordinal) ? KeysSection : Section; }
+        // The line written once for the moving shadows (Launcher.MovingShadowsOffOnce): `off` where the file has no value
+        // of the player's for them (no line, `default`, or one larp does not take); null where it has on or off.
+        public static string MovingShadowsOnce(Values v)
+        {
+            string raw;
+            return v.Raw.TryGetValue(MovingShadows, out raw) && OneOf(raw, "on", "off") != null ? null : "off";
+        }
+
+        public static string SectionOf(string name)
+        {
+            return name.StartsWith("key_", StringComparison.Ordinal) ? KeysSection : name == MovingShadows ? UntestedSection : Section;
+        }
 
         // "Reset all keys": `default` for each of the layout's actions whose line says anything else.
         public static List<KeyValuePair<string, string>> Defaults(Values v, string layout)
@@ -689,6 +707,21 @@ namespace LarpSlop
                                                      "button_prompts = PlayStation", "raw_mouse = OFF" });
             check("controls: read", cv.Layout == "pad" && !cv.MouseLook && cv.Invert && cv.Sensitivity == 1.35 && cv.Ease == "150" && cv.Prompts == "playstation" &&
                   !cv.RawMouse && cv.NotTaken.Count == 0, cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease + " " + cv.Prompts + " " + cv.RawMouse);
+            // the title's ray-traced moving shadows: on unless the file says off (`default`, no line, or a value larp does not take: the title's own)
+            check("moving shadows: read", !FromLines(new List<string> { "rt_dynamic_shadows = OFF" }).MovingShadows && FromLines(new List<string>()).MovingShadows &&
+                  FromLines(new List<string> { "rt_dynamic_shadows = default" }).MovingShadows && FromLines(new List<string> { "rt_dynamic_shadows = on" }).MovingShadows &&
+                  FromLines(new List<string> { "rt_dynamic_shadows = maybe" }).NotTaken.Count == 1, null);
+            check("moving shadows: written", Checked(MovingShadows, "off") == "off" && Checked(MovingShadows, "On") == "on" && Checked(MovingShadows, "default") == "default" &&
+                  Checked(MovingShadows, "low") == null && Checked("rt_local_shadows", "low") == null && SectionOf(MovingShadows) == "untested", null);
+            check("moving shadows: off once", MovingShadowsOnce(FromLines(new List<string>())) == "off" &&
+                  MovingShadowsOnce(FromLines(new List<string> { "rt_dynamic_shadows = default" })) == "off" &&
+                  MovingShadowsOnce(FromLines(new List<string> { "rt_dynamic_shadows = maybe" })) == "off" &&
+                  MovingShadowsOnce(FromLines(new List<string> { "rt_dynamic_shadows = On" })) == null &&
+                  MovingShadowsOnce(FromLines(new List<string> { "rt_dynamic_shadows = off" })) == null, null);
+            List<string> shadowLines = new List<string> { "[untested]", "rt_lod_light_shadows = default", "rt_dynamic_shadows = default", "", "[controls]", "mouse_look = on" };
+            Set(shadowLines, MovingShadows, "off", SectionOf(MovingShadows));
+            check("moving shadows: in place", string.Join("|", shadowLines.ToArray()) == "[untested]|rt_lod_light_shadows = default|rt_dynamic_shadows = off||[controls]|mouse_look = on",
+                  string.Join("|", shadowLines.ToArray()));
             cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175",
                                               "button_prompts = switch", "raw_mouse = maybe" });
             check("controls: values larp does not take are the defaults", cv.Layout == "pc" && cv.MouseLook && !cv.Invert && cv.Sensitivity == 1 && cv.Ease == "200" &&

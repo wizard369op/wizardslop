@@ -180,6 +180,7 @@ namespace LarpSlop
                 offered = game != null;
             }
             ReadControls();
+            if (selftest == null) MovingShadowsOffOnce();
             // The PC check, off the window's thread, as soon as the window has a handle to hand its answer to (not in
             // the self-test: it makes D3D12 devices).
             if (selftest == null) HandleCreated += delegate { if (!pcStarted) { pcStarted = true; PcProbe(); } };
@@ -835,6 +836,23 @@ namespace LarpSlop
             controlsNotTaken = notTaken;
         }
 
+        // Since 0.3.2 the title's ray-traced moving shadows start off (6 Dec 2026: off took the hitches away, the longest
+        // frame 1.3 s -> 0.29 s): written once, where the file has no value of the player's for them. A value set here or in
+        // the F10 menu is left as it is, and so is every later change. Not while a larp.exe runs (it would write over it);
+        // a file that could not be read is not written: both are tried again at the next start.
+        void MovingShadowsOffOnce()
+        {
+            if (store.Flag("moving_shadows_once", false) || controlsError != null) return;
+            Process[] running = Process.GetProcessesByName("larp");
+            foreach (Process p in running) p.Dispose();
+            if (running.Length > 0) return;
+            string line = GameControls.MovingShadowsOnce(controls);
+            if (line != null)
+                WriteControls(new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>(GameControls.MovingShadows, line) },
+                              GameControls.MovingShadows + " = " + line + ", once (ray-traced moving shadows start off since 0.3.2)");
+            if (controlsError == null) { store.Set("moving_shadows_once", true); store.Save(); }
+        }
+
         static Dictionary<string, object> ControlsError(string kind, string detail)
         {
             Dictionary<string, object> e = new Dictionary<string, object>();
@@ -857,6 +875,7 @@ namespace LarpSlop
             c["invert"] = v.Invert;
             c["steeringEase"] = v.Ease;
             c["prompts"] = v.Prompts;
+            c["movingShadows"] = v.MovingShadows;       // (shown in Settings, Display)
             List<object> actions = new List<object>();
             foreach (GameControls.Act a in GameControls.All)
             {

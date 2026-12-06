@@ -45,6 +45,12 @@ of the game.
   draws (from 0.2.6): 30, the default and what LARPSLOP is tested at, or 40 or
   60, the game's own steps. `LARP_FRAME_RATE` in the Extra switches (a whole
   number from 1 to 60) overrides it, and the setting says so.
+- Settings, Display, Ray-traced moving shadows (from 0.3.2) turns the game's
+  own ray-traced shadows of things that move on or off, the same setting as
+  F10's (`rt_dynamic_shadows` in the game's `settings.ini`). It starts off:
+  on the tested PC it caused the long hitches (the longest frame went from
+  1.3 s to 0.29 s). The launcher turns it off once, for a player who hasn't
+  set it; your own choice, then or later, stays.
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it. SDL starts in the background (from 0.3.0): when it takes
@@ -175,6 +181,14 @@ run waves of 32 and 64 lanes:
 - `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
 - `LARP_PIPELINE_PROGRESS=1` also writes the count shown while pipelines are
   made to the log, once a second (LARPSLOP reads it).
+- A pipeline whose making doesn't end (a driver's compile that never
+  returns, as on a player's RX 6000) no longer holds the game at its menu or
+  loading screen forever (from LARPSLOP 0.3.2): after 60 seconds the log
+  names its shaders, and after `LARP_PIPELINE_LET_GO_S` seconds (120; `0`
+  never) it is let go: nothing waits for it, and its draws are dropped until
+  it is made. `LARP_RAY_TRACING=0` turns host ray tracing off for a run, to
+  find a fault: the programs that trace rays are not made, and the lamps
+  whose shadows are traced light nothing, so it is not for play.
 - Input scripts (`LARP_INPUT_SCRIPT`) can time a step from the end of the
   menu's pipeline hold (`h<seconds>`).
 - `larp translate` with `LARP_TRANSLATE_RUN_PATH=1` runs a whole archive
