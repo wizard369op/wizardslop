@@ -627,10 +627,18 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Pipelines left out by default on an RX 9000 card (see [`skipped_shader`]).
+const RDNA4_SKIP: &str = "06a8af4c912176a2";
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        // Unset: on an RX 9000 card (RDNA 4), the pipelines AMD's driver crashes on
+        // are left out by default (issue #10: 06a8af4c912176a2, the zoom-in at the
+        // bachelor party in "Island Dreams"). Set, even empty, it replaces that list.
+        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_else(|_| {
+            if larp_shader::emit::host_rdna4() { RDNA4_SKIP.to_owned() } else { String::new() }
+        });
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
