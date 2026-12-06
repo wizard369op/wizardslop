@@ -1225,10 +1225,13 @@
       h += srow('Cache folder', pathHTML(p.cache || '') + small(p.cacheFree != null ? bytesText(p.cacheFree) + ' free' : '') + cerr,
         (p.cacheCustom ? sbtn('Use the default', 'defaultCache', { cls: 'quiet' }) : '') + sbtn('Change', 'pickCache'));
       h += srow('Desktop shortcut', '', togHTML(!!sc.exists, 'Desktop shortcut', 'data-act="shortcut"', 'shortcut'));
-      // (the earlier launcher's saves are copied in at the first Play, else the save shipped beside the launcher)
-      h += save.earlier ? srow('Saves', small('Kept apart from your other saves. The first start copies in the ones the earlier launcher kept and leaves its folder as it is.'), '')
-         : save.bundled ? srow('Saves', small('Kept apart from your other saves. The first start places the save that comes with LARPSLOP.'), '<b>Included</b>')
-                        : srow('Saves', small('Kept apart from your other saves.'), '');
+      // the saves: their folder, Open, Import (another build's saves, a copy of them, or a .zip of them). While the saves
+      // folder is empty the first Play copies in the earlier launcher's saves, else the save shipped beside the launcher.
+      const placed = save.here ? '' : save.earlier ? ' The first start copies in the ones the earlier launcher kept and leaves its folder as it is.'
+                   : save.bundled ? ' The first start places the save that comes with LARPSLOP.' : '';
+      const iwhy = busyWhy(s) || (save.importing ? 'Wait until the saves are imported.' : '');
+      h += srow('Saves', pathHTML(save.dir || '') + small('Kept apart from other builds’ saves. Import copies theirs in.' + placed),
+        sbtn('Open', 'open', { ic: 'out', data: ' data-what="saves"', key: 'open-saves' }) + sbtn('Import', 'importSave', { ic: 'down', why: iwhy }));
       return h;
     },
     display: function (s) {
@@ -1777,6 +1780,7 @@
     const yes = $('#dlg-yes'), no = $('#dlg-no');
     yes.textContent = o.yes || '';
     yes.hidden = !o.yes;
+    yes.disabled = false;                     // (the import's list turns it off while no save is on)
     yes.className = 'btn ' + (o.danger ? 'danger-fill' : 'light');
     no.textContent = o.no || '';
     no.hidden = !o.no;
@@ -1848,11 +1852,144 @@
       onOpen: (b) => requestAnimationFrame(() => fitPaths(b)),
       yes: 'Show in folder', no: 'Done', onYes: () => send('open', { what: 'export' }),
     });
-    else dialog({
-      // (.NET's "Access to the path '…' is denied." said plainly; any other error as it came)
-      title: 'The log wasn’t saved', lead: (/^Access to the path/i.test(m.error || '') ? 'Windows didn’t allow saving there.' : m.error || 'Something went wrong.') +
+    else problem({
+      // (.NET's "Access to the path '…' is denied." said plainly; the error as it came in the details)
+      title: 'The log wasn’t saved', lead: (/^Access to the path/i.test(m.error || '') ? 'Windows didn’t allow saving there.' : 'Something went wrong while saving it.') +
         ' Pick another folder and try again.',
-      yes: 'Try again', no: 'Close', onYes: () => { if (exportId) send('export', { id: exportId, hide: exportHide }); },
+      details: m.error ? 'LARPSLOP ' + ((S && S.version) || '') + ', exporting a log\nError: ' + m.error : '',
+      yes: 'Try again', onYes: () => { if (exportId) send('export', { id: exportId, hide: exportHide }); },
+    });
+  }
+
+  // A step that failed, or found nothing: what happened and what to do in plain words, then the details as they came,
+  // to select or copy into a bug report or the chat. o: {title, lead, body (HTML, above the details), details (text),
+  // yes, onYes}; without a yes its one button is Close.
+  function problem(o) {
+    dialog({
+      title: o.title, lead: o.lead,
+      body: (o.body || '') + (o.details ? '<div class="dlg-err"><pre class="dlg-err-t" tabindex="0" aria-label="Details">' + esc(o.details) + '</pre>' +
+        '<button class="btn sm quiet" type="button" data-act="copyDetails" data-key="copy-details">' + icon('copy') + '<span>Copy details</span></button></div>' : ''),
+      yes: o.yes || 'Close', no: o.yes ? 'Close' : '', onYes: o.yes ? o.onYes : null,
+    });
+  }
+
+  // ================================================================ importing saves
+  // What to choose (a folder, or a .zip), the host's picker, "Looking for saves…", what was found (each save on or off,
+  // and what of the player's it replaces), "Importing…", then what came of it. The host only imports saves its own
+  // look found, by name, and moves any save of the player's it replaces to a backups folder first.
+
+  const SAVES_AT = '<span class="mono nw">data\\7952987A\\saves</span>';
+  let importToken = null;
+  function importStart() {
+    dialog({
+      title: 'Import saves',
+      lead: 'Choose the folder your saves are in, or a .zip of them. You’ll see what’s in it before anything is copied.',
+      body: '<p class="dlg-note">From another build of larp: its ' + SAVES_AT + ' folder, or any folder above it. A .rar or .7z: unpack it first.</p>' +
+        '<button class="btn sm quiet dlg-link" type="button" data-act="importZip" data-key="import-zip">' + icon('pkg') + 'Choose a .zip instead</button>',
+      yes: 'Choose a folder', no: 'Cancel',
+      onYes: () => send('importSaves', { from: 'folder' }),
+    });
+  }
+  const importLabel = (k) => (k === 1 ? 'Import 1 save' : 'Import ' + k + ' saves');
+  const closeFirst = { title: 'Close the game first', lead: 'Saves can’t be imported while the game runs: it reads and writes them.' };
+
+  // the host's look: begun, cancelled, or what it found
+  function saveScan(m) {
+    if (m.cancelled) { if (dlg && dlg.wait) closeDialog(false); return; }
+    if (m.state === 'looking') { dialog({ title: m.zip ? 'Opening the .zip…' : 'Looking for saves…', wait: true }); return; }
+    if (m.kind === 'busy') { problem(closeFirst); return; }
+    if (m.kind === 'error') {
+      problem({ title: m.zip ? 'The .zip couldn’t be opened' : 'The folder couldn’t be looked through', lead: m.words + ' Nothing was changed.',
+                details: m.details, yes: 'Choose again', onYes: importStart });
+      return;
+    }
+    if (m.kind === 'own') {
+      dialog({ title: 'These are LARPSLOP’s own saves', lead: 'The only saves in that folder are the ones LARPSLOP already keeps. Choose the folder of the saves you want to bring in: another build’s, or a download.',
+               yes: 'Choose again', no: 'Close', onYes: importStart });
+      return;
+    }
+    if (!m.ok) { noneFound(m); return; }
+    chooseSaves(m);
+  }
+
+  function noneFound(m) {
+    const broken = m.broken || [];
+    const details = ['LARPSLOP ' + ((S && S.version) || '') + ', importing saves', 'Looked in: ' + m.from,
+      'Folders looked through: ' + n(m.looked) + (m.cut ? ' (stopped at the limit)' : ''), 'Saves found: none']
+      .concat(broken.map((b) => 'Not whole: ' + b)).join('\n');
+    problem({
+      title: 'No saves found there',
+      lead: broken.length ? 'Something in there looks like a save, but it isn’t whole, so it can’t be imported. The details say what’s missing.'
+                          : 'Nothing in that ' + (m.zip ? '.zip' : 'folder') + ' is a save.',
+      body: '<p class="dlg-note">A save is a folder like <span class="mono nw">SARC0001~f3a9b5e1a0576e49</span> with a <span class="mono">v1</span> folder in it (or v2, v3…) ' +
+        'that holds a file named <span class="mono">manifest</span> and files named 0, 1… Another build keeps them in its ' + SAVES_AT + ' folder.</p>',
+      details: details, yes: 'Choose again', onYes: importStart,
+    });
+  }
+
+  // one save found: on or off, its names, time and size, what it replaces (warned when the player's is newer), and
+  // whether it's encrypted
+  function saveRow(v, i) {
+    const name = v.display || v.name;
+    const bits = [v.name !== name ? esc(v.name) : '', esc(whenText(v.when)), esc(sizeText(v.bytes))].filter(Boolean).join(SEP);
+    let what = '<small class="sv-new">New here</small>';
+    if (v.replaces) {
+      const newer = !!v.yoursWhen && Date.parse(v.yoursWhen) > Date.parse(v.when);
+      const yours = v.yours && v.yours !== name ? ' “' + esc(v.yours) + '”' : '';
+      what = '<small class="' + (newer ? 'sv-warn' : 'sv-rep') + '">' + (newer ? icon('bang') : '') + '<span>Replaces yours' + yours +
+        (v.yoursWhen ? (newer ? ', which is newer (' + esc(whenText(v.yoursWhen)) + ')' : ' from ' + esc(whenText(v.yoursWhen))) : '') + '</span></small>';
+    }
+    const enc = v.encrypted ? '<small class="sv-warn">' + icon('lock') + '<span>Encrypted by another build, so it may not load here</span></small>' : '';
+    return '<li><button class="tog sm" type="button" role="switch" aria-checked="true" data-act="svPick" data-name="' + esc(v.name) + '" id="sv-' + i +
+      '" aria-label="Import ' + esc(name) + '"><i></i></button><label class="sv-t" for="sv-' + i + '"><b>' + esc(name) + '</b><small>' + bits + '</small>' + what + enc + '</label></li>';
+  }
+
+  function chooseSaves(m) {
+    importToken = m.token;
+    const saves = m.saves || [], broken = m.broken || [];
+    let body = '<p class="dlg-path">' + pathHTML(m.from) + '</p><ul class="svl">' + saves.map(saveRow).join('') + '</ul>';
+    if (saves.some((v) => v.replaces)) body += '<p class="dlg-note">Saves of yours it replaces are moved to a backups folder first, not deleted.</p>';
+    if (saves.some((v) => v.encrypted)) body += '<p class="dlg-warn">' + icon('lock') + '<span>An encrypted save was made by a build that encrypts saves, such as regular larp. ' +
+      'LARPSLOP’s game reads unencrypted saves, so it may not load. If it doesn’t, the save of yours it replaced is in the backups.</span></p>';
+    const left = [];
+    if (m.older) left.push(plural(m.older, 'older copy', 'older copies') + ' of the same saves');
+    if (broken.length) left.push(plural(broken.length, 'folder', 'folders') + ' that ' + (broken.length === 1 ? 'isn’t a whole save' : 'aren’t whole saves') +
+      ' (' + esc(broken.slice(0, 2).join('; ')) + (broken.length > 2 ? '; …' : '') + ')');
+    if (left.length) body += '<p class="dlg-note">Left out: ' + left.join(', and ') + '.</p>';
+    dialog({
+      title: saves.length === 1 ? 'Import this save?' : 'Import these saves?',
+      lead: saves.length === 1 ? '1 save found' + (m.zip ? ' in the .zip' : '') + '.' : saves.length + ' saves found' + (m.zip ? ' in the .zip' : '') + '. Turn off any you don’t want.',
+      body: body, yes: importLabel(saves.length), no: 'Cancel',
+      onOpen: (b) => requestAnimationFrame(() => fitPaths(b)),
+      onYes: () => {
+        const names = svPicks().filter((t) => t.getAttribute('aria-checked') === 'true').map((t) => t.dataset.name);
+        if (names.length) send('importSavesGo', { token: importToken, names: names }); else send('importCancel');
+      },
+      onNo: () => send('importCancel'),
+    });
+  }
+  const svPicks = () => $$('#dlg-body .svl [data-act="svPick"]');
+
+  // what came of the import
+  function saveImport(m) {
+    if (m.state === 'importing') { dialog({ title: m.count === 1 ? 'Importing the save…' : 'Importing ' + m.count + ' saves…', wait: true }); return; }
+    if (m.kind === 'busy') { problem(closeFirst); return; }
+    const backups = '<button class="btn sm quiet dlg-link" type="button" data-act="open" data-what="backups" data-key="open-backups">' + icon('out') + 'Show the backups</button>';
+    if (m.ok) {
+      dialog({
+        title: m.count === 1 ? 'Save imported' : m.count + ' saves imported',
+        lead: (m.count === 1 ? 'It’s' : 'They’re') + ' in LARPSLOP’s saves now. Start the game and load from its menu.',
+        body: m.replaced ? '<p class="dlg-note">' + (m.replaced === 1 ? 'The save of yours it replaced is' : 'The ' + m.replaced + ' saves of yours it replaced are') +
+          ' in the backups folder:</p><p class="dlg-path">' + pathHTML(m.backup || '') + '</p>' + backups : '',
+        onOpen: (b) => requestAnimationFrame(() => fitPaths(b)),
+        yes: 'Done',
+      });
+      return;
+    }
+    problem({
+      title: m.undone ? 'The saves weren’t imported' : 'The import stopped part-way',
+      lead: m.words + (m.undone ? ' Nothing was changed: your saves are as they were.' : ' Not everything could be put back. Your saves that were being replaced are in the backups folder.'),
+      body: m.undone ? '' : backups, details: m.details, yes: m.undone ? 'Try again' : '', onYes: importStart,
     });
   }
 
@@ -1919,6 +2056,26 @@
     follow: () => setFollow(!L.follow),
     jump: () => { setFollow(true); $('.lview', logBox()).focus(); },
     hit: (el) => goHit(Number(el.dataset.d)),
+    // importing saves
+    importSave: () => importStart(),
+    importZip: () => { closeDialog(false); send('importSaves', { from: 'zip' }); },
+    svPick: (el) => {
+      const on = el.getAttribute('aria-checked') !== 'true';
+      el.setAttribute('aria-checked', String(on));
+      el.closest('li').classList.toggle('is-off', !on);
+      const k = svPicks().filter((t) => t.getAttribute('aria-checked') === 'true').length, yes = $('#dlg-yes');
+      yes.textContent = k ? importLabel(k) : 'Import';
+      yes.disabled = !k;
+    },
+    // an error's details to the clipboard (through the host), the button saying so for 2 s
+    copyDetails: (el) => {
+      const t = $('.dlg-err-t', el.closest('.dlg-err'));
+      if (!t) return;
+      send('copy', { text: t.textContent.replace(/\r?\n/g, '\r\n') });
+      el.innerHTML = icon('check') + '<span>Copied</span>';
+      clearTimeout(el.__t);
+      el.__t = setTimeout(() => { el.innerHTML = icon('copy') + '<span>Copy details</span>'; }, 2000);
+    },
   };
 
   document.addEventListener('click', (e) => {
@@ -2278,6 +2435,8 @@
     for (let i = 0; i < ids.length; i++) { const d = DRAWERS[ids[i]]; if (d.message && d.message(m, S) === true) return; }
     if (m.type === 'exporting') exporting();
     if (m.type === 'exported') exported(m);
+    if (m.type === 'saveScan') saveScan(m);
+    if (m.type === 'saveImport') saveImport(m);
   }
 
   // ---------------------------------------------------------------- start
@@ -2307,6 +2466,7 @@
     dialog: dialog,
     closeDialog: closeDialog,
     confirm: confirmStep,                       // 'stopGame' | 'clearPipelines' | 'clearShaders'
+    importSaves: importStart,
     exportLog: exportLog,
     // (for the preview's states) the Log's filter and search, as a player sets them
     logView: {

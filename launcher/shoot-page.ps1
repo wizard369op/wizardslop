@@ -24,7 +24,8 @@ $all = @(
     'update-ready', 'update-dialog', 'update-running', 'update-out', 'updated', 'settings-about-ready', 'settings-about-downloading',
     'settings-about-error', 'settings-about-out', 'settings-about-source', 'settings-about-off',
     'log', 'log-crash', 'log-filtered', 'log-following', 'log-compiling', 'log-empty',
-    'export', 'export-wait', 'export-done', 'export-failed', 'clear', 'clear-pipelines', 'stop'
+    'export', 'export-wait', 'export-done', 'export-failed', 'clear', 'clear-pipelines', 'stop',
+    'import', 'import-wait', 'import-found', 'import-none', 'import-error', 'import-done', 'import-failed'
 )
 $small = @('first-start', 'ready', 'cant-run', 'compiling', 'crash', 'pc-should', 'pc-tested', 'pc-cant',
            'settings', 'settings-display', 'settings-caches', 'settings-advanced', 'settings-controls-keys', 'log', 'log-filtered', 'log-crash', 'export')

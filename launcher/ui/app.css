@@ -815,6 +815,36 @@ kbd {
 .dlg-note { margin: 10px 0 0; font-size: 14px; color: var(--text-2); }
 /* a quiet button in a dialog's text: its words in line with the text (the 12px padding and the 1px border) */
 .dlg-link { margin: 6px 0 0 -13px; }
+.dialog .nw { white-space: nowrap; }
+.dlg-note .mono, .dlg-warn .mono { font-size: 13px; color: var(--text); }
+/* a warning under a dialog's text */
+.dlg-warn { margin: 12px 0 0; display: flex; align-items: flex-start; gap: 9px; font-size: 14px; line-height: 1.45; color: var(--text-2); }
+.dlg-warn .ic { width: 16px; height: 16px; margin-top: 2px; color: var(--warn); }
+
+/* importing saves: the saves found, each on or off (a click on its words flips it too) */
+.svl { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; max-height: min(320px, 40vh); overflow-y: auto; scrollbar-width: thin; }
+.svl li { display: flex; align-items: flex-start; gap: 14px; padding: 12px 14px; border-radius: 10px; background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); }
+.svl li.is-off { background: transparent; }
+.svl li.is-off .sv-t { opacity: 0.55; }
+.svl .tog { margin-top: 1px; }
+.sv-t { flex: 1; min-width: 0; cursor: pointer; }
+.sv-t b { display: block; font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+.sv-t small { display: block; margin-top: 3px; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.sv-t small.sv-warn { display: flex; align-items: flex-start; gap: 6px; }
+.sv-t small .sep { margin: 0 6px; }
+.sv-t .sv-new { color: var(--text-3); }
+.sv-t .sv-warn { color: var(--warn); }
+.sv-t small .ic { width: 14px; height: 14px; margin-top: 2px; }
+
+/* a failure's details: as they came, to select or copy */
+.dlg-err { margin-top: 14px; border-radius: 9px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.3); }
+.dlg-err-t {
+  margin: 0; padding: 10px 12px 4px; max-height: 180px; overflow: auto;
+  font-family: var(--f-mono); font-size: 12.5px; line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text; scrollbar-width: thin;
+}
+.dlg-err-t:focus-visible { outline: 2px solid var(--light-hi); outline-offset: -2px; border-radius: 9px; }
+.dlg-err .btn { display: flex; margin: 0 4px 4px auto; }
 
 /* ---------------------------------------------------------------- stills, motion, small windows */
 

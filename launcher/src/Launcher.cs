@@ -117,6 +117,9 @@ namespace LarpSlop
         Dictionary<string, bool> knows = new Dictionary<string, bool>();   // what this larp.exe has in it (Release.Knows)
         List<string> missing = new List<string>();                         // what larp.exe needs beside it and lacks (Release.Missing)
         bool bundledSave, earlierSaves;          // a save shipped beside the launcher; saves an earlier launcher kept
+        bool savesHere;                          // the data folder holds saves (so none is placed at the next Play)
+        SaveScan importScan;                     // the last look for saves to import: what the page may ask for, by name
+        bool importing;                          // a look for saves or an import is on (Play waits)
         List<DateTime> remade = new List<DateTime>();   // when the page's view was made again (a dead controller)
         WebView web;
 
@@ -177,7 +180,7 @@ namespace LarpSlop
             string cacheAt = CacheDir(), partial = Partial();
             ThreadPool.QueueUserWorkItem(delegate
             {
-                bool bundled = release != null && Places.HasAny(release.Saves), earlier = Places.HasAny(Earlier.Saves);
+                bool bundled = release != null && Places.HasAny(release.Saves), earlier = Places.HasAny(Earlier.Saves), here = Places.HasAny(Places.Saves);
                 bool kept = Kept(cacheAt, partial);
                 if (release != null)
                 {
@@ -191,7 +194,7 @@ namespace LarpSlop
                 }
                 else if (selftest == null) LauncherLog.Write("larp.exe: not beside the launcher, nor in ..\\release");
                 List<object> list = Sessions.List(null);
-                Ui(delegate { sessions = list; bundledSave = bundled; earlierSaves = earlier; pipelinesKept = kept; Push(); });
+                Ui(delegate { sessions = list; bundledSave = bundled; earlierSaves = earlier; savesHere = here; pipelinesKept = kept; Push(); });
             });
         }
 
@@ -417,6 +420,9 @@ namespace LarpSlop
             Dictionary<string, object> save = new Dictionary<string, object>();
             save["bundled"] = bundledSave;
             save["earlier"] = earlierSaves;
+            save["here"] = savesHere;
+            save["dir"] = Places.Short(Places.Saves);
+            save["importing"] = importing;
             s["save"] = save;
             s["lastSession"] = lastSession;
             s["busy"] = busy;
@@ -512,6 +518,10 @@ namespace LarpSlop
                     case "updateCheck": updater.Check(true); break;
                     // (from its dialog's yes)
                     case "updateApply": UpdateNow(); break;
+                    // importing saves: the folder or .zip, then the saves the player kept on (by name, from that look)
+                    case "importSaves": ImportPick(Str(m, "from")); break;
+                    case "importSavesGo": ImportGo(Str(m, "token"), Names(m.ContainsKey("names") ? m["names"] : null)); break;
+                    case "importCancel": ImportDrop(); break;
                 }
             }
             catch (Exception e)
@@ -536,6 +546,7 @@ namespace LarpSlop
             int t6, p6 = SessionStats.SelfTest(failures, out t6); add(p6, t6);
             int t7, p7 = Compat.SelfTest(failures, out t7); add(p7, t7);      // the PC check's rules on made-up PCs
             int t8, p8 = Updates.SelfTest(failures, out t8); add(p8, t8);      // versions, the releases page, signatures, a folder updated
+            int t9, p9 = SaveImport.SelfTest(failures, out t9); add(p9, t9);   // saves found, brought in, a failure put back
             string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 600 };
             t.Tick += delegate
@@ -663,6 +674,10 @@ namespace LarpSlop
                 try { Process.Start(page); } catch (Exception) { }
                 return;
             }
+            // the saves: the deepest of their folders there is (none made here: a saves folder that holds anything, even an
+            // empty folder, keeps the first Play from placing the earlier launcher's saves)
+            if (what == "saves") { OpenFolder(Deepest(SaveImport.Root, Places.Saves, Places.Data, Places.Home)); return; }
+            if (what == "backups") { OpenFolder(Deepest(lastBackup, SaveImport.Backups, Places.Home)); return; }
             string path = what == "cache" ? CacheDir() : what == "logs" ? Places.Logs : what == "export" ? lastExport : lastLog;
             if (string.IsNullOrEmpty(path)) return;
             try
@@ -783,6 +798,7 @@ namespace LarpSlop
         {
             if (busy != null) { LauncherLog.Write("Play: refused, " + Str(busy, "stage") + " is on"); return; }
             if (updater.Applying) { LauncherLog.Write("Play: refused, the update is being put in place"); return; }
+            if (importing) { LauncherLog.Write("Play: refused, saves are being imported"); return; }
             lastSession = null;
             if (release == null) { Refuse("norelease", "larp.exe is not beside this launcher", null); return; }
             missing = release.Missing();
@@ -898,6 +914,7 @@ namespace LarpSlop
                 else if (menuMade == true && SameDir(Partial(), dir)) { store.Set("pipelines_partial", null); store.Save(); }
                 if (menuMade.HasValue) LauncherLog.Write("the pipelines the game's menu waited on: " + (menuMade.Value ? "all made" : "not all made, the next start compiles the rest"));
                 pipelinesKept = Kept(dir, Partial());
+                savesHere = Places.HasAny(Places.Saves);
                 sizes = null;
                 lastSession = new Dictionary<string, object>();
                 lastSession["ok"] = how == "closed" || how == "stopped";
@@ -1198,6 +1215,223 @@ namespace LarpSlop
             foreach (string d in Directory.GetDirectories(from)) files += Copy(d, Path.Combine(to, Path.GetFileName(d)));
             return files;
         }
+
+        // ---------------------------------------------------------------- importing saves (Saves.cs)
+
+        string lastBackup;                       // the backups folder of the last import that moved saves of the player's
+
+        // "Import" in Settings, Game, Saves: the player picks a folder or a .zip, it is looked through off the window's
+        // thread, and the page is told what was found (saveScan). The page lists the saves; the player turns off the ones
+        // they don't want, and the yes sends the names of the rest (importSavesGo). Not while the game runs or a job is on.
+        void ImportPick(string from)
+        {
+            if (importing) return;
+            if (gameRun != null || busy != null) { PostPage("saveScan", "ok", false, "kind", "busy"); return; }
+            bool zip = from == "zip";
+            string start = store.Text("import_dir", "");
+            if (start.Length == 0 || !Directory.Exists(start)) start = Downloads();
+            string picked = null;
+            if (zip)
+            {
+                using (OpenFileDialog d = new OpenFileDialog())
+                {
+                    d.Title = "Choose the .zip with the saves";
+                    d.Filter = "Zip archive (*.zip)|*.zip";
+                    d.CheckFileExists = true;
+                    d.RestoreDirectory = true;
+                    if (start != null) d.InitialDirectory = start;
+                    if (d.ShowDialog(this) == DialogResult.OK) picked = d.FileName;
+                }
+            }
+            else picked = Shell.PickFolder(Handle, "Choose the folder with the saves", "Look for saves here", start);
+            if (picked == null) { PostPage("saveScan", "cancelled", true); return; }
+            store.Set("import_dir", zip ? Path.GetDirectoryName(picked) : picked);
+            store.Save();
+            ImportDrop();
+            importing = true;
+            Push();
+            PostPage("saveScan", "state", "looking", "zip", zip);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                SaveScan scan = null;
+                Exception error = null;
+                string unzipped = Path.Combine(SaveImport.Staging, "zip");
+                Stopwatch took = Stopwatch.StartNew();
+                try
+                {
+                    if (zip)
+                    {
+                        SaveImport.Unzip(picked, unzipped);
+                        scan = SaveImport.Find(unzipped);
+                        scan.Zip = true;
+                        scan.Unzipped = unzipped;
+                        scan.From = picked;
+                    }
+                    else scan = SaveImport.Find(picked);
+                    SaveImport.Compare(scan, SaveImport.Root);
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                    if (zip) Delete(unzipped);
+                }
+                long ms = took.ElapsedMilliseconds;
+                Ui(delegate { importing = false; Push(); Scanned(picked, zip, scan, error, ms); });
+            });
+        }
+
+        // What the look found, to the page: the saves (each with the player's save it replaces), or why there are none,
+        // or what went wrong.
+        void Scanned(string picked, bool zip, SaveScan scan, Exception error, long ms)
+        {
+            string from = Places.Short(picked);
+            if (error != null)
+            {
+                LauncherLog.Write("saves: looking in " + SaveImport.Hide(picked) + " failed: " + error.Message);
+                PostPage("saveScan", "ok", false, "kind", "error", "zip", zip, "from", from, "words", SaveImport.Words(error),
+                         "details", ImportDetails(zip ? "opening the .zip" : "looking through the folder", picked, error, "nothing was changed"));
+                return;
+            }
+            LauncherLog.Write("saves: looked through " + scan.Looked + " folders in " + SaveImport.Hide(picked) + " (" + ms + " ms" + (scan.Cut ? ", stopped at the limit" : "") + "): " +
+                              (scan.Own ? "LARPSLOP's own saves, not imported" : scan.Found.Count + " found" + (scan.Broken.Count > 0 ? ", " + scan.Broken.Count + " not whole" : "") +
+                               (scan.Older > 0 ? ", " + scan.Older + " older copies left out" : "")));
+            List<object> saves = new List<object>();
+            foreach (SaveFound f in scan.Found)
+            {
+                Dictionary<string, object> s = new Dictionary<string, object>();
+                s["name"] = f.Name;
+                s["display"] = f.Display;
+                s["when"] = Utc(f.When);
+                s["bytes"] = f.Bytes;
+                s["encrypted"] = f.Encrypted;
+                s["replaces"] = f.Replaces;
+                s["yours"] = f.Yours;
+                s["yoursWhen"] = f.Replaces && f.YoursWhen != DateTime.MinValue ? Utc(f.YoursWhen) : null;
+                saves.Add(s);
+            }
+            if (scan.Found.Count > 0) importScan = scan;
+            else if (scan.Unzipped != null) Delete(scan.Unzipped);
+            List<string> broken = scan.Broken.ConvertAll<string>(SaveImport.Hide);
+            PostPage("saveScan", "ok", scan.Found.Count > 0, "kind", scan.Own ? "own" : scan.Found.Count > 0 ? "found" : "none", "token", scan.Id, "zip", zip,
+                     "from", from, "saves", saves, "broken", broken, "older", scan.Older, "looked", scan.Looked, "cut", scan.Cut);
+        }
+
+        // The saves the player kept on (their names, from the look `token` names), brought in off the window's thread.
+        void ImportGo(string token, List<string> names)
+        {
+            SaveScan scan = importScan;
+            if (importing || scan == null || scan.Id != token) { LauncherLog.Write("saves: an import was asked for a look that is gone; nothing done"); return; }
+            if (gameRun != null || busy != null) { PostPage("saveImport", "ok", false, "kind", "busy"); return; }
+            List<SaveFound> chosen = scan.Found.FindAll(delegate (SaveFound f) { return names.Contains(f.Name); });
+            if (chosen.Count == 0) { ImportDrop(); return; }
+            importing = true;
+            Push();
+            PostPage("saveImport", "state", "importing", "count", chosen.Count);
+            string backup = SaveImport.NewBackup(), staging = Path.Combine(SaveImport.Staging, "copy");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int replaced = 0;
+                Exception error = null;
+                try { replaced = SaveImport.Import(chosen, SaveImport.Root, staging, backup); }
+                catch (Exception e) { error = e; }
+                Ui(delegate
+                {
+                    importing = false;
+                    importScan = null;
+                    if (scan.Unzipped != null) Delete(scan.Unzipped);
+                    savesHere = Places.HasAny(Places.Saves);
+                    Push();
+                    Imported(scan, chosen, replaced, backup, staging, error);
+                });
+            });
+        }
+
+        // What came of the import, to the page and the launcher's log.
+        void Imported(SaveScan scan, List<SaveFound> chosen, int replaced, string backup, string staging, Exception error)
+        {
+            string said = string.Join(", ", chosen.ConvertAll<string>(SaveImport.Said).ToArray());
+            if (error == null)
+            {
+                if (replaced > 0) lastBackup = backup;
+                LauncherLog.Write("saves: imported " + said + " from " + SaveImport.Hide(scan.From) +
+                                  (replaced > 0 ? "; " + replaced + " of the player's moved to " + SaveImport.Hide(backup) : ""));
+                PostPage("saveImport", "ok", true, "count", chosen.Count, "replaced", replaced, "backup", replaced > 0 ? Places.Short(backup) : null,
+                         "encrypted", chosen.Exists(delegate (SaveFound f) { return f.Encrypted; }));
+                return;
+            }
+            SaveImportFailed failed = error as SaveImportFailed;
+            bool undone = failed == null || failed.Undone;
+            if (!undone) lastBackup = backup;
+            string result = undone ? "nothing was changed, your saves are as they were"
+                                   : "not everything could be put back: your saves that were being replaced are in " + Places.Short(backup) +
+                                     ", the copies being imported in " + Places.Short(staging);
+            LauncherLog.Write("saves: importing " + said + " failed" + (failed != null ? " " + failed.Step : "") + ": " + SaveImport.Hide(error.Message) + "; " + result);
+            PostPage("saveImport", "ok", false, "kind", "error", "undone", undone, "backup", Places.Short(backup), "words", SaveImport.Words(error),
+                     "details", ImportDetails(failed != null ? failed.Step : "importing", scan.From, error, result));
+        }
+
+        // A failed step's details as one block to copy (for a bug report or the chat): what was asked, the step, .NET's
+        // error, what came of it; the player's folders and name taken out.
+        static string ImportDetails(string step, string from, Exception error, string result)
+        {
+            Exception x = error is SaveImportFailed && error.InnerException != null ? error.InnerException : error;
+            StringBuilder b = new StringBuilder();
+            b.Append("LARPSLOP ").Append(Build.Version).Append(", importing saves\n");
+            b.Append("From: ").Append(from).Append('\n');
+            b.Append("Step: ").Append(step).Append('\n');
+            b.Append("Error: ").Append(x.GetType().Name).Append(" 0x").Append(x.HResult.ToString("X8", CultureInfo.InvariantCulture)).Append(": ").Append(x.Message).Append('\n');
+            b.Append("Result: ").Append(result);
+            return SaveImport.Hide(b.ToString());
+        }
+
+        // The last look's unpacked .zip deleted (Cancel, or a new look); not while an import is on.
+        void ImportDrop()
+        {
+            if (importing) return;
+            if (importScan != null && importScan.Unzipped != null) Delete(importScan.Unzipped);
+            importScan = null;
+        }
+
+        void PostPage(string type, params object[] pairs)
+        {
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            m["type"] = type;
+            for (int i = 0; i + 1 < pairs.Length; i += 2) m[(string)pairs[i]] = pairs[i + 1];
+            if (web != null && web.Ready) web.Post(Json.Write(m));
+        }
+
+        // The names in a JSON array from the page (an ArrayList once read); none for anything else.
+        static List<string> Names(object v)
+        {
+            List<string> list = new List<string>();
+            System.Collections.IEnumerable e = v as System.Collections.IEnumerable;
+            if (e == null || v is string) return list;
+            foreach (object o in e) if (o != null) list.Add(Convert.ToString(o, CultureInfo.InvariantCulture));
+            return list;
+        }
+
+        static string Utc(DateTime t) { return DateTime.SpecifyKind(t, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture); }
+
+        static string Downloads()
+        {
+            string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            return Directory.Exists(d) ? d : null;
+        }
+
+        // The first of these folders that exists, or null.
+        static string Deepest(params string[] dirs)
+        {
+            foreach (string d in dirs) if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) return d;
+            return null;
+        }
+
+        static void OpenFolder(string dir)
+        {
+            if (dir == null) return;
+            try { Process.Start("explorer.exe", "\"" + dir + "\""); } catch (Exception) { }
+        }
+
+        static void Delete(string dir) { try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch (Exception) { } }
 
         // ---------------------------------------------------------------- the caches
 

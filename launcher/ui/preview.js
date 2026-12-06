@@ -209,7 +209,7 @@
     game: { set: true, version: '1.0.2.1', dir: 'D:\\Games\\SeriesX\\Copy', offered: false },
     paths: { cache: '%LOCALAPPDATA%\\larp\\cache', cacheFree: 812e9, cacheCustom: false },
     caches: { pipelines: null, shaders: null, measuring: false, kept: true, error: '' },
-    save: { bundled: true, earlier: false },
+    save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves' },
     lastSession: null,
     busy: null,
     settings: { perfPanel: false, resolution: '', extra: '', lastTab: 'play' },
@@ -233,6 +233,30 @@
   if (hash === 'settings-about-source') { U.cant = 'source'; U.stage = 'idle'; U.checked = null; }
   if (hash === 'settings-about-off') { U.auto = false; U.stage = 'idle'; U.checked = null; }
 
+  // ---- importing saves: what the host's look and import say (made-up saves) ----
+  var BACKUP = '%LOCALAPPDATA%\\larpslop\\save-backups\\20261206-141203';
+  var FOUND = { type: 'saveScan', ok: true, kind: 'found', token: 'preview', zip: false, older: 1, looked: 14, cut: false,
+    from: '%USERPROFILE%\\Downloads\\larp\\data\\7952987A\\saves',
+    broken: ['SARC0002~f3a9b6e1a0577ffc: v3: file 1 of it is missing'],
+    saves: [
+      { name: 'SARC0015', display: '(Autosave) Chapter 3', when: '2026-12-06T12:58:33Z', bytes: 602368, encrypted: true, replaces: true,
+        yours: '(Autosave) Chapter 2', yoursWhen: '2026-12-05T19:58:33Z' },
+      { name: 'Player', display: 'Player', when: '2026-12-05T18:56:22Z', bytes: 4417, encrypted: false, replaces: true, yours: 'Player', yoursWhen: '2026-12-05T19:56:22Z' },
+      { name: 'SARC0001', display: 'Imported save', when: '2026-11-27T13:43:07Z', bytes: 1180934, encrypted: false, replaces: false, yours: null, yoursWhen: null },
+    ] };
+  var NONE = { type: 'saveScan', ok: false, kind: 'none', token: 'preview', zip: false, older: 0, looked: 37, cut: false, saves: [],
+    from: '%USERPROFILE%\\Desktop\\save from the chat', broken: ['SARC0001~f3a9b5e1a0576e49: v1: its manifest file is missing'] };
+  var SCAN_ERROR = { type: 'saveScan', ok: false, kind: 'error', zip: true, from: '%USERPROFILE%\\Downloads\\saves.zip',
+    words: 'This .zip can’t be read. It may be damaged or not really a .zip. Unpack it with another program, then choose the folder.',
+    details: 'LARPSLOP 0.2.2, importing saves\nFrom: %USERPROFILE%\\Downloads\\saves.zip\nStep: opening the .zip\n' +
+             'Error: InvalidDataException 0x80131501: End of Central Directory record could not be found.\nResult: nothing was changed' };
+  var IMPORT_ERROR = { type: 'saveImport', ok: false, kind: 'error', undone: true, backup: BACKUP,
+    words: 'A file is in use by another program. Close the game and any other larp, then try again.',
+    details: 'LARPSLOP 0.2.2, importing saves\nFrom: %USERPROFILE%\\Downloads\\larp\\data\\7952987A\\saves\n' +
+             'Step: moving your SARC0015 "(Autosave) Chapter 2" to the backups\n' +
+             'Error: IOException 0x80070020: The process cannot access the file because it is being used by another process.\n' +
+             'Result: nothing was changed, your saves are as they were' };
+
   // ---- the states ----
   var drawerOf = {}, drawerOpts = {};
   if (hash.indexOf('settings') === 0) {
@@ -244,7 +268,9 @@
   if (hash === 'log-crash') drawerOpts = { id: sessions[1].id };
   if (hash.indexOf('pc-') === 0) drawerOf[hash] = 'pc';
   var running = null;
-  if (hash === 'settings-earlier') state.save = { bundled: true, earlier: true };
+  if (hash === 'settings-earlier') { state.save.earlier = true; state.save.here = false; }
+  // importing saves: the steps over Settings, Game
+  if (hash.indexOf('import') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
   if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
   if (hash === 'settings-advanced-note') {
     state.settings.extra = '# for a driver crash before the menu\nLARP_PIPELINE_WORKERS=1\nLARP_FRAME_RATE=60\nLARP_SHADER_OPT=3';
@@ -259,7 +285,8 @@
     state.sessions = [];
     state.compat = PCS.should;
     state.caches.kept = false;
-    state.save = { bundled: true, earlier: hash === 'first-offered' };
+    state.save.earlier = hash === 'first-offered';
+    state.save.here = false;
     if (hash === 'first-start' || hash === 'first-wrong') state.game = { set: false, offered: false };
     // (the game an earlier launcher ran, offered: another can be chosen before it is kept)
     if (hash === 'first-offered') state.game.offered = true;
@@ -466,6 +493,11 @@
         if (hash === 'export-done') setTimeout(function () {
           SB.receive({ type: 'exported', ok: true, name: 'larpslop-log-20261202-2146.zip', folder: '%USERPROFILE%\\Desktop\\bug reports', bytes: 418304, hidden: true });
         }, 60);
+        // importing saves: each step as the host tells it (once the drawer is open)
+        var imp = { 'import-wait': { type: 'saveScan', state: 'looking' }, 'import-found': FOUND, 'import-none': NONE, 'import-error': SCAN_ERROR,
+                    'import-done': { type: 'saveImport', ok: true, count: 3, replaced: 2, backup: BACKUP }, 'import-failed': IMPORT_ERROR }[hash];
+        if (hash === 'import') setTimeout(function () { SB.importSaves(); }, 200);
+        if (imp) setTimeout(function () { SB.receive(JSON.parse(JSON.stringify(imp))); }, 200);
         break;
       case 'logWatch': post({ type: 'log', id: msg.id, reset: true, end: true, lines: fakeLog(msg.id) }); break;
       case 'sessions': push(); break;
@@ -519,6 +551,24 @@
         state.runningLog = null;
         state.lastSession = { ok: true, how: 'stopped', code: '1', seconds: 2520, log: running || sessions[0].id, at: new Date().toISOString(), stats: stats, cause: null };
         push(); break;
+      // importing saves, pretended: a look that finds FOUND, an import of the ones kept on
+      case 'importSaves':
+        post({ type: 'saveScan', state: 'looking', zip: msg.from === 'zip' });
+        setTimeout(function () {
+          var f = JSON.parse(JSON.stringify(FOUND));
+          f.zip = msg.from === 'zip';
+          if (f.zip) f.from = '%USERPROFILE%\\Downloads\\saves.zip';
+          post(f);
+        }, 700);
+        break;
+      case 'importSavesGo':
+        var chosen = FOUND.saves.filter(function (v) { return (msg.names || []).indexOf(v.name) >= 0; });
+        post({ type: 'saveImport', state: 'importing', count: chosen.length });
+        setTimeout(function () {
+          post({ type: 'saveImport', ok: true, count: chosen.length, replaced: chosen.filter(function (v) { return v.replaces; }).length, backup: BACKUP });
+        }, 800);
+        break;
+      case 'importCancel': break;
       case 'export':
         if (hash === 'export-failed') { post({ type: 'exported', ok: false, error: 'Access to the path is denied.' }); break; }
         post({ type: 'exporting' });
