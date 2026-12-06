@@ -627,6 +627,7 @@
 
   function playWhy(s) {
     if (!s.release) return 'larp.exe is missing';
+    if (s.update && s.update.applying) return 'LARPSLOP is updating';
     if (s.busy && s.busy.stage === 'clearing') return 'Clearing the ' + s.busy.what;
     return '';
   }
@@ -726,6 +727,59 @@
     const pip = $('.tools [data-drawer="pc"] .pip');
     pip.className = 'pip ' + (v.k === 'checking' || v.again ? 'is-wait' : v.cls || '');
     $('.tools [data-drawer="pc"]').setAttribute('aria-label', v.k === 'checking' ? 'PC check: checking' : 'PC check: ' + v.word);
+  }
+
+  // ---------------------------------------------------------------- updates (the host's Update.cs)
+  //
+  // state.update: {auto, cant: null | 'source' | 'renamed' | 'readonly' | 'selftest', stage: 'idle' | 'checking' | 'newest' |
+  // 'downloading' | 'ready' | 'available' | 'error', checking, applying, version (the newer one), got, of, checked,
+  // error, unsigned (a newer one without its signature), updatedFrom (this start put this version in place)}.
+  // The pill left of the bar's tools: an update downloaded and checked (its dialog puts it in now), one out that is
+  // not installed here (its page), or the version just put in place (its notes).
+
+  let updatedSeen = false;           // "Updated to" clicked: gone until the next start
+  const gameOn = (s) => !!(s.busy && /^(starting|compiling|running)$/.test(s.busy.stage || ''));
+
+  function updPill(s) {
+    const u = s.update || {};
+    const V = (v) => '<span class="v">' + esc(v) + '</span>';
+    if (u.applying) return '<span class="upd is-busy" role="status">' + icon('spin', 'spin') + 'Updating…</span>';
+    if (u.stage === 'ready') {
+      const wait = gameOn(s) || (s.busy && s.busy.stage === 'clearing');
+      return '<button class="upd" type="button" data-act="update" data-key="upd"' + (wait ? ' aria-disabled="true" aria-describedby="tip-upd"' : '') + '>' +
+        '<span class="dot" aria-hidden="true"></span>Update ready' + V(u.version) +
+        (wait ? '<span class="tip" role="tooltip" id="tip-upd">' + (gameOn(s) ? 'After the game has closed' : 'After the current job') + '</span>' : '') + '</button>';
+    }
+    if (u.stage === 'available') {
+      return '<button class="upd" type="button" data-act="updPage" data-key="upd"><span class="dot" aria-hidden="true"></span><span class="t">LARPSLOP ' + V(u.version) + ' is out</span>' + icon('ext') + '</button>';
+    }
+    if (u.updatedFrom && !updatedSeen) {
+      return '<button class="upd" type="button" data-act="updNotes" data-key="upd">' + icon('check') + 'Updated to' + V(s.version) + SEP + 'What’s new' + icon('ext') + '</button>';
+    }
+    return '';
+  }
+  // A click on the pill in its first 600 ms is not taken: it came up under a pointer or a key that was meant for
+  // something else (the window opening by itself after an update, a download finishing mid-click).
+  let updKind = '', updAt = 0;
+  const updFresh = (el) => !!el.closest('#upd') && performance.now() - updAt < 600;
+  function renderUpdate(s) {
+    const h = updPill(s), k = (/data-act="(\w+)"/.exec(h) || [])[1] || '';
+    if (k !== updKind) { updKind = k; updAt = performance.now(); }
+    patch($('#upd'), h);
+  }
+
+  // "Restart and update": the host puts the downloaded version in place and starts it again
+  function updateDialog() {
+    const u = (S && S.update) || {};
+    if (u.stage !== 'ready' || u.applying || gameOn(S)) return;
+    dialog({
+      title: 'Update to LARPSLOP ' + u.version + '?',
+      lead: 'LARPSLOP closes, puts the new version in its folder and opens again, in a few seconds. Your saves, settings and caches stay as they are.',
+      body: '<p class="dlg-note">A new larp.exe can make the next start compile the pipelines again, about 15 minutes on the tested PC.</p>' +
+        '<p class="dlg-note">' + (u.auto ? 'Not now: it goes in by itself the next time LARPSLOP starts.' : 'Not now: Settings, About has it.') + '</p>' +
+        '<button class="btn sm quiet dlg-link" type="button" data-act="updPage">What’s new in ' + esc(u.version) + icon('ext') + '</button>',
+      yes: 'Restart and update', no: 'Not now', onYes: () => send('updateApply'),
+    });
   }
 
   // ---------------------------------------------------------------- the bar the Play slab becomes
@@ -1214,14 +1268,46 @@
         '<p class="snote" id="extra-note" role="status" hidden></p></div>';
     },
     about: function (s) {
+      const u = s.update || {};
       return '<div class="about"><p class="about-name">LARP<span class="thin">SLOP</span></p>' +
         '<p class="about-say">Runs your own Xbox Series X copy of the game on Windows, at 30 fps. No game files come with it.</p></div>' +
-        srow('Version', '', '<b>' + esc(s.version || '') + '</b>') +
+        srow('Version', updNote(s), '<b>' + esc(s.version || '') + '</b>' + updButton(s)) +
+        srow('Automatic updates', small(u.cant === 'source' ? 'This LARPSLOP is built from the source: git updates it.'
+          : u.cant === 'readonly' ? 'Windows doesn’t let LARPSLOP write in its folder, so a new version is only said here. Move the folder somewhere of your own, such as your Documents.'
+          : u.cant === 'renamed' ? 'This launcher’s file isn’t called larpslop.exe, so a new version is only said here. Name it larpslop.exe again to have it updated.'
+          : 'Looks for a new version at each start, downloads it and puts it in at the next start. Only a version signed with LARPSLOP’s key is installed.'),
+          togHTML(!!u.auto && !u.cant, 'Automatic updates', 'data-act="tog" data-set="autoUpdate"', 'autoUpdate', !!u.cant)) +
         srow('Made by', '', '<b>The LARPSLOP contributors</b>') +
         srow('License', small('Free software.'), '<b>GNU GPL 3.0 or later</b>') +
         srow('Logs folder', '', sbtn('Open', 'open', { ic: 'out', data: ' data-what="logs"', key: 'open-logs' }));
     },
   };
+
+  // the Version row's note: where updates are, in one line, and what went wrong under it
+  function updNote(s) {
+    const u = s.update || {}, v = esc(u.version || '');
+    let t;
+    if (u.applying) t = 'Putting ' + v + ' in place…';
+    else if (u.stage === 'downloading') t = 'Downloading ' + v + (u.of ? ': ' + Math.floor((100 * u.got) / u.of) + ' %' : '…');
+    else if (u.stage === 'ready') t = v + ' is downloaded and checked.' + (u.auto ? ' It goes in at the next start, or now.' : '');
+    else if (u.stage === 'available') t = v + ' is out.' + (u.cant === 'source' ? ' Pull it with git.' : ' Download it from its page.');
+    else if (u.stage === 'checking') t = 'Looking for a new version…';
+    else if (u.stage === 'newest') t = 'The newest version' + (u.checked ? ', checked ' + atText(u.checked) : '') + '.';
+    else if (u.stage === 'error') t = '';
+    else t = u.cant === 'source' ? '' : u.auto ? 'Looks for a new version at each start.' : 'Automatic updates are off.';
+    if (u.unsigned) t += (t ? ' ' : '') + esc(u.unsigned) + ' is on the releases page, but not signed with LARPSLOP’s key, so it isn’t installed.';
+    const err = u.error ? '<p class="snote">' + icon('bang') + '<span>' + (u.stage === 'error' ? 'Couldn’t update: ' : 'Not updated: ') + esc(u.error) + '.</span></p>' : '';
+    return small(t) + err;
+  }
+  function updButton(s) {
+    const u = s.update || {};
+    if (u.cant === 'selftest') return '';
+    if (u.applying) return sbtn('Updating…', 'none', { ic: 'spin', spin: true, why: 'Putting the new version in place.', key: 'upd-act' });
+    if (u.stage === 'ready') return sbtn('Restart and update', 'update', { ic: 'refresh', key: 'upd-act', why: gameOn(s) ? 'Wait until the game has closed.' : busyWhy(s) });
+    if (u.stage === 'available') return sbtn('Open its page', 'updPage', { ic: 'out', key: 'upd-act' });
+    if (u.stage === 'checking' || u.stage === 'downloading') return sbtn(u.stage === 'checking' ? 'Checking…' : 'Downloading…', 'none', { ic: 'spin', spin: true, why: 'Working on it.', key: 'upd-act' });
+    return sbtn('Check now', 'updCheck', { ic: 'refresh', key: 'upd-act' });
+  }
 
   // the keys, shown on asking: the pad the keyboard stands in for, and the keys larp keeps for itself
   const KEYS = {
@@ -1812,6 +1898,11 @@
     clearPipelines: () => confirmStep('clearPipelines'),
     clearShaders: () => confirmStep('clearShaders'),
     keys: () => { keysOpen = !keysOpen; if (S) renderSettings(DRAWERS.settings.body, S); },
+    // updates
+    update: (el) => { if (!updFresh(el)) updateDialog(); },
+    updCheck: () => send('updateCheck'),
+    updPage: (el) => { if (!updFresh(el)) send('open', { what: 'release' }); },
+    updNotes: (el) => { if (updFresh(el)) return; updatedSeen = true; send('open', { what: 'notes' }); if (S) renderUpdate(S); },
     // the Log
     logPick: (el) => pick(el.dataset.id, false),
     logCopy: () => copyLines(),
@@ -2154,6 +2245,7 @@
     if (!s.firstStart) setupSent = false;
     if (playAfterSetup && !s.firstStart && !s.busy) { playAfterSetup = false; send('play'); }
     renderStage(s);
+    renderUpdate(s);
     renderDrawers(s);
     tick();
     // the drawer open when the launcher last closed comes back once (not on the first start, not while the game runs)

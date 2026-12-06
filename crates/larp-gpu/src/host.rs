@@ -1488,16 +1488,22 @@ fn create() -> windows::core::Result<Host> {
             // instructions are then written as the card's own (`LARP_RDNA_FLOAT`, on; `=0`
             // spells them out as on every other host). By the card, whatever
             // LARP_HOST_MAX_WAVE says. AMD port, from our AMD VIctory fork.
-            let amd = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            let card = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                 .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
                 .and_then(|adapter| adapter.GetDesc1())
-                .is_ok_and(|desc| desc.VendorId == 0x1002);
+                .ok()
+                .map(|desc| (desc.VendorId, desc.DeviceId));
+            let amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
             let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
             larp_shader::emit::set_host_rdna(rdna);
-            // An AMD card whose driver offers no buffer views by byte offset is an RX 6000
+            // An AMD card with a device id 0x75xx is an RX 9000 card (RDNA 4), whose compiler
+            // faults on a buffer's size query that shares its handle (`LARP_SIZE_HANDLE`).
+            let rdna4 = card.is_some_and(|(vendor, id)| vendor == 0x1002 && id & 0xff00 == 0x7500);
+            larp_shader::emit::set_host_rdna4(rdna4);
+            // Another AMD card whose driver offers no buffer views by byte offset is an RX 6000
             // card (RDNA 2), whose driver makes wrong addresses from some heap indices:
             // `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`. Set before any translation.
-            let rdna2 = amd && !crate::byteviews::offered(&device);
+            let rdna2 = amd && !rdna4 && !crate::byteviews::offered(&device);
             larp_shader::emit::set_host_rdna2(rdna2);
             if rdna {
                 tracing::info!(
@@ -1509,9 +1515,11 @@ fn create() -> windows::core::Result<Host> {
             if amd {
                 tracing::info!(
                     rdna2,
+                    rdna4,
+                    size_handle = larp_shader::emit::size_handle(),
                     first_lane = larp_shader::emit::heap_first_lane(),
-                    nonuniform = ["none", "compute", "all"][usize::from(larp_shader::emit::heap_nonuniform().min(2))],
-                    "host device: heap indices (an RX 6000 card, known by no byte offset views: read as one value for the wave, LARP_HEAP_FIRST_LANE; LARP_HEAP_NONUNIFORM, a test switch, marks them non-uniform)"
+                    nonuniform = larp_shader::emit::heap_nonuniform().describe(),
+                    "host device: heap indices (an RX 6000 card, known by no byte offset views: read as one value for the wave, LARP_HEAP_FIRST_LANE; marked non-uniform in the programs LARP_HEAP_NONUNIFORM names; on an RX 9000 card a buffer's size read through a handle of its own, LARP_SIZE_HANDLE)"
                 );
             }
         }
@@ -10666,6 +10674,11 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the

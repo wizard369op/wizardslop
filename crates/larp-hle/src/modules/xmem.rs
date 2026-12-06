@@ -10,18 +10,19 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -133,10 +134,19 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    } else {
+        // At an address of the title's own: none of it stays kept.
+        give_back(base as usize, size);
     }
+    // 32-bit memory from the low 4 GiB kept for it, where it is kept.
+    let kept = if constrained && highest < LOW_END {
+        from_kept(size, requirements.Alignment, kind, protect)
+    } else {
+        None
+    };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = kept.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -150,7 +160,10 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
+    if at.is_null() {
+        failed(base, size, kind, flags, protect, constrained && highest < LOW_END);
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -172,6 +185,300 @@ pub extern "system" fn XMemVirtualAlloc(
         physical().reservations.insert(at as usize, size);
     }
     at
+}
+
+/// A reservation of the title the host refused: said, with the state of the
+/// low 4 GiB for a 32-bit one (the title stops itself when it is refused
+/// one at its graphics setup). The first eight, then each power of two.
+fn failed(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32, low: bool) {
+    let error = std::io::Error::last_os_error();
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    let state = if low { low_memory_state() } else { String::new() };
+    tracing::warn!(
+        n,
+        size,
+        at = format_args!("{base:p}"),
+        kind = format_args!("{kind:#x}"),
+        flags = format_args!("{flags:#x}"),
+        protect = format_args!("{protect:#x}"),
+        %error,
+        low = %state,
+        "XMemVirtualAlloc: the host refused it"
+    );
+}
+
+// ---- The low 4 GiB, kept for the title's 32-bit memory ----
+//
+// The title's 32-bit memory (`ADDRESS_32BIT`) is small: chiefly its
+// descriptor memory, a placeholder of 185 MiB it asks for in its graphics
+// setup. With the host's bottom-up address randomization on (Windows'
+// default for a program with high-entropy addresses, as larp is), the host's
+// own memory lies far above 4 GiB: at the end of the title's graphics setup
+// 3910 MiB of the low 4 GiB are free (one run's map). With it off (Windows
+// Security, Exploit protection: "Randomize memory allocations (Bottom-up
+// ASLR)" or "High-entropy ASLR"), the host's heaps, thread stacks, mapped
+// files and the driver's memory fill the low 4 GiB from the bottom before the
+// title asks: the same map leaves 6 MiB free, the title's 185 MiB just
+// fitting. On a host that has loaded a little more by then (a full pipeline
+// or shader cache of the driver's), the placeholder finds no room
+// (`STATUS_NO_MEMORY`) and the title stops itself in its graphics setup
+// (wizardslop #4, an RX 6900 XT: every start once its caches were full, a
+// first start with empty ones getting by).
+//
+// So when the host's memory lands there ([`keep_low_memory`]), every free
+// range of the low 4 GiB is reserved at the start as a placeholder of ours,
+// and the title's 32-bit reservations are served from those ([`from_kept`]):
+// the host's memory goes above 4 GiB, as with the randomization on.
+
+/// The end of the low 4 GiB.
+const LOW_END: usize = 1 << 32;
+
+/// The ranges of the low 4 GiB reserved for the title as placeholders of
+/// ours, by start: their length.
+static KEPT: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Whether the low 4 GiB is kept ([`keep_low_memory`]); [`KEPT`] is not
+/// looked at otherwise.
+static KEEPING: AtomicBool = AtomicBool::new(false);
+
+fn kept() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps the free part of the low 4 GiB for the title's 32-bit memory when
+/// the host's own memory lands there: a reservation of the host's choice,
+/// made and let go, below 4 GiB (see above). Not under Wine, whose own
+/// placement of memory nothing here has looked at. `LARP_LOW_MEMORY=keep`
+/// keeps it whatever the reservation's place, `leave` never. Call first
+/// thing in a run, before the host's big allocations (the title's file and
+/// its patched copy are read next).
+pub fn keep_low_memory() {
+    let asked = std::env::var("LARP_LOW_MEMORY").ok();
+    let asked = asked.as_deref().map(str::trim);
+    // SAFETY: a plain reservation of the host's choice, let go at once.
+    let probe = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    if probe != 0 {
+        // SAFETY: the reservation just made, whole.
+        unsafe { VirtualFree(probe as *mut c_void, 0, MEM_RELEASE) };
+    }
+    let low = probe != 0 && probe < LOW_END;
+    let keep = match asked {
+        Some("keep") => true,
+        Some("leave") => false,
+        _ => low && !on_wine(),
+    };
+    if !keep {
+        tracing::debug!(
+            probe = format_args!("{probe:#x}"),
+            "low memory: left to the system (the host's memory lands above 4 GiB, or LARP_LOW_MEMORY=leave)"
+        );
+        return;
+    }
+    let (bytes, ranges) = keep_free(&mut kept());
+    KEEPING.store(true, Ordering::Release);
+    tracing::info!(
+        probe = format_args!("{probe:#x}"),
+        asked = asked.unwrap_or(""),
+        kept_mb = bytes >> 20,
+        ranges,
+        "low memory: the host's own memory lands in the low 4 GiB (Windows' bottom-up address randomization \
+         is off for this program); its free part is kept for the title's 32-bit memory"
+    );
+}
+
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// Reserves every free range of the low 4 GiB (its whole 64 KiB blocks) as
+/// a placeholder into `kept`: the bytes and ranges it kept.
+fn keep_free(kept: &mut BTreeMap<usize, usize>) -> (usize, usize) {
+    let (mut bytes, mut ranges) = (0, 0);
+    // (the first 64 KiB are never given out)
+    let mut at = PAGE;
+    while at < LOW_END {
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space into `info`.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let start = info.BaseAddress as usize;
+        let past = start + info.RegionSize;
+        if info.State == MEM_FREE {
+            let (from, to) = (start.next_multiple_of(PAGE), past.min(LOW_END) / PAGE * PAGE);
+            if to > from {
+                // SAFETY: a placeholder over free addresses; a range taken
+                // in the meantime fails and is left.
+                let got = unsafe {
+                    VirtualAlloc2(
+                        GetCurrentProcess(),
+                        from as *const c_void,
+                        to - from,
+                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                        PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if got as usize == from {
+                    kept.insert(from, to - from);
+                    bytes += to - from;
+                    ranges += 1;
+                }
+            }
+        }
+        at = past;
+    }
+    (bytes, ranges)
+}
+
+/// A 32-bit reservation of the title (`size` bytes at a multiple of
+/// `align`, of `kind` and `protect` as given to the host) from the kept
+/// ranges: the smallest that holds it is split. A placeholder asked for is
+/// the piece itself; anything else takes the piece's place (the piece let
+/// go, then reserved at its address: a host allocation landing there in
+/// between makes it try the next). When nothing kept holds it, what has
+/// come free in the low 4 GiB since (the title's own releases) is kept
+/// first, once. None: not kept, or no room; the host is asked as before.
+fn from_kept(size: usize, align: usize, kind: u32, protect: u32) -> Option<*mut c_void> {
+    if size == 0 || !KEEPING.load(Ordering::Acquire) {
+        return None;
+    }
+    let len = size.next_multiple_of(PAGE);
+    let align = align.max(PAGE);
+    let mut kept = kept();
+    let mut topped = false;
+    for _ in 0..8 {
+        let Some(at) = carve(&mut kept, len, align) else {
+            if topped {
+                return None;
+            }
+            topped = true;
+            keep_free(&mut kept);
+            continue;
+        };
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 && len == size {
+            return Some(at as *mut c_void);
+        }
+        // SAFETY: a placeholder of ours, whole.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        // SAFETY: the title's arguments at an address just let go.
+        let got = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), at as *const c_void, size, kind, protect, std::ptr::null_mut(), 0)
+        };
+        if !got.is_null() {
+            return Some(got);
+        }
+        tracing::debug!(at = format_args!("{at:#x}"), size, "low memory: a kept range was taken as it was let go; the next");
+    }
+    None
+}
+
+/// Splits a placeholder of exactly `len` bytes at a multiple of `align` out
+/// of the smallest kept range that holds one, and takes it from `kept`. A
+/// range that will not split is let go to the system.
+fn carve(kept: &mut BTreeMap<usize, usize>, len: usize, align: usize) -> Option<usize> {
+    loop {
+        let (start, size, at) = kept
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                (at + len <= start + size).then_some((start, size, at))
+            })
+            .min_by_key(|&(_, size, _)| size)?;
+        kept.remove(&start);
+        let past = start + size;
+        // SAFETY: a range inside a placeholder of ours.
+        if (at, len) != (start, size) && unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::debug!(start = format_args!("{start:#x}"), size, %error, "low memory: a kept range would not split; let go");
+            // SAFETY: a placeholder of ours, whole.
+            unsafe { VirtualFree(start as *mut c_void, 0, MEM_RELEASE) };
+            continue;
+        }
+        if at > start {
+            kept.insert(start, at - start);
+        }
+        if past > at + len {
+            kept.insert(at + len, past - (at + len));
+        }
+        return Some(at);
+    }
+}
+
+/// Before the title reserves at an address of its own: what is kept of
+/// `[base, base + size)` (in whole 64 KiB blocks) is let go to the system.
+fn give_back(base: usize, size: usize) {
+    if !KEEPING.load(Ordering::Acquire) || base >= LOW_END {
+        return;
+    }
+    let end = base.saturating_add(size.max(1));
+    let mut kept = kept();
+    let meeting: Vec<(usize, usize)> = kept
+        .range(..end)
+        .filter(|&(&start, &len)| start + len > base)
+        .map(|(&start, &len)| (start, len))
+        .collect();
+    for (start, len) in meeting {
+        kept.remove(&start);
+        let past = start + len;
+        let from = (base / PAGE * PAGE).max(start);
+        let to = end.next_multiple_of(PAGE).min(past);
+        // SAFETY: a range inside a placeholder of ours.
+        if (from, to) != (start, past) && unsafe { VirtualFree(from as *mut c_void, to - from, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+            // SAFETY: a placeholder of ours, whole.
+            unsafe { VirtualFree(start as *mut c_void, 0, MEM_RELEASE) };
+            continue;
+        }
+        // SAFETY: the placeholder just split out, whole.
+        unsafe { VirtualFree(from as *mut c_void, 0, MEM_RELEASE) };
+        if from > start {
+            kept.insert(start, from - start);
+        }
+        if past > to {
+            kept.insert(to, past - to);
+        }
+    }
+}
+
+/// The low 4 GiB as the host has it: free, in how many ranges, the
+/// largest; and what of it is kept.
+fn low_memory_state() -> String {
+    let (mut free, mut ranges, mut largest) = (0usize, 0usize, 0usize);
+    let mut at = 0usize;
+    while at < LOW_END {
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space into `info`.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let past = info.BaseAddress as usize + info.RegionSize;
+        if info.State == MEM_FREE {
+            let len = past.min(LOW_END) - info.BaseAddress as usize;
+            free += len;
+            ranges += 1;
+            largest = largest.max(len);
+        }
+        at = past;
+    }
+    let kept: usize = if KEEPING.load(Ordering::Acquire) { kept().values().sum() } else { 0 };
+    format!(
+        "the low 4 GiB: {} MiB free in {ranges} ranges, the largest {} MiB; {} MiB kept for the title",
+        free >> 20,
+        largest >> 20,
+        kept >> 20
+    )
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the

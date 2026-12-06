@@ -5,6 +5,9 @@
 //   larpslop.exe --selftest <file>    the tests, then the page made in a window that is never shown and checked; the
 //                                      result written. No game, no larp.exe (for the build's own check)
 //   larpslop.exe --pc <file.json>     the PC check (Compat) written as JSON; no window, no WebView2
+//   larpslop.exe --after <pid> --updated-from <version>
+//                                      as the launcher that has just put this one in place starts it (Update.cs): it
+//                                      waits until that one has ended, then opens the window
 //
 // Copyright (C) 2026 the LARPSLOP contributors.
 // This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
@@ -46,29 +49,52 @@ namespace LarpSlop
         {
             // --pc <file.json>: the PC check written to a file, before any window or WebView2 (Compat.Cli)
             for (int i = 0; i + 1 < args.Length; i++) if (args[i] == "--pc") return Compat.Cli(args[i + 1]);
-            string selftest = null;
-            for (int i = 0; i < args.Length; i++) if (args[i] == "--selftest" && i + 1 < args.Length) selftest = args[++i];
+            string selftest = null, updatedFrom = null;
+            int after = 0;
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (args[i] == "--selftest") selftest = args[++i];
+                else if (args[i] == "--after") int.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out after);
+                else if (args[i] == "--updated-from") updatedFrom = args[++i];
+            }
+            if (Updates.Parse(updatedFrom) == null) updatedFrom = null;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Crash.Quiet = selftest != null;
             Crash.Install();      // our log and our dialog for an error, never .NET's
             if (selftest != null)
             {
-                MainForm hidden = new MainForm(selftest);
+                MainForm hidden = new MainForm(selftest, null);
                 hidden.StartHidden();
                 Application.Run();
                 return hidden.ExitCode;
             }
+            // started by the launcher that put this one in place: until it has ended (at most 20 s), so the one window
+            // is this one's
+            if (after > 0)
+            {
+                try { using (Process p = Process.GetProcessById(after)) if (p.ProcessName.Equals("larpslop", StringComparison.OrdinalIgnoreCase)) p.WaitForExit(20000); }
+                catch (ArgumentException) { }            // (it has ended already)
+                catch (InvalidOperationException) { }
+            }
             bool first;
             using (Mutex one = new Mutex(true, "LarpSlop.Launcher", out first))
             {
+                if (!first && after > 0)
+                {
+                    try { first = one.WaitOne(20000); }
+                    catch (AbandonedMutexException) { first = true; }       // (ended without letting it go: ours now)
+                }
                 if (!first)
                 {
                     PostMessageW((IntPtr)0xffff /* HWND_BROADCAST */, ShowMe, IntPtr.Zero, IntPtr.Zero);
                     return 0;
                 }
-                LauncherLog.Write("LARPSLOP launcher " + Build.Version + " started");
-                Application.Run(new MainForm(null));
+                LauncherLog.Write("LARPSLOP launcher " + Build.Version + " started" + (updatedFrom != null ? ", updated from " + updatedFrom : ""));
+                // an update downloaded at an earlier start, put in place before the window when updates are automatic,
+                // and the new launcher started in this one's place
+                if (updatedFrom == null && Updates.AtStart(Store.Load())) { LauncherLog.Write("LARPSLOP launcher closed for its update"); return 0; }
+                Application.Run(new MainForm(null, updatedFrom));
                 LauncherLog.Write("LARPSLOP launcher closed");
             }
             return 0;
@@ -116,10 +142,15 @@ namespace LarpSlop
         Compat.Facts pcFacts;
         Dictionary<string, object> pcCheck;
         bool pcProbing, pcStarted, pcAgain;
+        // the updater (Update.cs): its checks start once the window has a handle
+        readonly Updater updater;
+        bool updaterStarted;
 
-        public MainForm(string selftest)
+        public MainForm(string selftest, string updatedFrom)
         {
             this.selftest = selftest;
+            updater = new Updater(store, Ui, Push, updatedFrom, selftest != null);
+            if (selftest == null) HandleCreated += delegate { if (!updaterStarted) { updaterStarted = true; updater.Start(); } };
             Text = "LARPSLOP";
             BackColor = Ground;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
@@ -282,6 +313,14 @@ namespace LarpSlop
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // Restart and update moving the files (a few seconds): the window stays until they have moved (a launcher
+            // ended halfway is undone at its next start, but one not ended halfway needs nothing undone)
+            if (selftest == null && updater.Moving && e.CloseReason != CloseReason.WindowsShutDown && e.CloseReason != CloseReason.TaskManagerClosing)
+            {
+                e.Cancel = true;
+                LauncherLog.Write("the window stays open: the update is being put in place");
+                return;
+            }
             if (selftest == null && Visible)
             {
                 Rectangle b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
@@ -396,6 +435,7 @@ namespace LarpSlop
             s["missing"] = missing;
             s["sessions"] = sessions;
             s["runningLog"] = runningLog;
+            s["update"] = updater.ToJson();
             return s;
         }
 
@@ -468,6 +508,9 @@ namespace LarpSlop
                         if (text.Length > 0) Clipboard.SetDataObject(text, true, 5, 100);
                         break;
                     case "export": ExportLog(Str(m, "id"), Str(m, "hide") != "False"); break;
+                    case "updateCheck": updater.Check(true); break;
+                    // (from its dialog's yes)
+                    case "updateApply": UpdateNow(); break;
                 }
             }
             catch (Exception e)
@@ -491,6 +534,7 @@ namespace LarpSlop
             int t5, p5 = HostSelfTest(failures, out t5); add(p5, t5);
             int t6, p6 = SessionStats.SelfTest(failures, out t6); add(p6, t6);
             int t7, p7 = Compat.SelfTest(failures, out t7); add(p7, t7);      // the PC check's rules on made-up PCs
+            int t8, p8 = Updates.SelfTest(failures, out t8); add(p8, t8);      // versions, the releases page, signatures, a folder updated
             string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 600 };
             t.Tick += delegate
@@ -540,6 +584,12 @@ namespace LarpSlop
             {
                 case "perfPanel": store.Set("perf_panel", value is bool && (bool)value); break;
                 case "extra": store.Set("extra", (Convert.ToString(value) ?? "").Replace("\r", "")); break;
+                case "autoUpdate":
+                    store.Set("auto_update", value is bool && (bool)value);
+                    store.Save();
+                    Push();
+                    updater.AutoChanged();       // (turned on: a check, when none has been made)
+                    return;
                 case "lastTab":
                     // (remembered for the next start of the launcher; the page needs no new state for it)
                     string t = Convert.ToString(value);
@@ -598,6 +648,15 @@ namespace LarpSlop
         void Open(string what)
         {
             if (what == "vcredist") { try { Process.Start(VcRedistUrl); } catch (Exception) { } return; }
+            // a release's page on GitHub (its notes): the address made by the updater, never one from the page
+            if (what == "release" || what == "notes")
+            {
+                string page = updater.PageToOpen(what);
+                if (page == null) return;
+                LauncherLog.Write("update: opening " + page + " in the browser");
+                try { Process.Start(page); } catch (Exception) { }
+                return;
+            }
             string path = what == "cache" ? CacheDir() : what == "logs" ? Places.Logs : what == "export" ? lastExport : lastLog;
             if (string.IsNullOrEmpty(path)) return;
             try
@@ -717,6 +776,7 @@ namespace LarpSlop
         void Play()
         {
             if (busy != null) { LauncherLog.Write("Play: refused, " + Str(busy, "stage") + " is on"); return; }
+            if (updater.Applying) { LauncherLog.Write("Play: refused, the update is being put in place"); return; }
             lastSession = null;
             if (release == null) { Refuse("norelease", "larp.exe is not beside this launcher", null); return; }
             missing = release.Missing();
@@ -760,6 +820,14 @@ namespace LarpSlop
             });
             worker.IsBackground = true;
             worker.Start();
+        }
+
+        // "Restart and update": the downloaded update put in place and the new launcher started, this one closed. Not
+        // while the game runs or a job is on (larp.exe's files cannot be replaced while it runs).
+        void UpdateNow()
+        {
+            if (busy != null || gameRun != null) { LauncherLog.Write("update: not put in place now, " + (busy != null ? Str(busy, "stage") : "the game") + " is on"); return; }
+            updater.Apply(delegate { LauncherLog.Write("the launcher closes for its update"); Close(); });
         }
 
         // On Play's thread: the saves placed, the session's log begun, larp.exe started and followed to its end, and

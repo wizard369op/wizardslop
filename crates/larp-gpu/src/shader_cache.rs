@@ -79,7 +79,11 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::host_rdna_float().to_le_bytes());
         // And how heap indices are made into handles on an RX 6000 host (`LARP_HEAP_FIRST_LANE`,
         // `LARP_HEAP_NONUNIFORM`; neither on every other host): host facts too.
-        hash.update(&[u8::from(larp_shader::emit::heap_first_lane()), larp_shader::emit::heap_nonuniform()]);
+        hash.update(&[u8::from(larp_shader::emit::heap_first_lane())]);
+        hash.update(larp_shader::emit::heap_nonuniform().describe().as_bytes());
+        // And whether a buffer's size is read through a handle of its own (`LARP_SIZE_HANDLE`;
+        // on an RX 9000 host): a host fact too.
+        hash.update(&[u8::from(larp_shader::emit::size_handle())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

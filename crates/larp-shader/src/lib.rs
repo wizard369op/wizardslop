@@ -98,4 +98,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_RDNA_FLOAT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SIZE_HANDLE",
 ];

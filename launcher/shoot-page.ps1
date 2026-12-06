@@ -21,6 +21,8 @@ $all = @(
     'pc-fixable-two', 'pc-rechecking', 'pc-files', 'pc-rdna2', 'pc-rdna4',
     'settings', 'settings-earlier', 'settings-display', 'settings-controls', 'settings-controls-keys', 'settings-caches',
     'settings-caches-running', 'settings-advanced', 'settings-advanced-note', 'settings-about',
+    'update-ready', 'update-dialog', 'update-running', 'update-out', 'updated', 'settings-about-ready', 'settings-about-downloading',
+    'settings-about-error', 'settings-about-out', 'settings-about-source', 'settings-about-off',
     'log', 'log-crash', 'log-filtered', 'log-following', 'log-compiling', 'log-empty',
     'export', 'export-wait', 'export-done', 'export-failed', 'clear', 'clear-pipelines', 'stop'
 )

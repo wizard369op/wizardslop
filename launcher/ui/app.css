@@ -142,6 +142,32 @@ button, input, textarea, select { font: inherit; color: inherit; }
   transition: opacity 0.12s, transform 0.12s;
 }
 .ib:hover .tip, .ib:focus-visible .tip { opacity: 1; transform: none; }
+
+/* the update pill, left of the bar's tools (app.js updPill): an update ready, one out that is not installed here, or
+   the version just put in place. The mark's peach to pink in its dot: news of LARPSLOP itself, not a status. */
+.upd-slot { display: flex; align-items: center; margin-right: 8px; }
+.upd-slot:empty { display: none; }
+.upd {
+  position: relative;
+  height: 34px; padding: 0 14px 0 12px;
+  display: inline-flex; align-items: center; gap: 8px;
+  border-radius: 999px; border: 1px solid var(--line-2);
+  background: rgba(246, 241, 232, 0.09); color: var(--text);
+  font-size: 13.5px; font-weight: 600; white-space: nowrap;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  transition: background 0.15s, border-color 0.15s;
+}
+button.upd:hover { background: rgba(246, 241, 232, 0.15); border-color: rgba(255, 255, 255, 0.26); }
+.upd .v { margin-left: -3px; font-weight: 500; color: var(--text-2); }
+.upd .t .v { margin: 0; }                /* (inside a line of text: its spaces, no flex gap) */
+.upd .ic { width: 15px; height: 15px; color: var(--text-2); }
+.upd .sep { margin: 0 1px; }
+.upd .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: linear-gradient(135deg, #ffc58f, #ff5c9a); box-shadow: 0 0 0 3px rgba(255, 92, 154, 0.18); }
+.upd.is-busy, .upd[aria-disabled="true"] { cursor: default; color: var(--text-2); }
+.upd[aria-disabled="true"] .dot { opacity: 0.5; }
+.upd .tip { top: 42px; right: 0; }
+.upd:hover .tip, .upd:focus-visible .tip { opacity: 1; transform: none; }
 .btn .tip, .play .tip { top: auto; right: auto; bottom: calc(100% + 10px); left: 50%; transform: translate(-50%, 3px); }
 .btn .tip::after, .play .tip::after {
   content: ""; position: absolute; left: 50%; top: 100%;
@@ -787,6 +813,8 @@ kbd {
 .dlg-path { margin: 0; padding: 10px 12px; border-radius: 9px; background: rgba(0, 0, 0, 0.3); border: 1px solid var(--line); }
 .dlg-path .path { margin: 0; font-size: 13px; color: var(--text); }
 .dlg-note { margin: 10px 0 0; font-size: 14px; color: var(--text-2); }
+/* a quiet button in a dialog's text: its words in line with the text (the 12px padding and the 1px border) */
+.dlg-link { margin: 6px 0 0 -13px; }
 
 /* ---------------------------------------------------------------- stills, motion, small windows */
 

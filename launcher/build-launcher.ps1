@@ -4,6 +4,9 @@
 #   .\launcher\build-launcher.ps1              ->  <target>\launcher\larpslop.exe
 #   .\launcher\build-launcher.ps1 -SelfTest    and then: the window's page made in a window that is never shown, checked
 #                                              that it answers (needs the WebView2 runtime; starts no game, no larp.exe)
+#   .\launcher\build-launcher.ps1 -UpdateTest  ->  <target>\launcher-updatetest\larpslop.exe: a test build whose updater
+#                                              reads its releases from LARPSLOP_TEST_FEED (a local http folder) and takes
+#                                              LARPSLOP_TEST_KEY's signatures (src\Update.cs). Never a release's build.
 #
 # <target> is $env:CARGO_TARGET_DIR when it is set, else the repository's target folder, so a launcher built from the
 # source sits beside <target>\release\larp.exe. The version is the first line of launcher\VERSION.
@@ -12,12 +15,12 @@
 # Fonts: the page is set in Windows' own Segoe UI Variable (Display for the large type, Text for the rest) and
 # Cascadia Mono. A font of your own (an OFL .woff2 and its OFL.txt) goes in launcher\ui\fonts with a fonts.css
 # that names it as url('<file>.woff2'), and it is built into the program.
-param([switch]$SelfTest, [string]$Version)
+param([switch]$SelfTest, [string]$Version, [switch]$UpdateTest)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $repo = Split-Path $here
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
-$out = Join-Path $target 'launcher'
+$out = Join-Path $target $(if ($UpdateTest) { 'launcher-updatetest' } else { 'launcher' })
 $obj = Join-Path $out 'obj'
 New-Item -ItemType Directory -Force $obj | Out-Null
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -26,6 +29,8 @@ if (-not $Version) {
     $file = Join-Path $here 'VERSION'
     $Version = if (Test-Path $file) { (Get-Content $file -TotalCount 1).Trim() } else { '0.0' }
 }
+# (the updater compares versions as numbers: 1.2 or 1.2.3)
+if ($Version -notmatch '^\d{1,6}\.\d{1,6}(\.\d{1,6})?$') { throw "The version '$Version' is not 1.2 or 1.2.3." }
 $utf8 = New-Object System.Text.UTF8Encoding $false
 
 # ---- 1. The page: one file, app.css and app.js inlined, the preview parts left out, a strict content policy ----
@@ -52,8 +57,12 @@ $html = $html.Replace('<script src="app.js"></script>', "<script>`n$js`n</script
 if ($html.Contains('src="preview.js"') -or $html.Contains('fonts.googleapis')) { throw 'The page still loads a preview part.' }
 [IO.File]::WriteAllText((Join-Path $obj 'page.html'), $html, $utf8)
 
-# ---- 2. The version, from launcher\VERSION ----
+# ---- 2. The version, from launcher\VERSION: in the program, and in its file's version (Windows' Properties show it;
+#      the updater reads it from a release's larpslop.exe before it takes the release) ----
+$four = (@($Version.Split('.')) + @('0', '0', '0'))[0..3] -join '.'
 [IO.File]::WriteAllText((Join-Path $obj 'Version.cs'),
+    "[assembly: System.Reflection.AssemblyInformationalVersion(""$Version"")]`n" +
+    "[assembly: System.Reflection.AssemblyFileVersion(""$four"")]`n" +
     "namespace LarpSlop { static class Build { public const string Version = ""$Version""; } }`n", $utf8)
 
 # ---- 3. The icon: the mark (app.js MARK: a square with rounded corners, its top filled peach to pink and dripping)
@@ -120,11 +129,14 @@ $sources = @(Get-ChildItem (Join-Path $here 'src') -Filter *.cs | ForEach-Object
 $args_ = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/debug-', '/utf8output', '/warn:4',
     "/out:$exe", "/win32icon:$(Join-Path $obj 'LarpSlop.ico')", "/win32manifest:$(Join-Path $here 'app.manifest')",
     "/resource:$(Join-Path $obj 'page.html'),LarpSlop.page.html",
-    '/r:System.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
-    '/r:System.Management.dll', '/r:System.Xml.dll', '/r:System.IO.Compression.dll') + $sources
+    '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
+    '/r:System.Management.dll', '/r:System.Xml.dll', '/r:System.IO.Compression.dll')
+if ($UpdateTest) { $args_ += '/define:UPDATETEST' }
+$args_ += $sources
 & $csc @args_
 if ($LASTEXITCODE -ne 0) { throw "csc ended with code $LASTEXITCODE" }
 Write-Host ("Built {0} ({1:N0} KB), LARPSLOP {2}" -f $exe, ((Get-Item $exe).Length / 1KB), $Version)
+if ($UpdateTest) { Write-Host 'This is an update TEST build: its updater takes LARPSLOP_TEST_FEED and LARPSLOP_TEST_KEY. Never ship it.' }
 
 # ---- 5. The self-test ----
 if ($SelfTest) {

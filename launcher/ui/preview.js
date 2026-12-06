@@ -202,7 +202,7 @@
   ];
 
   var state = {
-    version: '0.1',
+    version: '0.2.0',
     firstStart: false,
     release: true,
     missing: [],
@@ -219,7 +219,19 @@
     setupError: '',
     sessions: sessions,
     runningLog: null,
+    update: { auto: true, cant: null, stage: 'newest', checking: false, applying: false, version: null, got: 0, of: 0, checked: ago(40),
+              error: '', unsigned: null, updatedFrom: null },
   };
+  // the updater (Update.cs): #update-ready (the pill), #update-dialog, #update-running, #update-out (a folder it can't
+  // write in), #updated (just put in place), #settings-about-<ready|downloading|error|out|source|off>
+  var U = state.update;
+  if (/^(update-(ready|dialog|running)|settings-about-ready)$/.test(hash)) { U.stage = 'ready'; U.version = '0.2.1'; }
+  if (hash === 'update-out' || hash === 'settings-about-out') { U.stage = 'available'; U.version = '0.2.1'; U.cant = 'readonly'; }
+  if (hash === 'updated') U.updatedFrom = '0.1.1';
+  if (hash === 'settings-about-downloading') { U.stage = 'downloading'; U.version = '0.2.1'; U.got = 6.1e6; U.of = 15.3e6; }
+  if (hash === 'settings-about-error') { U.stage = 'error'; U.error = 'no connection to GitHub'; }
+  if (hash === 'settings-about-source') { U.cant = 'source'; U.stage = 'idle'; U.checked = null; }
+  if (hash === 'settings-about-off') { U.auto = false; U.stage = 'idle'; U.checked = null; }
 
   // ---- the states ----
   var drawerOf = {}, drawerOpts = {};
@@ -324,7 +336,7 @@
     state.busy.since = ago(110);
     state.busy.compile = { made: 9800, of: 23512, held: false, began: ago(108), at: ago(0.4), rate: 89.1 };
   }
-  if (hash === 'running' || hash === 'log-following' || hash === 'settings-caches-running' || hash === 'stop') {
+  if (hash === 'running' || hash === 'log-following' || hash === 'settings-caches-running' || hash === 'stop' || hash === 'update-running') {
     state.busy = live(42 * 60, false);
     state.busy.stage = 'running';
     state.busy.since = ago(42 * 60 - 31);
@@ -446,6 +458,8 @@
         if (hash === 'clear' || hash === 'clear-shaders') setTimeout(function () { SB.confirm('clearShaders'); }, 60);
         if (hash === 'clear-pipelines') setTimeout(function () { SB.confirm('clearPipelines'); }, 60);
         if (hash === 'stop') setTimeout(function () { SB.confirm('stopGame'); }, 60);
+        // (after the pill's first 600 ms, when app.js takes no click on it)
+        if (hash === 'update-dialog') setTimeout(function () { document.querySelector('#upd [data-act="update"]').click(); }, 700);
         if (hash === 'export' || hash === 'export-failed') setTimeout(function () { SB.exportLog(sessions[1].id); }, 60);
         if (hash === 'export-failed') setTimeout(function () { document.getElementById('dlg-yes').click(); }, 120);
         if (hash === 'export-wait') setTimeout(function () { SB.receive({ type: 'exporting' }); }, 60);
@@ -478,7 +492,27 @@
         state.compat = JSON.parse(JSON.stringify(was)); state.compat.state = 'checking'; push();
         setTimeout(function () { state.compat = was.verdict ? was : PCS.tested; push(); }, 1800);
         break;
-      case 'set': if (msg.key !== 'lastTab') { state.settings[msg.key] = msg.value; push(); } break;
+      case 'set':
+        if (msg.key === 'autoUpdate') { U.auto = !!msg.value; push(); break; }
+        if (msg.key !== 'lastTab') { state.settings[msg.key] = msg.value; push(); }
+        break;
+      // the updater, pretended: a check that finds 0.2.1 and downloads it; Restart and update puts it in place
+      case 'updateCheck':
+        if (U.stage === 'checking' || U.stage === 'downloading') break;
+        U.stage = 'checking'; U.error = ''; push();
+        setTimeout(function () {
+          U.stage = 'downloading'; U.version = '0.2.1'; U.got = 0; U.of = 15.3e6; push();
+          var t = setInterval(function () {
+            U.got = Math.min(U.of, U.got + 2.4e6);
+            if (U.got >= U.of) { clearInterval(t); U.stage = 'ready'; U.checked = new Date().toISOString(); }
+            push();
+          }, 250);
+        }, 900);
+        break;
+      case 'updateApply':
+        U.applying = true; push();
+        setTimeout(function () { U.applying = false; U.updatedFrom = state.version; state.version = U.version; U.stage = 'newest'; U.version = null; push(); }, 1500);
+        break;
       case 'play': play(); break;
       case 'stopGame':
         state.busy = null;

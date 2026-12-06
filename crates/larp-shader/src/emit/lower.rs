@@ -2020,6 +2020,33 @@ fn host_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// See [`set_host_rdna4`].
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host is an AMD RDNA 4 card (RX 9000, device ids 0x75xx).
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a buffer view the program measures (`getDimensions`) is measured through a handle
+/// of its own, marked non-uniform, rather than the handle its loads read through: on an RX 9000
+/// host ([`set_host_rdna4`]), off elsewhere; `LARP_SIZE_HANDLE=0|1` overrides.
+///
+/// Why: AMD's compiler for RDNA 4 (amdxc64, RX 9060 XT, 9070, 9070 XT) dereferences a null
+/// pointer making a pipeline (`0xC0000005`, the run ends before the menu) when a buffer's size
+/// query shares a uniform heap handle with the buffer's loads; with a handle of its own the two
+/// are not merged. From gamingwithhomie/larp d5656ef (GPL-3.0), a port of DexNom's PR 62 to
+/// VIctory.
+pub fn size_handle() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_SIZE_HANDLE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]),
 /// in the programs [`heap_nonuniform`] leaves uniform: on an RX 6000 host
@@ -2045,30 +2072,72 @@ pub fn heap_first_lane() -> bool {
 
 /// Which programs make every heap handle whose index is not a constant with the non-uniform
 /// mark (`NonUniformResourceIndex`), [`super::shader::Shader::heap_handle`]: the mark is right
-/// whatever the lanes hold, and the driver then reads each lane's own descriptor. 0 none,
-/// 1 compute programs, 2 every program. None on any host unless asked
-/// (`LARP_HEAP_NONUNIFORM=0|compute|all`): a test switch.
+/// whatever the lanes hold, and the driver then reads each lane's own descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapNonuniform {
+    /// No program.
+    None,
+    /// Every compute program.
+    Compute,
+    /// Every program.
+    All,
+    /// The programs with these hashes (the first 16 hex digits of the BLAKE3 hash of the
+    /// console container, as the host's logs and `LARP_SKIP_PIPELINES` name them).
+    Programs(&'static [u64]),
+}
+
+impl HeapNonuniform {
+    /// As `LARP_HEAP_NONUNIFORM` writes it: `none`, `compute`, `all`, or the hashes.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Compute => "compute".to_owned(),
+            Self::All => "all".to_owned(),
+            Self::Programs(list) => list.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
+        }
+    }
+}
+
+/// The programs an RX 6000 host marks non-uniform unless asked otherwise ([`heap_nonuniform`]):
+/// compute 3e28ebd6128bd351. With the first-lane read it still faulted far past the view heap's
+/// end about 20 s into the opening scene for a tester of iceboerg00/larp-amd (issue 13, RX 6650
+/// XT, found by leaving pipelines out); translated with the mark instead (after the same clamp)
+/// it ran through, nothing left out, and that card's compiler made it.
+const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
+
+/// Which programs make their heap handles with the non-uniform mark ([`HeapNonuniform`]): on an
+/// RX 6000 host ([`set_host_rdna2`]) the programs of [`RDNA2_NONUNIFORM`], none elsewhere.
+/// `LARP_HEAP_NONUNIFORM=0|compute|all|<hash>,...` overrides (`0` none on any host); the other
+/// programs keep [`heap_first_lane`].
 ///
 /// Why: on RDNA 2 the first-lane read ([`heap_first_lane`]) is not enough for some compute
-/// programs: a tester of iceboerg00/larp-amd (issue 13, RX 6650 XT) narrowed a page fault far
-/// past the view heap's end to one compute program whose heap indices had the first-lane read,
-/// and the same program with the non-uniform mark instead ran without one. An RX 6800 XT
-/// faults on our build with the same compute list in flight as theirs.
+/// programs ([`RDNA2_NONUNIFORM`]).
 ///
-/// Why not by default: AMD's compiler (amdxc64, Adrenalin on an RX 7900 XTX) faults making
-/// compute program 37d9c18c015bc7f3 with the mark after the view heap's clamp (`binary.i32`
-/// UMin to the null slot, then `createHandleFromHeap` non-uniform), every time, in views and
-/// samplers alike; without the clamp, or with the first-lane read, it makes it. Whether the
-/// RX 6000 compiler does the same is not known.
-pub fn heap_nonuniform() -> u8 {
-    static ASKED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_HEAP_NONUNIFORM").ok().as_deref().map(str::trim) {
-        Some("0") => Some(0),
-        Some("compute") => Some(1),
-        Some("all") => Some(2),
-        _ => None,
+/// Why not every compute program: AMD's compiler (amdxc64, Adrenalin on an RX 7900 XTX) faults
+/// making compute program 37d9c18c015bc7f3 with the mark after the view heap's clamp
+/// (`binary.i32` UMin to the null slot, then `createHandleFromHeap` non-uniform), every time, in
+/// views and samplers alike; without the clamp, or with the first-lane read, it makes it.
+/// Whether the RX 6000 compiler does the same is not known, so `compute` and `all` are tests.
+pub fn heap_nonuniform() -> HeapNonuniform {
+    static ASKED: std::sync::OnceLock<Option<HeapNonuniform>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_NONUNIFORM").ok()?;
+        match value.trim() {
+            "0" | "none" => Some(HeapNonuniform::None),
+            "compute" => Some(HeapNonuniform::Compute),
+            "all" => Some(HeapNonuniform::All),
+            list => {
+                let hashes: Vec<u64> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|h| h.len() == 16)
+                    .filter_map(|h| u64::from_str_radix(h, 16).ok())
+                    .collect();
+                (!hashes.is_empty()).then(|| HeapNonuniform::Programs(Vec::leak(hashes)))
+            }
+        }
     });
-    asked.unwrap_or(0)
+    asked.unwrap_or(if host_rdna2() { HeapNonuniform::Programs(RDNA2_NONUNIFORM) } else { HeapNonuniform::None })
 }
 
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
@@ -8490,9 +8559,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // Measured: the entry is a view of the host's with a size.
+        // Measured: the entry is a view of the host's with a size. On an RX 9000 host a
+        // buffer's is measured through a handle of its own, non-uniform ([`size_handle`]),
+        // unless a waterfall loop reads it (each lane's own entry, non-uniform already).
         self.note_slot(&src);
-        let h = self.handle(site, &src, false, props)?;
+        let h = if image.is_none() && size_handle() && !self.x.res.waterfall.loads.contains(&site) {
+            let index = self.heap_index(site, first, false)?;
+            let index = self.listed(&src, index, false, props);
+            self.s.heap_handle(self.cur, index, false, true, props)
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);

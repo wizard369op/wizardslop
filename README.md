@@ -34,6 +34,14 @@ folder of your own copy of the game.
 - Each session's log is kept, with its frame rate and, when the game ends with
   an error, the cause larp's output names. A log can be exported as a zip,
   with your Windows user name, PC name and folders taken out if you like.
+- It keeps itself up to date (from 0.2.0 on): at each start, and every six
+  hours while it is open, it asks GitHub's API for this repository's releases,
+  downloads a newer LARPSLOP zip in the background and puts it in its folder at
+  the next start, or at once with Restart and update. Only a zip whose
+  signature matches the key built into the launcher goes in; the files the
+  player added to the folder stay. Settings, About turns it off. A launcher
+  built from the source (no larp.exe beside it) is never replaced; a folder
+  you staged yourself is, by a newer release, unless you turn it off.
 - Its saves, logs and settings live in `%LOCALAPPDATA%\larpslop`; the caches
   stay in larp's own folder unless you choose another.
 - It needs the WebView2 runtime, which Windows 11 has. Build it with
@@ -61,14 +69,26 @@ run waves of 32 and 64 lanes:
   one value for the wave before its handle is made (`LARP_HEAP_FIRST_LANE=1`,
   on there and off elsewhere), as found by the testers of
   [larp-amd](https://github.com/iceboerg00/larp-amd) (their 4.2 has it too).
-  Some RX 6000 cards still crash with it. `LARP_HEAP_NONUNIFORM=compute`
-  (or `all`) is a test: it marks those programs' heap indices non-uniform
-  instead, but AMD's compiler crashes on one compute program marked so on an
-  RX 7900 XTX. Other cards translate as before.
+  One compute program still faulted with it on an RX 6650 XT and ran with its
+  heap indices marked non-uniform instead, so on an RX 6000 card that program
+  (`3e28ebd6128bd351`) is marked so (`LARP_HEAP_NONUNIFORM`: `0`, program
+  hashes, or as a test `compute` or `all`; AMD's compiler crashes on one
+  compute program marked so on an RX 7900 XTX). Other cards translate as
+  before.
+- RX 9000 cards (RDNA4, device ids 0x75xx): AMD's compiler crashes making a
+  pipeline before the menu when a buffer's size is read through the handle its
+  loads use. There a buffer is measured through a handle of its own
+  (`LARP_SIZE_HANDLE=1`, on there and off elsewhere), from upstream larp.
 - The title's idle and lowest threads run at below normal, so they are not
   starved behind the layer's own threads (`LARP_TITLE_PRIORITIES=0` leaves the
   title's priorities as asked; `LARP_TITLE_PRIORITY_CAP=1` also makes its
   above-normal and highest threads normal).
+- Where Windows' bottom-up address randomization is off for larp (Exploit
+  protection), larp's own memory and the driver's would fill the low 4 GB,
+  where the game needs a 185 MB block in its graphics setup (it stopped there,
+  `0x80000003`, once the caches were full). larp then keeps the free part of
+  that space for the game from the start (`LARP_LOW_MEMORY`: `keep` or
+  `leave` decides it yourself).
 - `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
 - `LARP_PIPELINE_PROGRESS=1` also writes the count shown while pipelines are
   made to the log, once a second (LARPSLOP reads it).
