@@ -15,7 +15,13 @@
 #                                          (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, Kits\FidelityFX\signedbin)
 #                                          and its Kits\FidelityFX\docs\license.md, the notice they are passed on with;
 #                                          put beside larp.exe by hand
-#   LARPSLOP\shader-replace\              <repo>\target\shader-replace: larp's build writes it there whatever the
+#   LARPSLOP\SDL3.dll                      <target>\release\SDL3.dll: SDL 3.4.22, from which larp reads the pads
+#   LARPSLOP\SDL3-LICENSE.txt              (crates\larp-hle\src\modules\gameinput\sdl.rs loads it from larp.exe's
+#                                          folder; without it only XInput's pads, no DualShock 4 or DualSense): the
+#                                          SDL3.dll of SDL3-3.4.22-win32-x64.zip (github.com/libsdl-org/SDL, release
+#                                          release-3.4.22) and its LICENSE.txt, renamed, the zlib license it is passed
+#                                          on with; put beside larp.exe by hand
+#   LARPSLOP\shader-replace\             <repo>\target\shader-replace: larp's build writes it there whatever the
 #                                          target folder is; larp.exe does not run without it
 #   LARPSLOP\LICENSE, LARPSLOP\README.md   the repository's
 #   LARPSLOP\saves\                        -Saves <folder>: a save the launcher places before the first start (only
@@ -42,6 +48,8 @@ $files = @(
     @((Join-Path $release 'fsr\amd_fidelityfx_upscaler_dx12.dll'), 'fsr\amd_fidelityfx_upscaler_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
     @((Join-Path $release 'fsr\amd_fidelityfx_framegeneration_dx12.dll'), 'fsr\amd_fidelityfx_framegeneration_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
     @((Join-Path $release 'fsr\license.md'), 'fsr\license.md', 'AMD''s FidelityFX SDK, Kits\FidelityFX\docs\license.md'),
+    @((Join-Path $release 'SDL3.dll'), 'SDL3.dll', 'from SDL''s SDL3-3.4.22-win32-x64.zip'),
+    @((Join-Path $release 'SDL3-LICENSE.txt'), 'SDL3-LICENSE.txt', 'the LICENSE.txt of SDL''s SDL3-3.4.22-win32-x64.zip, renamed'),
     @((Join-Path $repo 'LICENSE'), 'LICENSE', 'the repository''s'),
     @((Join-Path $repo 'README.md'), 'README.md', 'the repository''s')
 )

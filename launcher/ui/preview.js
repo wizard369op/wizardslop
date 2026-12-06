@@ -9,8 +9,10 @@
 //   PC check pc-should pc-tested pc-cant pc-fixable pc-checking pc-unknown pc-extras (Smart App Control, two cards)
 //            pc-more (Windows 10, little free space, a small page file, no Media Feature Pack) pc-win10 (can't: too
 //            little memory) pc-fixable-two (two fixes) pc-rechecking (Check again on the pc-should PC) pc-files (larp's
-//            files missing) pc-rdna2 pc-rdna4
+//            files missing) pc-rdna2 pc-rdna4 pc-laptop (little card memory and memory: Use Series S) pc-laptop-s (the
+//            same, the game set to run as a Series S) pc-laptop-nos (the same, no FSR beside larp.exe: no Use Series S)
 //   settings settings (= settings-game) settings-earlier (the earlier launcher's saves) settings-display
+//            settings-display-s (the Series S picked) settings-display-nos (no FSR beside larp.exe: the Series S can't be picked)
 //            settings-controls settings-controls-keys settings-caches settings-caches-running settings-advanced
 //            settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
 //   log      log (the last session) log-crash log-filtered (warnings, a search) log-following (the running game's)
@@ -103,6 +105,14 @@
       gpu: NV, cpu: INTEL,
       vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
       disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
+    }),
+    // a laptop: 8 GB of card memory, 16 GB of memory
+    laptop: compat('should', {
+      gpu: gpu('ok', ['wave32'], 'NVIDIA GeForce RTX 4060 Laptop GPU', '0x10de', '0x28a0'),
+      cpu: row('cpu', 'ok', ['intel-emulated'], { name: '13th Gen Intel(R) Core(TM) i7-13700H', vendor: 'GenuineIntel', threads: 20, cores: 14, missing: [] }),
+      vram: row('vram', 'warn', ['vram-low'], { gb: 8 }),
+      ram: row('ram', 'warn', ['ram-low'], { gb: 16 }),
+      disk: row('disk', 'ok', [], { freeGb: 212.6, cacheFreeGb: 212.6, kept: false }),
     }),
     // the same PC with two cards and Smart App Control on
     extras: compat('should', {
@@ -212,7 +222,7 @@
     save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves' },
     lastSession: null,
     busy: null,
-    settings: { perfPanel: false, resolution: '', extra: '', lastTab: 'play' },
+    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
     extraNote: '',
@@ -269,6 +279,10 @@
   if (hash.indexOf('pc-') === 0) drawerOf[hash] = 'pc';
   var running = null;
   if (hash === 'settings-earlier') { state.save.earlier = true; state.save.here = false; }
+  // the game run as a Series S (Settings, Display; the PC check's low memory rows say so)
+  if (hash === 'settings-display-s' || hash === 'pc-laptop-s') state.settings.console = 'series-s';
+  // no FSR beside larp.exe (nor DLSS): the Series S can't draw, so it can't be picked
+  if (hash === 'settings-display-nos' || hash === 'pc-laptop-nos') state.settings.seriesSBlocked = 'the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)';
   // importing saves: the steps over Settings, Game
   if (hash.indexOf('import') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
   if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
@@ -298,6 +312,7 @@
   if (hash === 'cant-fixable') state.compat = PCS.fixable;
   if (hash === 'should') state.compat = PCS.should;
   if (hash === 'pc-should' || hash === 'pc-should-1024') state.compat = PCS.shouldMock;
+  if (hash === 'pc-laptop' || hash === 'pc-laptop-s' || hash === 'pc-laptop-nos') state.compat = PCS.laptop;
   if (hash === 'pc-more') {
     state.compat = JSON.parse(JSON.stringify(PCS.shouldMore));
     state.compat.rows.splice(state.compat.rows.length - 1, 0, row('commit', 'warn', ['pagefile-small'], { commitGb: 40, managed: false }));

@@ -21,9 +21,10 @@ developer or publisher.
 
 LARPSLOP is a launcher for larp (`launcher\`). Its zip on the Releases page
 holds larpslop.exe, larp.exe, the DirectX 12 runtime larp brings, AMD's
-FidelityFX runtime for FSR (`fsr\`, with AMD's license) and the replacement
-shaders. Unzip it anywhere, start larpslop.exe and choose the folder of your
-own copy of the game.
+FidelityFX runtime for FSR (`fsr\`, with AMD's license), SDL3 for
+PlayStation pads (`SDL3.dll`, with its license) and the replacement shaders.
+Unzip it anywhere, start larpslop.exe and choose the folder of your own copy
+of the game.
 
 - Play starts larp.exe with the game. The first start translates the shaders
   and compiles the pipelines for your card and driver (about 15 minutes on the
@@ -34,6 +35,15 @@ own copy of the game.
   Windows 10 1909 or newer, and 12 GB of memory or more. On Windows 10, whose
   own DirectX can't report shader model 6.6 for every card, a lower answer
   is shown as unknown, not as a card too old (larp brings a newer DirectX).
+- Settings, Display, Console runs the game as a Series S (from 0.2.5): its
+  lighter settings (1920 × 1080, less detail) and 7.6 GB of title memory in
+  place of 13.5, for laptops and cards with little memory. The PC check
+  offers it where card memory or memory is low. A Series S upscales with the
+  game's FidelityFX upscaler, which larp answers with FSR or DLSS, so it is
+  offered only where one of them is found (the zip's `fsr\` is).
+- PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
+  through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
+  without it.
 - Each session's log is kept, with its frame rate and, when the game ends with
   an error, the cause larp's output names. A log can be exported as a zip,
   with your Windows user name, PC name and folders taken out if you like.

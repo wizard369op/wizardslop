@@ -281,6 +281,10 @@
     (r.status === 'ok' || (r.reasons || []).some((x) => UNTRIED[x]) || (r.id === 'cpu' && !/7800X3D/i.test(r.name || '')));
   // the warnings that cost speed (the others may get in the game's way)
   const SLOW = { 'vram-mid': 1, 'vram-low': 1, 'ram-mid': 1, 'ram-low': 1, 'few-threads': 1 };
+  // well under the tested PC's card memory or memory: the Series S's lighter settings ask less of both (a card with
+  // 12 GB or more, or a PC with 24 GB, is not sent to them); whether the game runs as one (Settings, Display)
+  const LIGHTER = { 'vram-low': 1, 'ram-low': 1 };
+  const seriesS = (s) => !!(s && s.settings && s.settings.console === 'series-s');
 
   // ---------------------------------------------------------------- "Your PC": the parts, in words
 
@@ -464,6 +468,11 @@
         }
         lines.forEach((l) => { if (!seen[l]) { seen[l] = 1; row.lines.push(l); } });
       });
+      // short of card memory or memory: the Series S's lighter settings (Settings, Display) are one press away
+      if (!cant && (r.reasons || []).some((rs) => LIGHTER[rs])) {
+        if (seriesS(s)) row.lines.push('The game runs as a Series S, with its lighter settings.');
+        else if (!row.act && !(s.settings || {}).seriesSBlocked) row.act = ['seriesS', 'Use Series S', 'Run the game as a Series S, with its lighter settings: less detail and less memory'];
+      }
       // an AMD processor of another model: nothing to warn of, but it is not the tested one
       if (id === 'cpu' && st === 'new' && !(r.reasons || []).length) row.lines.push('It’s an AMD processor like the tested one.');
       rows.push(row);
@@ -1238,17 +1247,28 @@
       const set = s.settings || {};
       let h = srow('Performance panel', small('Shown from the start: frame rate, frame times and memory, top left. F9 shows and hides it in the game.'),
         togHTML(!!set.perfPanel, 'Performance panel', 'data-act="tog" data-set="perfPanel"', 'perfPanel'));
+      // one choice of a segmented setting: `key` the setting, `now` its value; `why`: it cannot be picked, and why
+      const radio = (key, now, v, label, full, why) => {
+        const on = now === v;
+        return '<button type="button" role="radio" data-value="' + v + '" data-key="' + key + '-' + (v || 'own') + '" aria-checked="' + on + '" tabindex="' + (on ? 0 : -1) + '"' +
+          (why ? ' aria-disabled="true" title="' + esc(why) + '"' : full ? ' title="' + full + '"' : '') + '>' + label + '</button>';
+      };
+      // (the console the game runs as: the Series X unless the Series S is picked and FSR or DLSS is here to draw it)
+      const con = set.console === 'series-s' ? 'series-s' : 'series-x';
+      const sBlocked = set.seriesSBlocked ? 'A Series S needs AMD FSR or NVIDIA DLSS, and ' + set.seriesSBlocked + '.' : '';
+      h += '<div class="srow"><div class="sk"><span class="nm" id="l-con">Console</span>' +
+        small('The Xbox the game runs as. As a Series S it takes its lighter settings: 1920 × 1080, less detail and less memory, for laptops and smaller cards.' +
+          (sBlocked ? ' ' + esc(sBlocked) : '')) + '</div>' +
+        '<div class="sv"><div class="seg sm" role="radiogroup" aria-labelledby="l-con" data-set="console">' + radio('console', con, 'series-x', 'Series X') +
+        radio('console', con, 'series-s', 'Series S', '', sBlocked) + '</div></div></div>';
       // (the sizes larp takes; none picked: the game's own, or the one set in its F10 menu)
       const size = set.resolution || '';
-      const radio = (v, label, full) => {
-        const on = size === v;
-        return '<button type="button" role="radio" data-value="' + v + '" data-key="resolution-' + (v || 'own') + '" aria-checked="' + on + '" tabindex="' + (on ? 0 : -1) + '"' +
-          (full ? ' title="' + full + '"' : '') + '>' + label + '</button>';
-      };
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-res">Resolution</span>' +
-        small('The size the game draws at. The game’s own is 3840 × 2160, or what you set in its F10 menu; a size picked here overrides it.') + '</div>' +
-        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('', 'The game’s own') + radio('2560x1440', '1440p', '2560 × 1440') +
-        radio('1920x1080', '1080p', '1920 × 1080') + radio('1664x936', '936p', '1664 × 936') + radio('1280x720', '720p', '1280 × 720') + '</div></div></div>';
+        small('The size the game draws at. The game’s own is ' + (con === 'series-s' ? '1920 × 1080 as a Series S' : '3840 × 2160') +
+          ', or what you set in its F10 menu; a size picked here overrides it.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('resolution', size, '', 'The game’s own') +
+        radio('resolution', size, '2560x1440', '1440p', '2560 × 1440') + radio('resolution', size, '1920x1080', '1080p', '1920 × 1080') +
+        radio('resolution', size, '1664x936', '936p', '1664 × 936') + radio('resolution', size, '1280x720', '720p', '1280 × 720') + '</div></div></div>';
       h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
       h += srow('Frame rate', small('Fixed.'), '<b>30 fps</b>');
       return h;
@@ -2033,6 +2053,7 @@
     // Settings
     cat: (el) => showCat(el.dataset.cat, false),
     pickCache: () => send('pickCache'),
+    seriesS: () => setting('console', 'series-s'),
     defaultCache: () => send('defaultCache'),
     shortcut: (el) => {
       const make = el.getAttribute('aria-checked') !== 'true';

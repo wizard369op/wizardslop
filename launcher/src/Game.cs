@@ -1,9 +1,10 @@
 // LARPSLOP launcher: where things are, what is remembered, and how larp.exe is started and followed.
 // Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
 //
-// The game runs as `larp.exe run "<game dir>\game_scarlett_master.exe" --execute --console series-x`, in larp.exe's
-// folder. Switches.ForRun writes its environment: the launcher's settings as larp's LARP_ switches (larp lists every
-// one in crates\larp-gpu\src\catalog.rs), then the Extra switches. Run reads both of larp's pipes to their end (a
+// The game runs as `larp.exe run "<game dir>\game_scarlett_master.exe" --execute --console series-x` (series-s when the
+// player picked the Series S: Switches.ConsoleOf), in larp.exe's folder. Switches.ForRun writes its environment: the
+// launcher's settings as larp's LARP_ switches (larp lists every one in crates\larp-gpu\src\catalog.rs), then the Extra
+// switches. Run reads both of larp's pipes to their end (a
 // reader that stops would stall the title) and follows a larp.exe that starts itself again: the title can restart
 // itself, and larp then starts a new larp.exe that inherits the pipes and ends the old one with code 0
 // (crates\larp-hle\src\modules\lifecycle.rs, relaunch).
@@ -336,6 +337,60 @@ namespace LarpSlop
         // settings.rs, the resolution setting); the launcher sets it only for one of these.
         public static readonly string[] Resolutions = { "2560x1440", "1920x1080", "1664x936", "1280x720" };
 
+        // The console the title runs as (larp.exe run --console, apps\larp\src\main.rs): the Series X unless the player
+        // picked the Series S (the store's "console"). The title gives a Series S its lighter settings (a 1920x1080
+        // output, its own FidelityFX upscaler), and larp gives it 7.6 GB of title memory in place of 13.5
+        // (crates\larp-gpu\src\console.rs). Not part of the shader cache's key.
+        public const string SeriesX = "series-x", SeriesS = "series-s";
+        public static string ConsoleOf(Store store) { return store.Text("console", "") == SeriesS ? SeriesS : SeriesX; }
+
+        // Whether a Series S can draw here: null when it can, else why not (said on the page and in the log). The title
+        // gives a Series S its own FidelityFX upscaler, which larp answers with the upscaler LARP_UPSCALER asks for, by
+        // default DLSS where it is ready, else FSR (crates\larp-gpu\src\dlss.rs, upscaler). With neither the console's
+        // own FidelityFX runs, whose compute shaders have no PC form: the world draws black. FSR: AMD's loader in the
+        // folder LARP_FSR_PATH names, else in the first of fsr\ beside larp.exe (LARPSLOP ships it there), larp.exe's
+        // folder and the game's (crates\larp-gpu\src\ffx.rs, loader_path). DLSS: the model beside larp.exe, or in the
+        // folder LARP_DLSS_PATH names, else in dlss\ beside larp.exe or the game's folder (dlss.rs), and an NVIDIA RTX
+        // card. The Extra switches' LARP_UPSCALER, LARP_FSR_PATH and LARP_DLSS_PATH count, then the launcher's own
+        // folders (Kept; its other LARP_ switches are left out of the run). `larpDir`, `gameDir`: null when not known.
+        public const string FsrLoader = "amd_fidelityfx_loader_dx12.dll", DlssModel = "nvngx_dlss.dll";
+        public static string SeriesSBlocked(string extra, Func<string, string> environment, Func<string, bool> exists,
+                                            string larpDir, string gameDir, bool rtx)
+        {
+            Dictionary<string, string> sw = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) sw[p.Key] = p.Value;
+            Func<string, string> named = delegate (string name)
+            {
+                string v;
+                if (!sw.TryGetValue(name, out v)) v = environment(name);
+                v = (v ?? "").Trim().TrimEnd('\\', '/');
+                return v.Length > 0 ? v : null;
+            };
+            Func<string, string[], bool> holds = delegate (string file, string[] folders)
+            {
+                foreach (string f in folders) if (f != null && exists(Path.Combine(f, file))) return true;
+                return false;
+            };
+            string fsrAt = named("LARP_FSR_PATH"), dlssAt = named("LARP_DLSS_PATH");
+            bool fsr = fsrAt != null ? exists(Path.Combine(fsrAt, FsrLoader))
+                     : holds(FsrLoader, new string[] { larpDir != null ? Path.Combine(larpDir, "fsr") : null, larpDir, gameDir });
+            bool dlss = rtx && (holds(DlssModel, new string[] { larpDir }) || (dlssAt != null ? exists(Path.Combine(dlssAt, DlssModel))
+                     : holds(DlssModel, new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })));
+            string asked;
+            if (!sw.TryGetValue("LARP_UPSCALER", out asked)) asked = "";
+            asked = asked.Trim().ToLowerInvariant();
+            string noFsr = fsrAt != null ? "no " + FsrLoader + " in the folder LARP_FSR_PATH names (" + fsrAt + ")"
+                         : "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
+            string noDlss = rtx ? "no DLSS model (" + DlssModel + ") was found" : "DLSS needs an NVIDIA RTX card";
+            if (asked == "off") return "the Extra switches turn the upscaler off (LARP_UPSCALER=off)";
+            if (asked == "dlss") return dlss ? null : "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and " + noDlss;
+            if (asked == "fsr") return fsr ? null : "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and " + noFsr;
+            return fsr || dlss ? null : noFsr;
+        }
+
+        // An NVIDIA RTX card (DLSS runs on RTX cards only): the PC check's first card, by its vendor and name.
+        public static bool Rtx(uint vendor, string name) { return vendor == 0x10de && (name ?? "").IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0; }
+
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
         public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_HEAP_FIRST_LANE", "LARP_HEAP_NONUNIFORM", "LARP_LOOP_LIMIT_KEEP",
@@ -479,6 +534,56 @@ namespace LarpSlop
             run = ForRun(s, knows, @"D:\caches", null, null);
             check("run, defaults", !run.ContainsKey("LARP_PIPELINE_PROGRESS") && !run.ContainsKey("LARP_PERF_OVERLAY") && !run.ContainsKey("LARP_RESOLUTION") &&
                   Get(run, "LARP_CACHE_DIR") == @"D:\caches", Json.Write(run));
+
+            // the console: the Series X unless the store says the Series S
+            Store c = new Store();
+            check("console: none set", ConsoleOf(c) == "series-x", ConsoleOf(c));
+            c.Set("console", "series-s");
+            check("console: Series S", ConsoleOf(c) == "series-s", ConsoleOf(c));
+            c.Set("console", "series-z");
+            check("console: anything else", ConsoleOf(c) == "series-x", ConsoleOf(c));
+
+            // a Series S only where FSR or DLSS answers its upscaler (made-up files and environment)
+            List<string> files = new List<string>();
+            Dictionary<string, string> envs = new Dictionary<string, string>();
+            Func<string, string> envOf = delegate (string n) { string v; return envs.TryGetValue(n, out v) ? v : null; };
+            Func<string, bool> has = delegate (string f) { return files.Contains(f.ToLowerInvariant()); };
+            Func<string, bool, string> blocked = delegate (string extra, bool rtx)
+            {
+                return SeriesSBlocked(extra, envOf, has, @"C:\ls", @"D:\game", rtx);
+            };
+            string b = blocked("", false);
+            check("series s: nothing found", b == "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
+            files.Add(@"c:\ls\fsr\amd_fidelityfx_loader_dx12.dll");
+            check("series s: fsr\\ beside larp.exe", blocked("", false) == null, blocked("", false));
+            check("series s: upscaler off", blocked("LARP_UPSCALER=off", false) == "the Extra switches turn the upscaler off (LARP_UPSCALER=off)", blocked("LARP_UPSCALER=off", false));
+            b = blocked("LARP_UPSCALER=dlss", false);
+            check("series s: DLSS asked, no RTX", b == "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and DLSS needs an NVIDIA RTX card", b);
+            check("series s: FSR asked", blocked("larp_upscaler = FSR", false) == null, blocked("larp_upscaler = FSR", false));
+            b = blocked("LARP_FSR_PATH=E:\\ffx\\", false);
+            check("series s: LARP_FSR_PATH elsewhere", b == @"no amd_fidelityfx_loader_dx12.dll in the folder LARP_FSR_PATH names (E:\ffx)", b);
+            envs["LARP_FSR_PATH"] = @"E:\ffx";
+            check("series s: LARP_FSR_PATH from the environment", blocked("", false) != null, blocked("", false));
+            files.Add(@"e:\ffx\amd_fidelityfx_loader_dx12.dll");
+            check("series s: LARP_FSR_PATH holds it", blocked("", false) == null, blocked("", false));
+            envs.Clear(); files.Clear();
+            files.Add(@"d:\game\amd_fidelityfx_loader_dx12.dll");
+            check("series s: FSR in the game's folder", blocked("", false) == null, blocked("", false));
+            files.Clear();
+            files.Add(@"c:\ls\dlss\nvngx_dlss.dll");
+            b = blocked("", false);
+            check("series s: DLSS model, not RTX", b != null, b);
+            check("series s: DLSS model, RTX", blocked("", true) == null, blocked("", true));
+            check("series s: DLSS asked, RTX", blocked("LARP_UPSCALER=dlss", true) == null, blocked("LARP_UPSCALER=dlss", true));
+            b = blocked("LARP_UPSCALER=fsr", true);
+            check("series s: FSR asked, only DLSS", b == "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
+            files.Clear();
+            b = blocked("LARP_UPSCALER=dlss", true);
+            check("series s: DLSS asked, no model", b == "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and no DLSS model (nvngx_dlss.dll) was found", b);
+            files.Add(@"d:\game\nvngx_dlss.dll");
+            check("series s: DLSS model in the game's folder", blocked("", true) == null, blocked("", true));
+            check("series s: no larp folder", SeriesSBlocked("", envOf, has, null, null, true) != null, null);
+            check("rtx", Rtx(0x10de, "NVIDIA GeForce RTX 4060 Laptop GPU") && !Rtx(0x10de, "NVIDIA GeForce GTX 1660") && !Rtx(0x1002, "AMD Radeon RX 7900 XTX"), null);
 
             // what Run.Info keeps of the launcher's own environment
             ProcessStartInfo i = new ProcessStartInfo("x.exe");

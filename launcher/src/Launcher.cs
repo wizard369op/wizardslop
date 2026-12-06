@@ -429,6 +429,9 @@ namespace LarpSlop
             Dictionary<string, object> set = new Dictionary<string, object>();
             set["perfPanel"] = store.Flag("perf_panel", false);
             set["resolution"] = store.Text("resolution", "");
+            string seriesSBlocked = SeriesSBlocked();
+            set["console"] = Switches.ConsoleOf(store) == Switches.SeriesS && seriesSBlocked == null ? Switches.SeriesS : Switches.SeriesX;
+            set["seriesSBlocked"] = seriesSBlocked;
             set["extra"] = store.Text("extra", "");
             set["lastTab"] = store.Text("last_tab", "play");
             s["settings"] = set;
@@ -600,6 +603,10 @@ namespace LarpSlop
                     string size = Convert.ToString(value, CultureInfo.InvariantCulture);
                     store.Set("resolution", Array.IndexOf(Switches.Resolutions, size) >= 0 ? size : null);
                     break;
+                case "console":
+                    // (the Series S, or nothing: the Series X)
+                    store.Set("console", Convert.ToString(value, CultureInfo.InvariantCulture) == Switches.SeriesS ? Switches.SeriesS : null);
+                    break;
                 case "extra": store.Set("extra", (Convert.ToString(value) ?? "").Replace("\r", "")); break;
                 case "autoUpdate":
                     store.Set("auto_update", value is bool && (bool)value);
@@ -747,6 +754,16 @@ namespace LarpSlop
             pcCheck = Compat.ToJson(pcFacts, Compat.Judge(pcFacts, release != null, missing));
         }
 
+        // Why a Series S cannot draw here (Switches.SeriesSBlocked), or null: the Extra switches, larp.exe's and the
+        // game's folders, and the card the PC check found (an NVIDIA RTX card for DLSS; not known while the first check runs).
+        string SeriesSBlocked()
+        {
+            Compat.Facts f = pcFacts;
+            bool rtx = f != null && f.Gpu != null && Switches.Rtx(f.Gpu.Vendor, f.Gpu.Name);
+            return Switches.SeriesSBlocked(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists,
+                                           release != null ? release.Root : null, game != null ? game.Dir : null, rtx);
+        }
+
         // state.compat: {state: "checking" | "done", at, verdict, untested[], rows[], facts{}, reference{}}; while the
         // first check runs at, verdict and facts are null and the lists empty; while a later one runs, the last one's
         // with state "checking".
@@ -812,6 +829,12 @@ namespace LarpSlop
             bool lookEarlier = !store.Flag("saves_looked", false);
             List<string> refused = new List<string>(), warned = new List<string>();
             Dictionary<string, string> env = Switches.ForRun(store, knows, store.Text("cache_dir", "").Length > 0 ? cache : null, refused, warned);
+            string console = Switches.ConsoleOf(store), seriesSBlocked = SeriesSBlocked();
+            if (console == Switches.SeriesS && seriesSBlocked != null)
+            {
+                LauncherLog.Write("Play: the Series S is picked but cannot draw here (" + seriesSBlocked + "), the game runs as a Series X");
+                console = Switches.SeriesX;
+            }
             bool first = !Kept(cache, Partial());
             bool saysInput;
             if (!knows.TryGetValue(EngineLines.InputText, out saysInput)) saysInput = false;
@@ -821,12 +844,12 @@ namespace LarpSlop
             Dictionary<string, object> starting = busy;
             gameRun = new Run();
             Run run = gameRun;
-            LauncherLog.Write("Play: larp.exe with the game" + (first ? ", no pipelines kept yet (the first start compiles them)" : "") +
+            LauncherLog.Write("Play: larp.exe with the game, --console " + console + (first ? ", no pipelines kept yet (the first start compiles them)" : "") +
                               (saysInput ? "" : "; this larp.exe does not say when the title gets its input, the window steps aside after 2.5 s"));
             Push();
             Thread worker = new Thread(delegate ()
             {
-                try { StartGame(run, g, env, refused, warned, lookEarlier, saysInput, starting); }
+                try { StartGame(run, g, console, env, refused, warned, lookEarlier, saysInput, starting); }
                 catch (Exception e)
                 {
                     LauncherLog.Write("Play failed: " + e);
@@ -854,8 +877,8 @@ namespace LarpSlop
 
         // On Play's thread: the saves placed, the session's log begun, larp.exe started and followed to its end, and
         // the window brought back.
-        void StartGame(Run run, GameInfo g, Dictionary<string, string> env, List<string> refused, List<string> warned, bool lookEarlier, bool saysInput,
-                       Dictionary<string, object> starting)
+        void StartGame(Run run, GameInfo g, string console, Dictionary<string, string> env, List<string> refused, List<string> warned, bool lookEarlier,
+                       bool saysInput, Dictionary<string, object> starting)
         {
             string placed = PlaceSaves(lookEarlier);
             Directory.CreateDirectory(Places.Logs);
@@ -867,7 +890,7 @@ namespace LarpSlop
             List<string> parts = new List<string>();
             foreach (KeyValuePair<string, string> p in env) if (p.Key != "LARP_DATA_DIR" && p.Key != "LARP_CACHE_DIR") parts.Add(p.Key + "=" + p.Value);
             parts.Sort(StringComparer.Ordinal);
-            File.WriteAllText(log, "# LARPSLOP launcher " + Build.Version + "; switches: " + string.Join(" ", parts.ToArray()) +
+            File.WriteAllText(log, "# LARPSLOP launcher " + Build.Version + "; console " + console + "; switches: " + string.Join(" ", parts.ToArray()) +
                 (refused.Count > 0 ? "; not passed on: " + string.Join("; ", refused.ToArray()) : "") +
                 (warned.Count > 0 ? "; changing the shader cache: " + string.Join(", ", warned.ToArray()) : "") + Environment.NewLine +
                 (placed != null ? "# LARPSLOP: " + placed + Environment.NewLine : ""), new UTF8Encoding(false));
@@ -883,7 +906,7 @@ namespace LarpSlop
             // Progress (the stage on show); both pipes call this, so one line at a time
             SessionStats stats = new SessionStats(Redact.Who.Here(g.Dir));
             object one = new object();
-            int code = run.Wait(Run.Info(release.Larp, release.Root, "run \"" + g.Exe + "\" --execute --console series-x", env), log, true,
+            int code = run.Wait(Run.Info(release.Larp, release.Root, "run \"" + g.Exe + "\" --execute --console " + console, env), log, true,
                 delegate (string line) { lock (one) { stats.Line(line); progress.Line(line); } });
             progress.End();
             bool stopped = run.Stopped;
