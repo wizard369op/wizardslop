@@ -652,10 +652,16 @@ impl Shader {
     ) -> V {
         // On an RX 6000 host (`super::lower::heap_nonuniform`, `heap_first_lane`): an index
         // that is not a constant is marked non-uniform in the programs named for it, and read
-        // as one value for the wave first in the others, ahead of the clamps below, so that
-        // the driver makes the handle from a scalar (not in a compute program lowered in lane
-        // pairs, which takes no added wave operation in a lane branch).
+        // as one value for the wave first in the others' pixel programs, ahead of the clamps
+        // below, so that the driver makes the handle from a scalar (`all`: in every program,
+        // but not in a compute program lowered in lane pairs, which takes no added wave
+        // operation in a lane branch).
         let compute = self.threads.is_some() && self.mesh.is_none();
+        let first_lane = match super::lower::heap_first_lane() {
+            super::lower::HeapFirstLane::Off => false,
+            super::lower::HeapFirstLane::Pixel => self.pixel,
+            super::lower::HeapFirstLane::All => !super::lower::in_lane_pairs(),
+        };
         let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
             (index, nonuniform)
         } else if match super::lower::heap_nonuniform() {
@@ -665,7 +671,7 @@ impl Shader {
             super::lower::HeapNonuniform::Programs(list) => list.contains(&super::by_hash::current_hash()),
         } {
             (index, true)
-        } else if super::lower::heap_first_lane() && !super::lower::in_lane_pairs() {
+        } else if first_lane {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
             (self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]), false)

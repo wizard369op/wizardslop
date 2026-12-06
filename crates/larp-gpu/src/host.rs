@@ -1517,9 +1517,9 @@ fn create() -> windows::core::Result<Host> {
                     rdna2,
                     rdna4,
                     size_handle = larp_shader::emit::size_handle(),
-                    first_lane = larp_shader::emit::heap_first_lane(),
+                    first_lane = larp_shader::emit::heap_first_lane().describe(),
                     nonuniform = larp_shader::emit::heap_nonuniform().describe(),
-                    "host device: heap indices (an RX 6000 card, known by no byte offset views: read as one value for the wave, LARP_HEAP_FIRST_LANE; marked non-uniform in the programs LARP_HEAP_NONUNIFORM names; on an RX 9000 card a buffer's size read through a handle of its own, LARP_SIZE_HANDLE)"
+                    "host device: heap indices (an RX 6000 card, known by no byte offset views: read as one value for the wave in pixel programs, LARP_HEAP_FIRST_LANE; marked non-uniform in the programs LARP_HEAP_NONUNIFORM names; on an RX 9000 card a buffer's size read through a handle of its own, LARP_SIZE_HANDLE)"
                 );
             }
         }

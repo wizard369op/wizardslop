@@ -123,7 +123,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    HeapNonuniform, heap_first_lane, heap_nonuniform, host_uses_wave32, set_host_max_wave, set_host_rdna, set_host_rdna2,
+    HeapFirstLane, HeapNonuniform, heap_first_lane, heap_nonuniform, host_uses_wave32, set_host_max_wave, set_host_rdna, set_host_rdna2,
     host_rdna4, set_host_rdna4, size_handle,
 };
 pub use rect::rect_list_gs;

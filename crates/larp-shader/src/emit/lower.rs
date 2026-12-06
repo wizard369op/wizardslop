@@ -2052,27 +2052,60 @@ pub fn size_handle() -> bool {
     asked.unwrap_or_else(|| HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Whether a heap index that is not marked non-uniform is read as one value for the wave
-/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]),
-/// in the programs [`heap_nonuniform`] leaves uniform: on an RX 6000 host
-/// ([`set_host_rdna2`]), off elsewhere; `LARP_HEAP_FIRST_LANE=0|1` overrides (larp-amd's
-/// 2026.12.05-amd-4.2 has the same).
+/// In which programs a heap index that is not marked non-uniform is read as one value for the
+/// wave (`WaveReadLaneFirst`) before its handle is made ([`heap_first_lane`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapFirstLane {
+    /// In none.
+    Off,
+    /// In pixel programs.
+    Pixel,
+    /// In every program (but compute programs lowered in lane pairs): the form LARPSLOP shipped first
+    /// (0.1.2).
+    All,
+}
+
+impl HeapFirstLane {
+    /// As `LARP_HEAP_FIRST_LANE` writes it: `0`, `pixel` or `all`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::Pixel => "pixel",
+            Self::All => "all",
+        }
+    }
+}
+
+/// In which programs a heap index that is not marked non-uniform is read as one value for the
+/// wave (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]),
+/// among those [`heap_nonuniform`] leaves uniform: pixel programs on an RX 6000 host
+/// ([`set_host_rdna2`]), none elsewhere. `LARP_HEAP_FIRST_LANE` overrides: `0` none, `1` or
+/// `pixel` pixel programs, `all` every program (but compute programs lowered in lane pairs).
 ///
 /// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
 /// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
 /// code: the card faults far past the view heap's end although the index is clamped, a page
 /// fault outside every resource ("device hung" seconds into the world). Read as one value it
 /// is a scalar there. Found on an RX 6750 XT by a tester of iceboerg00/larp-amd (f6954fc,
-/// GPL-3.0). An index without the non-uniform mark is the same in every lane by D3D12's
-/// rules, so this changes no result where the rules hold.
-pub fn heap_first_lane() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+/// GPL-3.0).
+///
+/// Why pixel programs only (iceboerg00/larp-amd 5d7f95f, GPL-3.0, its 2026.12.06-amd-4.3-test1):
+/// in the other programs larp's lowering gives such an index per lane, a scalar joined behind
+/// a lane branch ("the slot, or 0"), and the first lane's value hands the lanes that held 0 a
+/// slot that is not theirs, often one holding another kind of view: compute 3e28ebd6128bd351
+/// (`v_cndmask` index or 0, `v_readfirstlane`, then `image_sample_lz` through a buffer view's
+/// bytes: an RX 6800's Radeon GPU Detective capture, larp-amd issue 40) and 3e7c51f5a390d0f0
+/// faulted so on RX 6000 cards until they were marked non-uniform ([`RDNA2_NONUNIFORM`]).
+/// Left as they are, the driver reads such an index where it is used.
+pub fn heap_first_lane() -> HeapFirstLane {
+    static ASKED: std::sync::OnceLock<Option<HeapFirstLane>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
+        Some("1" | "pixel") => Some(HeapFirstLane::Pixel),
+        Some("all") => Some(HeapFirstLane::All),
+        Some("0") => Some(HeapFirstLane::Off),
         _ => None,
     });
-    asked.unwrap_or_else(host_rdna2)
+    asked.unwrap_or_else(|| if host_rdna2() { HeapFirstLane::Pixel } else { HeapFirstLane::Off })
 }
 
 /// Which programs make every heap handle whose index is not a constant with the non-uniform
@@ -2119,8 +2152,8 @@ const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0]
 /// `LARP_HEAP_NONUNIFORM=0|compute|all|<hash>,...` overrides (`0` none on any host); the other
 /// programs keep [`heap_first_lane`].
 ///
-/// Why: on RDNA 2 the first-lane read ([`heap_first_lane`]) is not enough for some compute
-/// programs ([`RDNA2_NONUNIFORM`]).
+/// Why: in some compute programs ([`RDNA2_NONUNIFORM`]) the lanes' indices differ, and the
+/// first lane's, read by [`heap_first_lane`] (`all`) or by the driver, is another lane's slot.
 ///
 /// Why not every compute program: AMD's compiler (amdxc64, Adrenalin on an RX 7900 XTX) faults
 /// making compute program 37d9c18c015bc7f3 with the mark after the view heap's clamp
