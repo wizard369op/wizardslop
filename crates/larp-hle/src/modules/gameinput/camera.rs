@@ -22,8 +22,15 @@
 //! poll gives the keyboard's pad a still mouse. Otherwise the mouse is the
 //! right stick, as before (`keys::Look`): in menus, on the map, in the
 //! weapon wheel, with raw look off, and on a build the hook does not know.
+//!
+//! In a vehicle the title turns its camera back behind the vehicle unless
+//! the right stick looks, and the raw mouse is no stick: `apps/larp` hooks
+//! that re-centring too and holds the camera where the player left it while
+//! [`hold_vehicle_camera`] says (`vehicle_auto_center`: auto, once the
+//! mouse has been still for [`RECENTRE_AFTER_US`]; off, never; on, the
+//! title's own).
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Radians a count at sensitivity 1: 0.086 degrees, a turn for 4,190
@@ -34,6 +41,17 @@ pub const RADIANS_PER_COUNT: f32 = 0.0015;
 pub const LIVE_US: u64 = 100_000;
 /// Look blocks remembered at once; the title has two look cameras.
 const BLOCKS: usize = 4;
+/// With `vehicle_auto_center` auto, the vehicle camera is held this long
+/// (µs) after the raw mouse last turned it, then the title brings it back
+/// behind the vehicle (as PC games do). Upstream larp's.
+pub const RECENTRE_AFTER_US: u64 = 1_500_000;
+
+/// The vehicle camera's re-centring is hooked (`apps/larp`).
+static RECENTRING: AtomicBool = AtomicBool::new(false);
+/// `vehicle_auto_center`: 0 auto, 1 off (never), 2 on (the title's own).
+static RECENTRE: AtomicU8 = AtomicU8::new(0);
+/// When the raw mouse last turned a camera (µs; 0 never).
+static LAST_TURN: AtomicU64 = AtomicU64::new(0);
 
 /// The hook is placed (`apps/larp`), with the title's weapon wheel check.
 static WHEEL_CHECK: OnceLock<fn() -> bool> = OnceLock::new();
@@ -98,6 +116,52 @@ pub fn placed(wheel_open: fn() -> bool) {
 /// Whether the hook is in.
 pub fn is_placed() -> bool {
     WHEEL_CHECK.get().is_some()
+}
+
+/// The vehicle camera's re-centring is hooked: [`hold_vehicle_camera`]
+/// is asked each frame there. `apps/larp` calls it once.
+pub fn recentring_placed() {
+    if !RECENTRING.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mode = recentre_name(RECENTRE.load(Ordering::Relaxed)),
+            "raw mouse look: the vehicle camera's re-centring is hooked"
+        );
+    }
+}
+
+/// `vehicle_auto_center` (the settings): 0 auto, 1 off, 2 on.
+pub(crate) fn set_recentring(mode: u8) {
+    RECENTRE.store(mode.min(2), Ordering::Relaxed);
+}
+
+fn recentre_name(mode: u8) -> &'static str {
+    ["auto", "off", "on"][usize::from(mode.min(2))]
+}
+
+/// Whether the vehicle camera is to stay where the player left it this
+/// frame, the player in a vehicle (the re-centring hook asks).
+pub fn hold_vehicle_camera() -> bool {
+    hold_at(RECENTRE.load(Ordering::Relaxed), LAST_TURN.load(Ordering::Relaxed), super::now())
+}
+
+fn hold_at(mode: u8, last_turn: u64, now: u64) -> bool {
+    match mode {
+        1 => true,
+        2 => false,
+        _ => last_turn != 0 && now.saturating_sub(last_turn) < RECENTRE_AFTER_US,
+    }
+}
+
+/// A line for the settings menu: what the vehicle camera does.
+pub fn recentring_status() -> String {
+    if !RECENTRING.load(Ordering::Relaxed) {
+        return "This game build has no hook for it: the game's own.".to_owned();
+    }
+    match RECENTRE.load(Ordering::Relaxed) {
+        1 => "In a vehicle the camera stays where you leave it.".to_owned(),
+        2 => "The game's own: in a vehicle the camera turns back behind it.".to_owned(),
+        _ => "In a vehicle the camera turns back behind it once the mouse has been still for 1.5 s.".to_owned(),
+    }
 }
 
 /// The controls in force (`keys::update`).
@@ -179,6 +243,9 @@ pub fn turn(block: usize, title: (f32, f32), zoom_of: (f32, f32)) -> Option<(f32
     } else {
         None
     };
+    if ours.is_some() {
+        LAST_TURN.store(now, Ordering::Relaxed);
+    }
     report(s, title, ours, if live { (dx, dy) } else { (0, 0) }, now);
     ours
 }
@@ -235,6 +302,18 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vehicle_camera_is_held_for_a_while_after_the_mouse_turned_it() {
+        // auto: held 1.5 s after the last turn, never before one.
+        assert!(!hold_at(0, 0, 5_000_000));
+        assert!(hold_at(0, 1_000_000, 2_499_999));
+        assert!(!hold_at(0, 1_000_000, 2_500_000));
+        // off: always held; on: never.
+        assert!(hold_at(1, 0, 5_000_000));
+        assert!(!hold_at(2, 1_000_000, 1_000_001));
+        assert_eq!((recentre_name(0), recentre_name(1), recentre_name(2), recentre_name(7)), ("auto", "off", "on", "on"));
+    }
 
     /// One test for the module's statics.
     #[test]

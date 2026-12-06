@@ -203,8 +203,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // `pc` or `pad`.
-        Target::KeysLayout => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // `pc` or `pad`; `auto`, `off` or `on`.
+        Target::KeysLayout | Target::VehicleCamera => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // `0`, `off` turn it off; `1`, `on` on.
         Target::MouseLook | Target::RawMouse | Target::MouseInvert => match text.trim() {
             "0" => Some(0.0),
@@ -254,6 +254,7 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::MouseLook => keys::update(|c| c.mouse_look = value != Some(0.0)),
         Target::RawMouse => keys::update(|c| c.raw_look = value != Some(0.0)),
+        Target::VehicleCamera => crate::modules::gameinput::camera::set_recentring(value.unwrap_or(0.0) as u8),
         Target::MouseSensitivity => keys::update(|c| c.sensitivity = value.unwrap_or(1.0) as f32),
         Target::MouseInvert => keys::update(|c| c.invert = value == Some(1.0)),
         Target::SteerEase => keys::update(|c| c.steer_ms = value.unwrap_or(200.0) as u32),
@@ -276,6 +277,7 @@ fn ours_status(target: Target) -> String {
         Target::KeysLayout => keys::status(),
         Target::ButtonPrompts => larp_game::prompts::status(),
         Target::RawMouse => crate::modules::gameinput::camera::status(),
+        Target::VehicleCamera => crate::modules::gameinput::camera::recentring_status(),
         Target::MouseLook
         | Target::MouseSensitivity
         | Target::MouseInvert
@@ -634,6 +636,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::KeysLayout
             | Target::MouseLook
             | Target::RawMouse
+            | Target::VehicleCamera
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
@@ -676,6 +679,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::KeysLayout
             | Target::MouseLook
             | Target::RawMouse
+            | Target::VehicleCamera
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase

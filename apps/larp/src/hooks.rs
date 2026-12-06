@@ -2375,6 +2375,11 @@ pub fn mouse_look(blake3_hex: &str, base: usize) {
 /// "looked" fields set as a stick that moved would set them (so the camera
 /// does not swing back behind the player while the mouse looks).
 fn looked(block: usize, _call: usize) {
+    // Where the player sits, read here on the title's own thread, whose
+    // objects cannot change under the read (the keys follow it).
+    if let Some(seat) = seat() {
+        larp_hle::modules::gameinput::seat_seen(seat);
+    }
     if block < 0x1_0000 || !block.is_multiple_of(4) {
         return;
     }
@@ -2472,4 +2477,278 @@ unsafe fn hud_component_shown(getter: usize, entries: u64, count: usize, hash: u
         }
     }
     false
+}
+
+/// The player's seat's table and the image's base ([`player_seat`]).
+static PLAYER_SEAT: std::sync::OnceLock<(larp_game::hooks::PlayerSeat, usize)> = std::sync::OnceLock::new();
+
+/// The PC layout's keys follow where the player sits (`larp_hle`
+/// `gameinput::keys`), read from the title's entity state in the image at
+/// `base` after each look of its cameras ([`looked`], on the title's
+/// thread), if it is a build we have the table for
+/// (`larp_game::hooks::PlayerSeat`) and the look hook is in
+/// ([`mouse_look`], called first); else only the switch key changes them.
+pub fn player_seat(blake3_hex: &str, base: usize) {
+    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.player_seat) else {
+        tracing::warn!("hook: none for this build (the player's seat): the switch key changes the on-foot and vehicle keys");
+        return;
+    };
+    if !larp_hle::modules::gameinput::camera::is_placed() {
+        tracing::warn!("hook: the player's seat is not read without the look hook: the switch key changes the on-foot and vehicle keys");
+        return;
+    }
+    let _ = PLAYER_SEAT.set((table, base));
+    larp_hle::modules::gameinput::seat_placed();
+}
+
+/// Where the local player sits now; none out of play (a front end or a
+/// pause, no player).
+fn seat() -> Option<larp_hle::modules::gameinput::Seat> {
+    use larp_hle::modules::gameinput::Seat;
+    let &(t, base) = PLAYER_SEAT.get()?;
+    // SAFETY: the globals lie in the build's `.data` (its table); every
+    // pointer read from them is checked before it is read through, and
+    // the pools and components they lead to live as long as the title.
+    unsafe {
+        let byte = |at: usize| ((base + at) as *const u8).read();
+        if byte(t.frontend_active) != 0 || byte(t.user_pause) != 0 || byte(t.menu_pause) != 0 || byte(t.system_pause) != 0 {
+            return None;
+        }
+        let player = ((base + t.local_player) as *const u64).read_unaligned();
+        if !pointer_like(player) || ((player + 0x30) as *const u8).read() != ENTITY_PED {
+            return None;
+        }
+        let handle = ((player + 0x9C) as *const u32).read_unaligned();
+        Some(match vehicle_of(&t, base, handle) {
+            None => Seat::OnFoot,
+            Some(vehicle) if !drives(&t, base, vehicle, player) => Seat::Passenger,
+            Some(vehicle) if is_aircraft(vehicle) => Seat::Pilot,
+            Some(_) => Seat::Driver,
+        })
+    }
+}
+
+const ENTITY_VEHICLE: u8 = 2;
+const ENTITY_PED: u8 = 3;
+/// A handle's index part, all ones: none.
+const NO_INDEX: u32 = 0x1_FFFF;
+
+/// The component `component` of the entity `index` in a component table
+/// (`stride` components an entity, the `u16` slot `map`, the `pools`).
+///
+/// # Safety
+/// `map` and `pools` may be any values; they are checked.
+unsafe fn component(index: u32, stride: usize, map: u64, pools: u64, component: usize) -> Option<u64> {
+    if index == NO_INDEX || !(1..=512).contains(&stride) || component >= stride || map < 0x1_0000 || map >> 47 != 0 || !map.is_multiple_of(2) || !pointer_like(pools) {
+        return None;
+    }
+    // SAFETY: the caller's; the slot and pool read are checked.
+    unsafe {
+        let slot = ((map + 2 * (index as u64 * stride as u64 + component as u64)) as *const u16).read_unaligned();
+        if slot == 0xFFFF {
+            return None;
+        }
+        let pool = ((pools + 16 * component as u64) as *const u64).read_unaligned();
+        let size = ((pools + 16 * component as u64 + 8) as *const u64).read_unaligned();
+        if !pointer_like(pool) || !(1..=0x4_0000).contains(&size) {
+            return None;
+        }
+        let at = pool.checked_add(u64::from(slot).checked_mul(size)?)?;
+        pointer_like(at).then_some(at)
+    }
+}
+
+/// The vehicle the ped with `handle` is in, if any.
+///
+/// # Safety
+/// As [`seat`].
+unsafe fn vehicle_of(t: &larp_game::hooks::PlayerSeat, base: usize, handle: u32) -> Option<u64> {
+    use larp_game::hooks::PlayerSeat;
+    if handle & 0x3E_0000 != 0x6_0000 {
+        return None;
+    }
+    // SAFETY: as [`seat`].
+    unsafe {
+        let stride = ((base + t.ped_component_stride) as *const u32).read_unaligned() as usize;
+        let map = ((base + t.ped_component_map) as *const u64).read_unaligned();
+        let pools = ((base + t.ped_component_pools) as *const u64).read_unaligned();
+        let is_vehicle = |v: u64| pointer_like(v) && ((v + 0x30) as *const u8).read() == ENTITY_VEHICLE;
+        if let Some(c) = component(handle & NO_INDEX, stride, map, pools, PlayerSeat::PED_VEHICLE) {
+            let vehicle = ((c + 0x898) as *const u64).read_unaligned();
+            if ((c + 0x10) as *const u32).read_unaligned() & 0x20 != 0 && is_vehicle(vehicle) {
+                return Some(vehicle);
+            }
+        }
+        if let Some(c) = component(handle & NO_INDEX, stride, map, pools, PlayerSeat::PED_VEHICLE_OTHER)
+            && ((c + 0xDB2) as *const u8).read() & 1 != 0
+        {
+            let vehicle = ((c + 0xDA0) as *const u64).read_unaligned();
+            if is_vehicle(vehicle) {
+                return Some(vehicle);
+            }
+        }
+        None
+    }
+}
+
+/// Whether the driver's seat of `vehicle` holds `player`.
+///
+/// # Safety
+/// As [`seat`]; `vehicle` a checked vehicle.
+unsafe fn drives(t: &larp_game::hooks::PlayerSeat, base: usize, vehicle: u64, player: u64) -> bool {
+    use larp_game::hooks::PlayerSeat;
+    // SAFETY: as [`seat`]; the registry has 32 entries.
+    unsafe {
+        let handle = ((vehicle + 0x9C) as *const u32).read_unaligned();
+        if handle & 0x3E_0000 != 0x4_0000 {
+            return false;
+        }
+        let entry = base + t.component_registry + ((handle >> 17) & 0x1F) as usize * PlayerSeat::REGISTRY_STRIDE;
+        let slot = ((entry + 0x77) as *const u8).read();
+        if slot == 0xFF {
+            return false;
+        }
+        let stride = ((entry + 0x14) as *const u32).read_unaligned() as usize;
+        let map = ((entry + 0x20) as *const u64).read_unaligned();
+        let pools = ((entry + 0x30) as *const u64).read_unaligned();
+        let Some(seats) = component(handle & NO_INDEX, stride, map, pools, usize::from(slot)) else { return false };
+        let manager = seats + 0x40;
+        let driver = u64::from((manager as *const u8).read());
+        if driver > 0xF {
+            return false;
+        }
+        let reference = ((manager + 0x44 + 4 * driver) as *const u32).read_unaligned();
+        ped_of(t, base, reference) == Some(player)
+    }
+}
+
+/// The ped a pool reference names, if it is alive.
+///
+/// # Safety
+/// As [`seat`].
+unsafe fn ped_of(t: &larp_game::hooks::PlayerSeat, base: usize, reference: u32) -> Option<u64> {
+    let index = reference & NO_INDEX;
+    if index == NO_INDEX {
+        return None;
+    }
+    // SAFETY: as [`seat`].
+    unsafe {
+        let mut pool = ((base + t.ped_pool) as *const u64).read_unaligned();
+        if !pointer_like(pool) {
+            pool = ((base + t.entity_pool_ped) as *const u64).read_unaligned();
+        }
+        if !pointer_like(pool) {
+            return None;
+        }
+        let storage = (pool as *const u64).read_unaligned();
+        let size = u64::from(((pool + 8) as *const u32).read_unaligned());
+        let flags = ((pool + 0x28) as *const u64).read_unaligned();
+        let occupied = ((pool + 0x30) as *const u32).read_unaligned();
+        if !pointer_like(storage) || !pointer_like(flags) || occupied == 0 || !(1..=0x4_0000).contains(&size) {
+            return None;
+        }
+        let flag = ((flags + 4 * u64::from(index)) as *const u32).read_unaligned();
+        if flag & occupied != occupied || flag & 0x07FE_0000 != reference & 0xFFFE_0000 {
+            return None;
+        }
+        let ped = storage.checked_add(u64::from(index).checked_mul(size)?)?;
+        (pointer_like(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_PED).then_some(ped)
+    }
+}
+
+/// Whether `vehicle` flies: a plane, helicopter or blimp by its model.
+///
+/// # Safety
+/// As [`seat`]; `vehicle` a checked vehicle.
+unsafe fn is_aircraft(vehicle: u64) -> bool {
+    let vehicle = vehicle & !0xF;
+    // SAFETY: as [`seat`].
+    unsafe {
+        let model = ((vehicle + 0x20) as *const u64).read_unaligned();
+        if !pointer_like(model) || ((model + 0x99) as *const u8).read() & 7 != 5 {
+            return false;
+        }
+        let kind = ((model + 0x1DC) as *const u32).read_unaligned();
+        kind <= 6 && (0x62 >> kind) & 1 != 0
+    }
+}
+
+/// The vehicle camera's re-centring, as the title had it ([`vehicle_camera`]).
+static RECENTRE: AtomicUsize = AtomicUsize::new(0);
+
+/// The follow camera's one call of its re-centring calls [`recentre`]
+/// (`larp_game::hooks::VehicleCamera`), if it is a build we have it for and
+/// the player's seat is read ([`player_seat`], called first): in a vehicle
+/// the camera then stays where the mouse left it while `larp_hle`'s camera
+/// says (`vehicle_auto_center`). Call before the title runs.
+pub fn vehicle_camera(blake3_hex: &str, base: usize) {
+    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.vehicle_camera) else {
+        tracing::warn!("hook: none for this build (the vehicle camera): it turns back behind the vehicle as the game's own");
+        return;
+    };
+    if PLAYER_SEAT.get().is_none() {
+        tracing::warn!("hook: the vehicle camera is the game's own without the player's seat");
+        return;
+    }
+    let site = base + v.call.rva;
+    let callee = (site + 5).wrapping_add_signed(i32::from_le_bytes([v.call.bytes[1], v.call.bytes[2], v.call.bytes[3], v.call.bytes[4]]) as isize);
+    RECENTRE.store(callee, Ordering::Release);
+    // SAFETY: a direct call of this exact image (its bytes are compared);
+    // `recentre` has the called function's signature (rcx and dl only, as
+    // its code reads them); no title code runs yet.
+    match unsafe { larp_loader::call_site(site, &v.call.bytes, recentre as *const () as usize) } {
+        Ok(()) => larp_hle::modules::gameinput::camera::recentring_placed(),
+        Err(e) => tracing::warn!("hook: the vehicle camera's call at title+{:#x} not placed: {e}; it is the game's own", v.call.rva),
+    }
+}
+
+/// In place of the follow camera's re-centring update `(recentring, flag)`:
+/// the update, then, with the flag 0 (its own pull, not a cut), the player
+/// in a vehicle and the camera to be held, its outputs set to the camera's
+/// own heading and pitch and its springs at rest there.
+extern "C" fn recentre(recentring: usize, flag: u32) {
+    // SAFETY: the title's function, which this call named, with its own
+    // arguments.
+    unsafe {
+        let update: extern "C" fn(usize, u32) = std::mem::transmute(RECENTRE.load(Ordering::Acquire));
+        update(recentring, flag);
+    }
+    use larp_hle::modules::gameinput::{Seat, camera};
+    if flag as u8 != 0 || !pointer_like(recentring as u64) || !camera::hold_vehicle_camera() {
+        return;
+    }
+    if !matches!(seat(), Some(s) if s != Seat::OnFoot) {
+        return;
+    }
+    // SAFETY: the re-centring the title just updated (its layout in
+    // `larp_game::hooks::VehicleCamera`); every pointer is checked.
+    unsafe {
+        let a = recentring as *mut u8;
+        let heading_at = (a.add(0xD8) as *const u64).read_unaligned();
+        let pitch_at = (a.add(0xE0) as *const u64).read_unaligned();
+        if !pointer_like(heading_at) || !pointer_like(pitch_at) {
+            return;
+        }
+        let (h, p) = ((heading_at as *const f32).read_unaligned(), (pitch_at as *const f32).read_unaligned());
+        if !h.is_finite() || !p.is_finite() {
+            return;
+        }
+        let out = [h, p, h, h];
+        let out_at = (a.add(0xE8) as *const u64).read_unaligned();
+        if pointer_like(out_at) {
+            (out_at as *mut [f32; 4]).write_unaligned(out);
+        }
+        (a.add(0xF0) as *mut [f32; 4]).write_unaligned(out);
+        let rest = |spring: *mut u8, value: f32| {
+            (spring as *mut f32).write_unaligned(value);
+            (spring.add(4) as *mut f32).write_unaligned(0.0);
+            (spring.add(0x10) as *mut f32).write_unaligned(value);
+            (spring.add(0x18) as *mut f32).write_unaligned(1.0);
+        };
+        rest(a.add(0x48), 0.0);
+        rest(a.add(0x64), 0.0);
+        rest(a.add(0x80), h);
+        rest(a.add(0x9C), p);
+        (a.add(0x178) as *mut f32).write_unaligned(0.0);
+    }
 }

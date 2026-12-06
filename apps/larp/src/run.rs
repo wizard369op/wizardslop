@@ -186,6 +186,8 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::hooks::mouse_look(&hash, image.base());
+    crate::hooks::player_seat(&hash, image.base());
+    crate::hooks::vehicle_camera(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),

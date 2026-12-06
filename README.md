@@ -58,9 +58,11 @@ of the game.
   an idea from [Vaahtopahvi](https://github.com/Vaahtopahvi)'s pull
   request #9.
 - Keyboard and mouse (from 0.2.9): a PC layout (WASD, the mouse turns the
-  camera, the wheel swaps weapons, Caps Lock switches between the on-foot and
-  the vehicle keys, with a notice), or `pad`, larp's older keys that stand in
-  for pad buttons. Settings, Controls in the launcher and F10, Controls and
+  camera, the wheel swaps weapons; from 0.3.3 the vehicle keys take over by
+  themselves at the wheel of a car, bike or boat or the controls of an
+  aircraft, and the on-foot keys elsewhere, from upstream larp's seat reader,
+  Darner's; Caps Lock still switches them by hand), or `pad`, larp's older
+  keys that stand in for pad buttons. Settings, Controls in the launcher and F10, Controls and
   Keys in the game change the same settings (the layout, mouse look, its
   speed and inversion, how fast the keys steer, and each action's key), kept
   in the game's `settings.ini`. While the game runs the launcher only shows
@@ -86,6 +88,13 @@ of the game.
   larp knows; on another the mouse stays the right stick. The camera hook is
   upstream larp's direct mouse camera, [IndianStalker](https://github.com/IndianStalker)'s
   port of Darner's.
+- Vehicle camera (from 0.3.3): in a vehicle the game turns the camera back
+  behind it. With raw mouse look it now waits until the mouse has been still
+  for 1.5 seconds, so driving on doesn't pull the camera away from where you
+  turned it. Settings, Controls, Vehicle camera (and F10, Controls): After
+  the mouse (the default), Stays (never turned back) or Game (the game's
+  own). `LARP_VEHICLE_AUTO_CENTER` (auto, off, on) in the Extra switches
+  overrides it. After upstream larp's auto-centre bypass, Darner's.
 - Each session's log is kept, with its frame rate, how much of the time it was
   at its cap and, when the game ends with an error, the cause larp's output
   names. A log can be exported as a zip, with your Windows user name, PC name

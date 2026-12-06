@@ -1236,6 +1236,66 @@ impl WeaponWheel {
 }
 
 /// The hooks of one build.
+/// Where the local player sits, read from the title's entity state (no
+/// hook): the player's ped, its vehicle component (`+0x10` flags, bit 0x20
+/// in a vehicle, `+0x898` the vehicle) or its other one (`+0xDB2` bit 0,
+/// `+0xDA0`), then the vehicle's seat component (`+0x40` the seat manager:
+/// `u8` the driver's seat, `+0x44 + 4 * seat` the ped in it, a pool
+/// reference), whose driver is the player or not; an aircraft by its model
+/// info (`+0x20`; `+0x99 & 7 == 5` a vehicle's, `u32 +0x1DC` the type: 1
+/// plane, 5 helicopter, 6 blimp). Entities: `+0x30` their type (2 vehicle,
+/// 3 ped), `+0x9C` their handle. Out of play (a front end or a pause, no
+/// local player) the player sits nowhere. After upstream larp's
+/// `vehicle.rs` (Darner's seat reader, GPL-3.0); every global checked
+/// against the build (all in `.data`, each referenced by the code).
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerSeat {
+    /// The pause flags and the local player's ped (as [`WeaponWheel`]).
+    pub frontend_active: usize,
+    pub user_pause: usize,
+    pub menu_pause: usize,
+    pub system_pause: usize,
+    pub local_player: usize,
+    /// The peds' components: `u32` stride, `*u16` slot map, the pools
+    /// (16 bytes a component: base, element size).
+    pub ped_component_stride: usize,
+    pub ped_component_map: usize,
+    pub ped_component_pools: usize,
+    /// The ped pool (`+0` storage, `+8` element size, `+0x28` flags, `+0x30`
+    /// the occupied mask), and the entity pools' ped entry, its stand-in.
+    pub ped_pool: usize,
+    pub entity_pool_ped: usize,
+    /// The components of each entity type: 32 entries of `0x238` bytes
+    /// (`+0x14` stride, `+0x20` map, `+0x30` pools, `+0x77` the seat
+    /// component's slot).
+    pub component_registry: usize,
+}
+
+impl PlayerSeat {
+    /// The peds' vehicle component and the other one that names a vehicle.
+    pub const PED_VEHICLE: usize = 0x47;
+    pub const PED_VEHICLE_OTHER: usize = 0x46;
+    pub const REGISTRY_STRIDE: usize = 0x238;
+}
+
+/// The follow camera's call of its re-centring (`call` at `+0x7C5EE1`, the
+/// one call of the function at `+0xB69900`): `(rcx = the re-centring,
+/// dl = a flag)`, nothing else taken. It writes its heading and pitch out
+/// (`*[+0xE8]` and `+0xF0`, four floats: heading, pitch, heading,
+/// heading), at first the camera's own (read through the pointers at
+/// `+0xD8` and `+0xE0`, never written through), then, with the flag 0,
+/// those of its springs (`+0x48`, `+0x64`, `+0x80` heading, `+0x9C` pitch:
+/// `0x1C` bytes, `+0` and `+0x10` the value, `+4` the speed, `+0x18` 1),
+/// which pull the camera behind the vehicle. Written over after the call
+/// with the camera's own heading and pitch and its springs at rest there,
+/// the camera stays where the player left it. After upstream larp's
+/// `vehicle.rs` (Darner's auto-centre bypass, GPL-3.0); checked against
+/// the build.
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleCamera {
+    pub call: crate::mips::CallSite,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
     /// BLAKE3 of the original executable, hex.
@@ -1318,6 +1378,8 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub look_input: Option<LookInput>,
+    pub player_seat: Option<PlayerSeat>,
+    pub vehicle_camera: Option<VehicleCamera>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2032,6 +2094,20 @@ const HOOKS: &[Hooks] = &[Hooks {
             hud_state_getter: 0x4DF_8430,
         },
     }),
+    player_seat: Some(PlayerSeat {
+        frontend_active: 0x984_8C01,
+        user_pause: 0xABB_E2E0,
+        menu_pause: 0xABB_E2E1,
+        system_pause: 0x744_6278,
+        local_player: 0xAB5_6E38,
+        ped_component_stride: 0xABB_EECC,
+        ped_component_map: 0xABB_EED8,
+        ped_component_pools: 0xABB_EEE8,
+        ped_pool: 0xABB_6918,
+        entity_pool_ped: 0xABB_E7D8,
+        component_registry: 0xABB_F3B0,
+    }),
+    vehicle_camera: Some(VehicleCamera { call: crate::mips::CallSite { rva: 0x7C_5EE1, bytes: [0xE8, 0x1A, 0x3A, 0x3A, 0x00] } }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2042,6 +2118,18 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vehicle camera's call names its re-centring.
+    #[test]
+    fn the_vehicle_camera_call_calls_its_recentring() {
+        let c = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.vehicle_camera)
+            .expect("the build's entry")
+            .call;
+        assert_eq!(c.bytes[0], 0xE8, "a call rel32");
+        let rel = i32::from_le_bytes(c.bytes[1..].try_into().unwrap()) as i64;
+        assert_eq!(c.rva as i64 + 5 + rel, 0xB6_9900);
+    }
 
     /// Both look calls name the same function, `look_pull`.
     #[test]

@@ -1319,6 +1319,12 @@
         small('In a vehicle, Steer left and Steer right turn to full over this time, not at once.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-ease" data-seg="ease">' +
         EASES.map((v) => radio('ease', c.steeringEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
+      // the vehicle camera: when the game turns it back behind the vehicle
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-vcam">Vehicle camera</span>' +
+        small('While you drive, the game turns the camera back behind the vehicle. After the mouse: only once the mouse has been still for 1.5 seconds ' +
+          '(with raw mouse look). Stays: never, the camera stays where you leave it. Game: as the game does it.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-vcam" data-seg="vcam">' +
+        VCAM.map((p) => radio('vcam', c.vehicleCamera, p[0], p[1], why)).join('') + '</div></div></div>';
       h += srow('Xbox and PlayStation pads', small('Work too, together with the keyboard and mouse.'), '');
       // button prompts: the pictures of the buttons in the game, chosen as it starts
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-prompts">Button prompts</span>' +
@@ -1403,6 +1409,8 @@
   const EASES = ['off', '100', '150', '200', '250', '300'];
   // the button prompts' values in the settings file, and their names here
   const PROMPTS = [['auto', 'Automatic'], ['xbox', 'Xbox'], ['playstation', 'PlayStation'], ['keys', 'Keyboard']];
+  // the vehicle camera's values in the settings file (vehicle_auto_center), and their names here
+  const VCAM = [['auto', 'After the mouse'], ['off', 'Stays'], ['on', 'Game']];
   // KeyboardEvent.code -> larp's key name (Controls.cs BrowserCodes: the build's self-check compares the two). Escape
   // cancels a capture; any other code is not taken.
   const CODE = (() => {
@@ -1435,7 +1443,8 @@
   let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
   let pending = null;            // {id, keys, read}: a key just set, until the host's next read
   function ctl(s) {
-    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: true, actions: [], shown: {}, running: false,
+    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: true, vehicleCamera: 'auto',
+                              actions: [], shown: {}, running: false,
                               error: null, read: 0 },
                             (s && s.controls) || {});
     if (pending && pending.read !== c.read) pending = null;
@@ -1497,6 +1506,7 @@
   SEGS.kbLayout = (v) => { capture = null; control('keyboard_layout', v); };
   SEGS.ease = (v) => control('steering_ease', v);
   SEGS.prompts = (v) => control('button_prompts', v);
+  SEGS.vcam = (v) => control('vehicle_auto_center', v);
 
   // the pane drawn again (a capture began, ended or refused a key), the focus on the action's key box
   function redrawControls(focusId) {

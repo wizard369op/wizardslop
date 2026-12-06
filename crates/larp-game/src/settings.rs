@@ -60,6 +60,10 @@ pub enum Target {
     /// look), as the right stick elsewhere: 0 off (as the right stick
     /// everywhere), 1 on.
     RawMouse,
+    /// The vehicle camera's re-centring behind the vehicle (`larp_hle`
+    /// gameinput's camera): 0 auto (once the raw mouse has been still for
+    /// 1.5 s), 1 off (never), 2 on (the title's own).
+    VehicleCamera,
     /// The mouse look's speed, a factor from 0.25 to 3.
     MouseSensitivity,
     /// Mouse forward looks down: 0 off, 1 on.
@@ -89,6 +93,7 @@ impl Target {
             Target::KeysLayout => Some("pc"),
             Target::MouseLook => Some("on"),
             Target::RawMouse => Some("on"),
+            Target::VehicleCamera => Some("auto"),
             Target::MouseSensitivity => Some("1"),
             Target::MouseInvert => Some("off"),
             Target::SteerEase => Some("200"),
@@ -111,6 +116,7 @@ impl Target {
             | Target::KeysLayout
             | Target::MouseLook
             | Target::RawMouse
+            | Target::VehicleCamera
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
@@ -477,7 +483,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "keyboard_layout",
         page: Page::Controls,
         label: "Keyboard layout",
-        about: "pc: PC keys and the mouse (W A S D, the mouse looks and shoots; Caps Lock switches between the on-foot and the vehicle keys). pad: each key is a pad button (Enter A, W A S D and I J K L the sticks).",
+        about: "pc: PC keys and the mouse (W A S D, the mouse looks and shoots; the vehicle keys at the wheel by themselves, Caps Lock switches by hand). pad: each key is a pad button (Enter A, W A S D and I J K L the sticks).",
         target: Target::KeysLayout,
         choices: &[c("pc", 0.0), c("pad", 1.0)],
         when: When::Now,
@@ -502,6 +508,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_RAW_MOUSE"),
+    },
+    Setting {
+        key: "vehicle_auto_center",
+        page: Page::Controls,
+        label: "Vehicle camera re-centres",
+        about: "In a vehicle the game turns the camera back behind it. auto: only once the mouse has been still for 1.5 s (with raw mouse look). off: never; it stays where you leave it. on: as the game does it.",
+        target: Target::VehicleCamera,
+        choices: &[c("auto", 0.0), c("off", 1.0), c("on", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Setting {
         key: "mouse_sensitivity",

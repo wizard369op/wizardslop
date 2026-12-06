@@ -202,6 +202,7 @@ const SWITCHES: &[(&str, About)] = &[
     off("TRANSLATE_RUN_PATH", One, "larp translate: only what a run's translation, with its second tries, makes of each container; the programs a run drops are tallied by reason."),
     value("UPSCALER", "the saved setting", "Overrides the setting for this run: off (the title's own upscaler, unhooked), dlss or fsr."),
     value("UPSCALER_SCALE", "the saved setting", "Overrides the setting for this run: quality, balanced, performance or ultra performance, or a part of the output size from 0.33 to 1: the render size while DLSS or FSR upscales."),
+    value("VEHICLE_AUTO_CENTER", "the saved setting (auto)", "Overrides the setting for this run: auto, in a vehicle the camera turns back behind it only once the raw mouse has been still for 1.5 s; off, never (it stays where the player leaves it); on, as the title does it. Through a hook of the follow camera on the known build."),
     value("VIEW_LIMIT", "unset", "larp translate: translate as on a host whose view heap is capped at this null slot."),
     value("VOICE_LOG", "unset", "Diagnostics builds: every this many ms, a line per enabled voice with the samples decoded into its ring and taken from it by the title since it was enabled (and the Opus decoder's positions)."),
     off("WARP", One, "larp translate --pipelines: the software adapter makes the pipelines, not the card."),

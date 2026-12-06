@@ -876,6 +876,7 @@ namespace LarpSlop
             c["steeringEase"] = v.Ease;
             c["prompts"] = v.Prompts;
             c["movingShadows"] = v.MovingShadows;       // (shown in Settings, Display)
+            c["vehicleCamera"] = v.VehicleCamera;
             List<object> actions = new List<object>();
             foreach (GameControls.Act a in GameControls.All)
             {

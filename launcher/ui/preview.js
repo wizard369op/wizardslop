@@ -309,7 +309,7 @@
     Mouse5: 'Mouse 5', WheelUp: 'Wheel up', WheelDown: 'Wheel down',
   };
   function controls() {
-    return { layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: false, shown: SHOWN, running: false, error: null, read: 1,
+    return { layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: false, vehicleCamera: 'auto', shown: SHOWN, running: false, error: null, read: 1,
              actions: ACTIONS.map(function (r) { var p = r.split('|'), k = p[4].split(', '); return { id: p[0], layout: p[1], mode: p[2], label: p[3], keys: k.slice(), def: k }; }) };
   }
   state.controls = controls();
@@ -693,6 +693,7 @@
     else if (name === 'steering_ease') CTL.steeringEase = value;
     else if (name === 'button_prompts') CTL.prompts = value === 'default' ? 'auto' : value;
     else if (name === 'rt_dynamic_shadows') CTL.movingShadows = value !== 'off';
+    else if (name === 'vehicle_auto_center') CTL.vehicleCamera = value === 'default' ? 'auto' : value;
     CTL.read++;
   }
 

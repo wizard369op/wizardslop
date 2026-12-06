@@ -297,7 +297,7 @@ namespace LarpSlop
 
         public const string Section = "controls", KeysSection = "keys";
         public const string Layout = "keyboard_layout", MouseLook = "mouse_look", RawMouse = "raw_mouse", Sensitivity = "mouse_sensitivity",
-                            Invert = "mouse_invert", Ease = "steering_ease", Prompts = "button_prompts";
+                            Invert = "mouse_invert", Ease = "steering_ease", Prompts = "button_prompts", VehicleCamera = "vehicle_auto_center";
         // One of the title's own graphics switches, on the F10 menu's Untested page (crates\larp-game\src\settings.rs): its
         // ray-traced shadows of moving objects (Settings, Display). On is the console's own; off takes its hitches away on
         // our card (6 Dec 2026: the longest frame 1.3 s -> 0.29 s, every 5 s in the world at the 30 cap).
@@ -306,6 +306,9 @@ namespace LarpSlop
         // The button pictures the game shows (crates\larp-game\src\prompts.rs, Choice), read once as the game starts: auto
         // (PlayStation symbols with a PlayStation pad connected, the keys' caps with no pad, else Xbox), xbox, playstation, keys.
         public static readonly string[] PromptChoices = { "auto", "xbox", "playstation", "keys" };
+        // When the game turns the camera back behind a vehicle (crates\larp-game\src\settings.rs, vehicle_auto_center):
+        // auto, once the mouse has been still for 1.5 s; off, never; on, the game's own.
+        public static readonly string[] VehicleCameraChoices = { "auto", "off", "on" };
         public const double SensitivityLeast = 0.25, SensitivityMost = 3, SensitivityStep = 0.05;
 
         // What the file says, each value as larp takes it: its default where the file has no line for it, says
@@ -318,6 +321,7 @@ namespace LarpSlop
             public string Ease = "200";
             public string Prompts = "auto";
             public bool MovingShadows = true;           // (`default`: the title's own, on)
+            public string VehicleCamera = "auto";
             public readonly Dictionary<string, string[]> KeysOf = new Dictionary<string, string[]>(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Raw = new Dictionary<string, string>(StringComparer.Ordinal);   // the key's last line's value
             public readonly List<string> NotTaken = new List<string>();                                                 // "key = value", for the log
@@ -361,6 +365,7 @@ namespace LarpSlop
             if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
             if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, PromptOf(raw), "auto");
             if (v.Raw.TryGetValue(MovingShadows, out raw)) v.MovingShadows = Take(v, MovingShadows, raw, OneOf(raw, "on", "off"), "on") == "on";
+            if (v.Raw.TryGetValue(VehicleCamera, out raw)) v.VehicleCamera = Take(v, VehicleCamera, raw, OneOf(raw, VehicleCameraChoices), "auto");
             if (v.Raw.TryGetValue(Sensitivity, out raw))
             {
                 double s = SensitivityOf(raw);
@@ -474,13 +479,14 @@ namespace LarpSlop
             value = (value ?? "").Trim();
             if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
                 return name == Layout || name == MouseLook || name == RawMouse || name == Invert || name == Ease || name == Sensitivity || name == Prompts ||
-                       name == MovingShadows || IsKeyLine(name) ? "default" : null;
+                       name == MovingShadows || name == VehicleCamera || IsKeyLine(name) ? "default" : null;
             switch (name)
             {
                 case Layout: return OneOf(value, "pc", "pad");
                 case MouseLook: case RawMouse: case Invert: case MovingShadows: return OneOf(value, "on", "off");
                 case Ease: return OneOf(value, Eases);
                 case Prompts: return OneOf(value, PromptChoices);
+                case VehicleCamera: return OneOf(value, VehicleCameraChoices);
                 case Sensitivity:
                     double s = SensitivityOf(value);
                     return double.IsNaN(s) ? null : SensitivityText(s);
@@ -704,9 +710,10 @@ namespace LarpSlop
 
             // [controls] values, as larp takes them
             Values cv = FromLines(new List<string> { "keyboard_layout = PAD", "mouse_look = Off", "mouse_invert = on", "mouse_sensitivity = 1.35", "steering_ease = 150",
-                                                     "button_prompts = PlayStation", "raw_mouse = OFF" });
+                                                     "button_prompts = PlayStation", "raw_mouse = OFF", "vehicle_auto_center = Off" });
             check("controls: read", cv.Layout == "pad" && !cv.MouseLook && cv.Invert && cv.Sensitivity == 1.35 && cv.Ease == "150" && cv.Prompts == "playstation" &&
-                  !cv.RawMouse && cv.NotTaken.Count == 0, cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease + " " + cv.Prompts + " " + cv.RawMouse);
+                  !cv.RawMouse && cv.VehicleCamera == "off" && cv.NotTaken.Count == 0,
+                  cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease + " " + cv.Prompts + " " + cv.RawMouse + " " + cv.VehicleCamera);
             // the title's ray-traced moving shadows: on unless the file says off (`default`, no line, or a value larp does not take: the title's own)
             check("moving shadows: read", !FromLines(new List<string> { "rt_dynamic_shadows = OFF" }).MovingShadows && FromLines(new List<string>()).MovingShadows &&
                   FromLines(new List<string> { "rt_dynamic_shadows = default" }).MovingShadows && FromLines(new List<string> { "rt_dynamic_shadows = on" }).MovingShadows &&
@@ -723,11 +730,11 @@ namespace LarpSlop
             check("moving shadows: in place", string.Join("|", shadowLines.ToArray()) == "[untested]|rt_lod_light_shadows = default|rt_dynamic_shadows = off||[controls]|mouse_look = on",
                   string.Join("|", shadowLines.ToArray()));
             cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175",
-                                              "button_prompts = switch", "raw_mouse = maybe" });
+                                              "button_prompts = switch", "raw_mouse = maybe", "vehicle_auto_center = sometimes" });
             check("controls: values larp does not take are the defaults", cv.Layout == "pc" && cv.MouseLook && !cv.Invert && cv.Sensitivity == 1 && cv.Ease == "200" &&
-                  cv.Prompts == "auto" && cv.RawMouse && cv.NotTaken.Count == 6, string.Join(", ", cv.NotTaken.ToArray()));
+                  cv.Prompts == "auto" && cv.RawMouse && cv.VehicleCamera == "auto" && cv.NotTaken.Count == 7, string.Join(", ", cv.NotTaken.ToArray()));
             check("controls: no file, every default", FromLines(new List<string>()).Layout == "pc" && FromLines(new List<string>()).MouseLook &&
-                  FromLines(new List<string>()).RawMouse &&
+                  FromLines(new List<string>()).RawMouse && FromLines(new List<string>()).VehicleCamera == "auto" &&
                   FromLines(new List<string>()).Sensitivity == 1 && FromLines(new List<string>()).Ease == "200" && !FromLines(new List<string>()).Invert &&
                   FromLines(new List<string>()).Prompts == "auto", null);
             check("controls: button prompts by larp's other names", FromLines(new List<string> { "button_prompts = ps" }).Prompts == "playstation" &&
@@ -751,6 +758,7 @@ namespace LarpSlop
             // what the page may set
             check("set: controls", Checked(Layout, "pad") == "pad" && Checked(Layout, "x") == null && Checked(MouseLook, "OFF") == "off" && Checked(Invert, "on") == "on" &&
                   Checked(RawMouse, "off") == "off" && Checked(RawMouse, "maybe") == null && Checked(RawMouse, "default") == "default" &&
+                  Checked(VehicleCamera, "OFF") == "off" && Checked(VehicleCamera, "1") == null && Checked(VehicleCamera, "default") == "default" &&
                   Checked(Ease, "250") == "250" && Checked(Ease, "120") == null && Checked(Sensitivity, "1.3333") == "1.35" && Checked(Sensitivity, "0.1") == null &&
                   Checked(Sensitivity, "1") == "1" && Checked(Layout, "default") == "default" && Checked("frame_rate", "60") == null &&
                   Checked(Prompts, "keys") == "keys" && Checked(Prompts, "AUTO") == "auto" && Checked(Prompts, "ps") == null && Checked(Prompts, "default") == "default", null);

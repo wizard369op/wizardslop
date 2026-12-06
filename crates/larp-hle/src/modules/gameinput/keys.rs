@@ -8,7 +8,10 @@
 //! launcher (`crate::settings`), which hands them here ([`update`]); the
 //! poll thread takes a change at its next poll. With raw look on, in the
 //! world the mouse turns the camera directly instead (`super::camera`), and
-//! [`Look`] serves where that does not (menus, the weapon wheel).
+//! [`Look`] serves where that does not (menus, the weapon wheel). The PC
+//! layout's on-foot and vehicle keys follow where the player sits, on a
+//! build `apps/larp` reads that of on the title's thread ([`seat_seen`]);
+//! its switch key changes them by hand.
 //!
 //! Ported from our AMD VIctory fork (crates/victory-hle/src/modules/gameinput.rs:
 //! `PC_LAYOUT`, `KeyPad`, `Look` with its curve, `FrameClock`, `Steer`,
@@ -17,7 +20,7 @@
 //! launcher (`launcher/src/Controls.cs`); a test keeps the two the same.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use super::{
@@ -279,9 +282,12 @@ const ARROW_RIGHT: u8 = 0x27;
 /// `pc`: the keys of the PC game before this title (its default keyboard
 /// and mouse layout), each on the pad input that does that action in this
 /// title's default control scheme; sources: third-party control guides of
-/// both games, no first-party list was found. Caps Lock switches between
-/// on foot and in a vehicle; F only gets in and out (it switched too, and a
-/// failed entry left the keys in a vehicle on foot: the user's call).
+/// both games, no first-party list was found. The vehicle keys are in use
+/// at a vehicle's controls and the on-foot keys elsewhere, by themselves
+/// where the seat is read ([`seat_seen`]); Caps Lock switches between
+/// them by hand (on another build, the only way). F only gets in and out
+/// (it switched too, and a failed entry left the keys in a vehicle on foot:
+/// the user's call).
 ///
 /// `pad`: the stand-in pad larp had before (Enter A, W A S D the left
 /// stick, I J K L the right, Z and C the triggers).
@@ -426,6 +432,62 @@ static VERSION: AtomicU64 = AtomicU64::new(1);
 static MOUSE_LOOK: AtomicBool = AtomicBool::new(true);
 /// The PC layout's idea of whether the player is in a vehicle.
 static VEHICLE: AtomicBool = AtomicBool::new(false);
+/// This build's seat is read ([`seat_placed`]).
+static SEAT_READ: AtomicBool = AtomicBool::new(false);
+/// Where the player sat at the last read ([`Seat`] + 1; 0 none yet), and
+/// when (µs, `super::now`).
+static SEAT: AtomicU8 = AtomicU8::new(0);
+static SEAT_AT: AtomicU64 = AtomicU64::new(0);
+/// A read older than this is none: the title is not in play (a menu, a
+/// pause, a load), and the keys stay as they are.
+const SEAT_FRESH: u64 = 250_000;
+
+/// Where the local player sits, as the PC layout's keys care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    OnFoot,
+    /// At the wheel of a car, bike or boat.
+    Driver,
+    /// At the controls of a plane, helicopter or blimp.
+    Pilot,
+    /// In a vehicle, not at its controls: the on-foot keys (the mouse's
+    /// buttons aim and shoot from the seat).
+    Passenger,
+}
+
+impl Seat {
+    const ALL: [Seat; 4] = [Seat::OnFoot, Seat::Driver, Seat::Pilot, Seat::Passenger];
+
+    /// The vehicle keys are the ones for it.
+    fn at_the_controls(self) -> bool {
+        matches!(self, Seat::Driver | Seat::Pilot)
+    }
+}
+
+/// This build's seat is read: the PC layout's on-foot and vehicle keys
+/// follow it ([`seat_seen`]). `apps/larp` calls it once, before the title
+/// runs.
+pub fn seat_placed() {
+    if !SEAT_READ.swap(true, Ordering::Relaxed) {
+        tracing::info!("keyboard: the PC layout's keys follow the seat (the vehicle keys at a vehicle's controls, the on-foot keys elsewhere)");
+    }
+}
+
+/// Where the player sits now, read on the title's own thread while it is
+/// in play (`apps/larp`, after each look of its cameras).
+pub fn seat_seen(seat: Seat) {
+    SEAT.store(seat as u8 + 1, Ordering::Relaxed);
+    SEAT_AT.store(super::now().max(1), Ordering::Relaxed);
+}
+
+/// The seat last read, if it is fresh at `now` (µs).
+fn seat_now(now: u64) -> Option<Seat> {
+    let at = SEAT_AT.load(Ordering::Relaxed);
+    if !SEAT_READ.load(Ordering::Relaxed) || at == 0 || now.saturating_sub(at) >= SEAT_FRESH {
+        return None;
+    }
+    Seat::ALL.get(usize::from(SEAT.load(Ordering::Relaxed)).checked_sub(1)?).copied()
+}
 
 /// Changes the controls in force; the poll takes them at its next.
 pub(crate) fn update(change: impl FnOnce(&mut Controls)) {
@@ -454,10 +516,17 @@ pub(crate) fn status() -> String {
         return String::new();
     }
     let flip = ACTIONS.iter().position(|a| a.press == Press::Flip).map(|i| c.keys_of(i).to_vec()).unwrap_or_default();
-    let now = if VEHICLE.load(Ordering::Relaxed) { "in a vehicle" } else { "on foot" };
-    match flip.first() {
-        Some(&vk) => format!("The keys are the {now} keys now; {} switches.", key_shown(vk)),
-        None => format!("The keys are the {now} keys now; no key switches them."),
+    let now = if VEHICLE.load(Ordering::Relaxed) { "vehicle" } else { "on-foot" };
+    match (SEAT_READ.load(Ordering::Relaxed), flip.first()) {
+        (true, Some(&vk)) => format!(
+            "The {now} keys now. They follow the seat: the vehicle keys at the wheel, the on-foot keys on foot and as a passenger; {} switches by hand.",
+            key_shown(vk)
+        ),
+        (true, None) => {
+            format!("The {now} keys now. They follow the seat: the vehicle keys at the wheel, the on-foot keys on foot and as a passenger.")
+        }
+        (false, Some(&vk)) => format!("The {now} keys now; {} switches.", key_shown(vk)),
+        (false, None) => format!("The {now} keys now; no key switches them."),
     }
 }
 
@@ -707,6 +776,10 @@ pub(super) struct KeyPad {
     steer: Option<Steer>,
     /// The layout's idea of whether the player is in a vehicle.
     vehicle: bool,
+    /// The seat the keys follow now, and a new one seen since (µs), not
+    /// yet held for [`KeyPad::SEAT_HOLD`].
+    seat: Option<Seat>,
+    seat_new: Option<(Seat, u64)>,
     /// Keys and buttons down at the last poll, for presses.
     held: Vec<u8>,
     /// The last switch (µs): a second press soon after it is the same one.
@@ -720,6 +793,9 @@ pub(super) struct KeyPad {
 impl KeyPad {
     const DOUBLE_TAP: u64 = 500_000;
     const NOTICE: u64 = 2_500_000;
+    /// A seat held this long (µs) is followed: getting in, being pulled
+    /// out or thrown can show another for a frame or two.
+    const SEAT_HOLD: u64 = 200_000;
 
     pub(super) fn new() -> KeyPad {
         KeyPad {
@@ -731,6 +807,8 @@ impl KeyPad {
             look: None,
             steer: None,
             vehicle: false,
+            seat: None,
+            seat_new: None,
             held: Vec::new(),
             flipped_at: None,
             wheel: Wheel::default(),
@@ -767,6 +845,8 @@ impl KeyPad {
         }
         if c.layout != self.layout || c.layout == Layout::Pad {
             self.set_vehicle(false);
+            // (the PC layout follows the seat again from its next poll)
+            (self.seat, self.seat_new) = (None, None);
         }
         self.layout = c.layout;
         self.look = c.mouse_look.then(|| Look::new(c.sensitivity, c.invert, shape));
@@ -788,6 +868,43 @@ impl KeyPad {
         VEHICLE.store(vehicle, Ordering::Relaxed);
     }
 
+    /// The PC layout's keys follow where the player sits, `seat` at `now`
+    /// (µs; none: not known now, the keys stay): when it changes and holds
+    /// for [`KeyPad::SEAT_HOLD`], the vehicle keys at a vehicle's controls
+    /// and the on-foot keys elsewhere. The switch key changes them by hand
+    /// until the next change (an aircraft flown on the on-foot keys, say).
+    fn follow(&mut self, seat: Option<Seat>, now: u64) {
+        let Some(seat) = seat.filter(|_| self.layout == Layout::Pc) else {
+            self.seat_new = None;
+            return;
+        };
+        if Some(seat) == self.seat {
+            self.seat_new = None;
+            return;
+        }
+        match self.seat_new {
+            Some((new, since)) if new == seat => {
+                if now < since + Self::SEAT_HOLD {
+                    return;
+                }
+            }
+            _ => {
+                self.seat_new = Some((seat, now));
+                return;
+            }
+        }
+        (self.seat, self.seat_new) = (Some(seat), None);
+        let vehicle = seat.at_the_controls();
+        if vehicle != self.vehicle {
+            self.set_vehicle(vehicle);
+            tracing::info!(?seat, "keyboard: the {} keys, by the seat", if vehicle { "vehicle" } else { "on-foot" });
+            // A notice of a switch by hand is out of date now.
+            if self.notice_until.take().is_some() {
+                larp_gpu::overlay::hide_notice();
+            }
+        }
+    }
+
     /// The pad of the keys held and the mouse at `now` (µs), by the
     /// controls in force.
     pub(super) fn pad(&mut self, keys: &[u8], mouse: &Mouse, now: u64) -> PadState {
@@ -797,6 +914,7 @@ impl KeyPad {
             let c = controls();
             self.take(&c, *SHAPE);
         }
+        self.follow(seat_now(now), now);
         let pad = self.step(keys, mouse, now, larp_gpu::frame::current());
         if self.notice_until.is_some_and(|until| now >= until) {
             self.notice_until = None;
@@ -1018,6 +1136,48 @@ mod tests {
         // Opposite keys cancel.
         let s = press(&mut p, b"AD", 3);
         assert_eq!(s.left_x, 0.0);
+    }
+
+    #[test]
+    fn the_keys_follow_the_seat_and_caps_lock_overrides_until_it_changes() {
+        let mut p = pc();
+        // A seat is followed once it has held for a while.
+        p.follow(Some(Seat::Driver), 0);
+        assert!(!p.vehicle);
+        p.follow(Some(Seat::Driver), 100_000);
+        assert!(!p.vehicle);
+        p.follow(Some(Seat::Driver), 200_000);
+        assert!(p.vehicle);
+        let s = press(&mut p, b"W", 210_000);
+        assert_eq!((s.right_trigger, s.left_y), (1.0, 0.0));
+        // By hand back to the on-foot keys; the same seat keeps them.
+        press(&mut p, &[], 220_000);
+        press(&mut p, &[CAPS], 230_000);
+        assert!(!p.vehicle);
+        p.follow(Some(Seat::Driver), 500_000);
+        assert!(!p.vehicle);
+        // Not known (a pause): the keys stay, and a flicker is no change.
+        p.follow(None, 600_000);
+        p.follow(Some(Seat::OnFoot), 610_000);
+        p.follow(Some(Seat::Driver), 650_000);
+        p.follow(Some(Seat::Driver), 900_000);
+        assert!(!p.vehicle);
+        // Out, as a passenger: the on-foot keys (they ended the override).
+        p.follow(Some(Seat::Passenger), 1_000_000);
+        p.follow(Some(Seat::Passenger), 1_200_000);
+        assert_eq!(p.seat, Some(Seat::Passenger));
+        assert!(!p.vehicle);
+        let s = press(&mut p, b"W", 1_210_000);
+        assert_eq!((s.right_trigger, s.left_y), (0.0, 1.0));
+        // A pilot flies on the vehicle keys.
+        p.follow(Some(Seat::Pilot), 1_300_000);
+        p.follow(Some(Seat::Pilot), 1_500_000);
+        assert!(p.vehicle);
+        // The pad layout has no on-foot or vehicle keys.
+        let mut pad = pad_with(Controls { layout: Layout::Pad, mouse_look: false, ..Controls::default() });
+        pad.follow(Some(Seat::Driver), 0);
+        pad.follow(Some(Seat::Driver), 300_000);
+        assert!(!pad.vehicle);
     }
 
     #[test]
