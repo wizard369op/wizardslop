@@ -246,6 +246,18 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// The output size this run asks the title for, from `LARP_RESOLUTION` or
+/// the settings file; `None` leaves the title's own.
+pub fn requested_resolution() -> Option<(u32, u32)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    s.opts
+        .iter()
+        .find(|o| matches!(o.def.target, Target::OutputSize { .. }))
+        .and_then(Opt::written)
+        .map(size_of)
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
@@ -539,6 +551,15 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
+                // Below 3840x2160 the title's 4K interface layout (+0x638)
+                // at its size (+0x63C/+0x640): the interface keeps its
+                // place and scale, and the pool sized for it in
+                // apps\larp hooks.rs (ui_pool_for_resolution) holds it.
+                if (w, h) != (3840, 2160) {
+                    write(block, 0x638, Kind::Bool, 1.0);
+                    write(block, 0x63C, Kind::U32, 3840.0);
+                    write(block, 0x640, Kind::U32, 2160.0);
+                }
             }
             Target::UpscalerScale
             | Target::Reflex

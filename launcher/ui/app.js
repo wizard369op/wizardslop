@@ -1234,8 +1234,17 @@
       const set = s.settings || {};
       let h = srow('Performance panel', small('Shown from the start: frame rate, frame times and memory, top left. F9 shows and hides it in the game.'),
         togHTML(!!set.perfPanel, 'Performance panel', 'data-act="tog" data-set="perfPanel"', 'perfPanel'));
-      // (fixed: the game runs only at its own size on this console, and a smaller one stops it at its start)
-      h += srow('Resolution', small('Fixed. The game draws at the size it is made for on this console; a smaller one stops it at its start.'), '<b>3840 × 2160</b>');
+      // (the sizes larp takes; none picked: the game's own, or the one set in its F10 menu)
+      const size = set.resolution || '';
+      const radio = (v, label, full) => {
+        const on = size === v;
+        return '<button type="button" role="radio" data-value="' + v + '" data-key="resolution-' + (v || 'own') + '" aria-checked="' + on + '" tabindex="' + (on ? 0 : -1) + '"' +
+          (full ? ' title="' + full + '"' : '') + '>' + label + '</button>';
+      };
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-res">Resolution</span>' +
+        small('The size the game draws at. The game’s own is 3840 × 2160, or what you set in its F10 menu; a size picked here overrides it.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('', 'The game’s own') + radio('2560x1440', '1440p', '2560 × 1440') +
+        radio('1920x1080', '1080p', '1920 × 1080') + radio('1664x936', '936p', '1664 × 936') + radio('1280x720', '720p', '1280 × 720') + '</div></div></div>';
       h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
       h += srow('Frame rate', small('Fixed.'), '<b>30 fps</b>');
       return h;

@@ -39,6 +39,83 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// The interface pool's size, on 2 MiB pages, for two 3840x2160 surfaces of
+/// the title's 4K interface layout and two `w x h` RGBA8 targets, 64 KiB
+/// tiled (`SW_64KB_D_X`, 128x128 pixels a tile). The title breaks at
+/// `+0x247AF2D` when more than `0x1FFFFF` bytes of the pool are left over
+/// (wizardslop #3). From upstream larp 5a6b1df.
+pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
+    let surface_64k = |sw: u32, sh: u32| -> u64 {
+        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
+    };
+    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    total.next_multiple_of(2 << 20) as u32
+}
+
+/// Sizes the Series X (`+0x247AD4A`) or Series S (`+0x247AD45`) interface
+/// pool of the retail build for an output size other than the console's
+/// own, so the title does not break at `+0x247AF2D` (0x80000003) as it
+/// starts.
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
+    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+        return;
+    }
+    let pool = ui_pool_bytes_for(w, h);
+    let bytes = pool.to_le_bytes();
+    let (rva, expected, replacement) = if series_s {
+        (
+            UI_POOL_S,
+            [0xB8, 0x00, 0x00, 0x20, 0x05],
+            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
+        )
+    } else {
+        (
+            UI_POOL_X,
+            [0xB9, 0x00, 0x00, 0x00, 0x04],
+            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
+        )
+    };
+    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
+    match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
+        Ok(()) => {
+            tracing::info!(
+                width = w,
+                height = h,
+                pool_mb = pool >> 20,
+                "hook: UI memory pool patched for custom resolution"
+            );
+            println!(
+                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
+                pool >> 20
+            );
+        }
+        Err(e) => {
+            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ui_pool_tests {
+    use super::ui_pool_bytes_for;
+
+    #[test]
+    fn ui_pool_matches_known_console_and_1440p_sizes() {
+        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
+        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
+        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
