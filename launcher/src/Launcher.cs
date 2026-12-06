@@ -442,6 +442,10 @@ namespace LarpSlop
             set["seriesSBlocked"] = seriesSBlocked;
             set["frameRate"] = Switches.FrameRate(store);
             set["frameRateExtra"] = Switches.ExtraFrameRate(store.Text("extra", "")) ?? "";      // (it wins over frameRate)
+            set["compileThreads"] = Switches.Compile(store);
+            set["compileThreadsOwn"] = Switches.OwnWorkers(Environment.ProcessorCount);             // (what "auto" and "max"
+            set["compileThreadsMost"] = Switches.MostWorkers(Environment.ProcessorCount);           //  are on this PC)
+            set["compileThreadsExtra"] = Switches.ExtraWorkers(store.Text("extra", "")) ?? "";     // (it wins over compileThreads)
             set["skipIntro"] = store.Flag("skip_intro", false);
             set["stretch"] = store.Flag("stretch", false);
             set["keepGameTaa"] = store.Flag("keep_game_taa", false);
@@ -640,6 +644,11 @@ namespace LarpSlop
                     // (one of the title's caps; the default one, or anything else, is kept as none picked)
                     string rate = Convert.ToString(value, CultureInfo.InvariantCulture);
                     store.Set("frame_rate", Array.IndexOf(Switches.FrameRates, rate) >= 0 && rate != Switches.FrameRateDefault ? rate : null);
+                    break;
+                case "compileThreads":
+                    // (the most, the memory's, or nothing: larp's own count)
+                    string pick = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    store.Set("compile_threads", pick == Switches.CompileMax || pick == Switches.CompileMemory ? pick : null);
                     break;
                 case "extra": store.Set("extra", (Convert.ToString(value) ?? "").Replace("\r", "")); break;
                 case "autoUpdate":

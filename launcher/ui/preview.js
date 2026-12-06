@@ -18,7 +18,8 @@
 //            settings-controls-pad (pad keys) settings-controls-capture (a key being changed) settings-controls-refused (F10
 //            pressed for it) settings-controls-conflict (a key bound twice, keys and the mouse changed) settings-controls-nomouse
 //            (mouse look off) settings-controls-running (the game running: read-only) settings-controls-error (a change not saved)
-//            settings-caches settings-caches-running settings-advanced
+//            settings-caches settings-caches-max (the most compile threads picked) settings-caches-memory (those the memory
+//            fits) settings-caches-extra (a count the Extra switches set) settings-caches-running settings-advanced
 //            settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
 //   log      log (the last session) log-crash log-cap60 (a session at the 60 fps cap) log-filtered (warnings, a search) log-following (the running game's)
 //            log-compiling (the first start's count, live) log-empty
@@ -228,7 +229,8 @@
     save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves' },
     lastSession: null,
     busy: null,
-    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', skipIntro: false, stretch: false,
+    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', compileThreads: 'auto', compileThreadsOwn: 12, compileThreadsMost: 16,
+                compileThreadsExtra: '', skipIntro: false, stretch: false,
                 keepGameTaa: false, extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
@@ -345,6 +347,10 @@
   }
   if (hash === 'settings-display-extra') { state.settings.frameRate = '60'; state.settings.extra = 'LARP_FRAME_RATE=50'; state.settings.frameRateExtra = '50'; }
   if (hash === 'settings-display-more') { state.settings.skipIntro = true; CTL.firstPerson = true; }
+  // the most compile threads picked, or those the memory fits; and a count the Extra switches set over it
+  if (hash === 'settings-caches-memory') { state.settings.compileThreads = 'memory'; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
+  if (hash === 'settings-caches-max' || hash === 'settings-caches-extra') { state.settings.compileThreads = 'max'; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
+  if (hash === 'settings-caches-extra') { state.settings.extra = 'LARP_PIPELINE_WORKERS=1'; state.settings.compileThreadsExtra = '1'; }
   if (hash === 'log-empty') state.sessions = [];
   if (hash === 'settings-controls-pad') CTL.layout = 'pad';
   if (hash === 'settings-controls-conflict') {
@@ -633,6 +639,10 @@
             var r = '';
             String(msg.value || '').split('\n').forEach(function (l) { var m = /^\s*LARP_FRAME_RATE\s*=\s*0*([1-9]\d?)\s*$/i.exec(l); if (m && +m[1] <= 60) r = m[1]; });
             state.settings.frameRateExtra = r;
+            // (as Switches.ExtraWorkers: the last LARP_PIPELINE_WORKERS line)
+            var w = '';
+            String(msg.value || '').split('\n').forEach(function (l) { var m = /^\s*LARP_PIPELINE_WORKERS\s*=\s*(.*?)\s*$/i.exec(l); if (m) w = m[1]; });
+            state.settings.compileThreadsExtra = w;
           }
           push();
         }

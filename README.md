@@ -66,6 +66,18 @@ of the game.
     now keeps its shape, with black bars beside it or above and below (from
     upstream larp). On, it is stretched to fill, as it was before
     (`LARP_STRETCH=1`).
+- Settings, Caches, Compile threads (from 0.3.5) picks how many processor
+  threads compile the pipelines:
+  - Automatic, the default: three quarters of them, as in every LARPSLOP up
+    to 0.3.3.
+  - Maximum: all of them, 24 at most (`LARP_PIPELINE_WORKERS` set to that).
+  - Less memory: no more than the PC's memory fits, 4 with 16 GB, 6 with
+    24 GB, 12 with 32 GB (`LARP_PIPELINE_MEMORY_CAP=1`). 0.3.4 did this for
+    everyone, which made the first start take two to three times as long on
+    a PC with 16 or 24 GB. Pick it if the PC runs out of memory or the game
+    closes while compiling.
+  A `LARP_PIPELINE_WORKERS` line in the Extra switches overrides all three,
+  and the setting says so.
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it. SDL starts in the background (from 0.3.0): when it takes
@@ -203,9 +215,12 @@ run waves of 32 and 64 lanes:
   decorations, lighting tables) waits for its pipeline instead of being
   dropped; the driver's pipeline blobs are kept per card and driver.
 - From upstream larp 1.1.11 (LARPSLOP 0.3.4):
-  - Pipelines are made by as many workers as the processors and the free
-    memory allow, more while the game is held at its menu, compute programs
-    first. The graphics pipelines the game drew are remembered and, memory
+  - Pipelines: compute programs are made first. Upstream's count of workers
+    by the processors and the installed memory, more while the game is held
+    at its menu, was the default in 0.3.4 only; from 0.3.5 it is
+    `LARP_PIPELINE_MEMORY_CAP=1` (the launcher's Less memory), and the
+    workers are three quarters of the processor threads again.
+    The graphics pipelines the game drew are remembered and, memory
     allowing, kept loaded from the next start
     (`LARP_KEEP_DRAWN_PIPELINES=0` doesn't).
     `LARP_PIPELINE_CACHE_DIR`, or `pipeline_cache_dir` in the game's

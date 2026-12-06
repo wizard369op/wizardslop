@@ -413,6 +413,36 @@ namespace LarpSlop
             return rate;
         }
 
+        // The threads larp makes pipelines on (crates\larp-gpu\src\pipeline\make.rs, worker_count). With no switch
+        // larp takes three quarters of the processor threads, 2 to 24, whatever the PC's memory (as every LARPSLOP
+        // up to 0.3.3; 0.3.4 capped them by the memory, which made a 16 GB PC three times as slow). Settings, Caches
+        // may pick instead:
+        //   max     LARP_PIPELINE_WORKERS = one for every processor thread, 2 to 24 (the most larp takes)
+        //   memory  LARP_PIPELINE_MEMORY_CAP=1: no more than the memory lets compile at once (4 up to 16 GB, 6 up to
+        //           24, 12 up to 32, 16 up to 64, 24 above), each driver compile holding about 0.5 GB while it runs
+        // A LARP_PIPELINE_WORKERS line in the Extra switches wins over all three (larp reads the count first).
+        public const string Workers = "LARP_PIPELINE_WORKERS", MemoryCap = "LARP_PIPELINE_MEMORY_CAP";
+        public const string CompileAuto = "auto", CompileMax = "max", CompileMemory = "memory";
+
+        // What Settings picked: CompileMax, CompileMemory, or CompileAuto (none picked, or anything else in the store).
+        public static string Compile(Store store)
+        {
+            string pick = store.Text("compile_threads", CompileAuto);
+            return pick == CompileMax || pick == CompileMemory ? pick : CompileAuto;
+        }
+
+        // larp's own count and the most, on a PC of `threads` processor threads.
+        public static int OwnWorkers(int threads) { return Math.Min(Math.Max(threads * 3 / 4, 2), 24); }
+        public static int MostWorkers(int threads) { return Math.Min(Math.Max(threads, 2), 24); }
+
+        // The count the Extra switches set, which wins over Settings' (the last LARP_PIPELINE_WORKERS passed on), or null.
+        public static string ExtraWorkers(string extra)
+        {
+            string count = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == Workers) count = p.Value;
+            return count;
+        }
+
         // Settings, Display's switches that are no line of the game's settings file: each is off unless the store says on,
         // and on is NAME=1 in the run (catalog.rs: SKIP_INTRO, STRETCH, KEEP_GAME_TAA). Store key, switch.
         //   skip_intro     the intro movie is put on its last frame before its first is shown (crates\larp-hle\src\
@@ -460,6 +490,9 @@ namespace LarpSlop
             e["LARP_DATA_DIR"] = Places.Data;
             e["LARP_PLAIN_SAVES"] = "1";
             e["LARP_FRAME_RATE"] = FrameRate(store);
+            string compile = Compile(store);
+            if (compile == CompileMax) e[Workers] = MostWorkers(Environment.ProcessorCount).ToString(CultureInfo.InvariantCulture);
+            else if (compile == CompileMemory) e[MemoryCap] = "1";
             if (cacheDir != null) e["LARP_CACHE_DIR"] = cacheDir;
             if (store.Flag("perf_panel", false)) e["LARP_PERF_OVERLAY"] = "1";
             string size = store.Text("resolution", "");
@@ -601,6 +634,31 @@ namespace LarpSlop
             check("frame rate: the Extra switches win", Get(ForRun(s, knows, null, null, null), "LARP_FRAME_RATE") == "50", Get(ForRun(s, knows, null, null, null), "LARP_FRAME_RATE"));
             check("frame rate: the Extra switches' one", ExtraFrameRate(s.Text("extra", "")) == "50" && ExtraFrameRate("LARP_PIPELINE_WORKERS=1") == null &&
                   ExtraFrameRate("LARP_FRAME_RATE=0") == null && ExtraFrameRate(null) == null, ExtraFrameRate(s.Text("extra", "")));
+
+            // the compile threads: larp's own count unless Settings picked the most or the memory's, the Extra switches' over it
+            s.Set("extra", "");
+            run = ForRun(s, knows, null, null, null);
+            check("compile threads: none picked", !run.ContainsKey(Workers) && !run.ContainsKey(MemoryCap) && Compile(s) == CompileAuto, Compile(s));
+            s.Set("compile_threads", "max");
+            string most = MostWorkers(Environment.ProcessorCount).ToString(CultureInfo.InvariantCulture);
+            run = ForRun(s, knows, null, null, null);
+            check("compile threads: the most", Get(run, Workers) == most && !run.ContainsKey(MemoryCap) && Compile(s) == CompileMax, Get(run, Workers));
+            check("compile threads: 2 to 24", MostWorkers(1) == 2 && MostWorkers(2) == 2 && MostWorkers(16) == 16 && MostWorkers(24) == 24 && MostWorkers(32) == 24 &&
+                  MostWorkers(0) == 2, MostWorkers(32).ToString(CultureInfo.InvariantCulture));
+            check("compile threads: larp's own", OwnWorkers(1) == 2 && OwnWorkers(4) == 3 && OwnWorkers(12) == 9 && OwnWorkers(16) == 12 && OwnWorkers(32) == 24 &&
+                  OwnWorkers(64) == 24, OwnWorkers(16).ToString(CultureInfo.InvariantCulture));
+            s.Set("compile_threads", "memory");
+            run = ForRun(s, knows, null, null, null);
+            check("compile threads: by the memory", Get(run, MemoryCap) == "1" && !run.ContainsKey(Workers) && Compile(s) == CompileMemory, Json.Write(run));
+            s.Set("compile_threads", "max");
+            s.Set("extra", "LARP_PIPELINE_WORKERS=4\nlarp_pipeline_workers = 1");
+            check("compile threads: the Extra switches win", Get(ForRun(s, knows, null, null, null), Workers) == "1" && ExtraWorkers(s.Text("extra", "")) == "1" &&
+                  ExtraWorkers("LARP_FRAME_RATE=30") == null && ExtraWorkers(null) == null, Get(ForRun(s, knows, null, null, null), Workers));
+            s.Set("extra", "");
+            s.Set("compile_threads", "all");
+            run = ForRun(s, knows, null, null, null);
+            check("compile threads: not a choice", !run.ContainsKey(Workers) && !run.ContainsKey(MemoryCap) && Compile(s) == CompileAuto, Compile(s));
+            s.Set("compile_threads", null);
 
             // the console: the Series X unless the store says the Series S
             Store c = new Store();

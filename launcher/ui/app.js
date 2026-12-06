@@ -1359,6 +1359,20 @@
         { cls: 'danger', ic: clearing === what ? 'spin' : '', spin: clearing === what, why: why || (clearing ? 'Wait until the current job has finished.' : '') });
       h += srow('Pipelines', small('Compiled by the first start for your graphics card and driver, kept for the next starts.'), size(c.pipelines) + clear('pipelines', 'clearPipelines'));
       h += srow('Shaders', small('The game’s shaders, translated by the first start, kept for the next starts.'), size(c.shaders) + clear('shaders', 'clearShaders'));
+      // (no switch: larp takes three quarters of the processor threads. Maximum: LARP_PIPELINE_WORKERS = one for every
+      // thread, 24 at most. Less memory: LARP_PIPELINE_MEMORY_CAP=1, no more than the PC's memory lets compile at once.
+      // A LARP_PIPELINE_WORKERS line in the Extra switches wins over all three)
+      const set = s.settings || {}, cmp = set.compileThreads === 'max' || set.compileThreads === 'memory' ? set.compileThreads : 'auto';
+      const own = set.compileThreadsOwn || 0, most = set.compileThreadsMost || 0, over = set.compileThreadsExtra || '';
+      const radio = (v, label) => '<button type="button" role="radio" data-value="' + v + '" data-key="compileThreads-' + v + '" aria-checked="' + (cmp === v) +
+        '" tabindex="' + (cmp === v ? 0 : -1) + '">' + label + '</button>';
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-cmp">Compile threads</span>' +
+        small('How many processor threads compile the pipelines, each taking about 0.5 GB of memory while it does. Automatic: three quarters of them' +
+          (own ? ' (' + own + ' here)' : '') + '. Maximum: all of them' + (most ? ' (' + most + ' here)' : '') + '. Less memory: no more than this PC’s memory fits ' +
+          '(4 with 16 GB, 6 with 24 GB, 12 with 32 GB), slower. Pick it if the PC runs out of memory or the game closes while compiling.') +
+        (over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_PIPELINE_WORKERS=' + esc(over) + ': the game uses that instead.</span></p>' : '') +
+        '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-cmp" data-set="compileThreads">' + radio('memory', 'Less memory') +
+        radio('auto', 'Automatic') + radio('max', 'Maximum') + '</div></div></div>';
       h += srow('Cache folder', pathHTML((s.paths || {}).cache || ''), sbtn('Open', 'open', { ic: 'out', data: ' data-what="cache"', key: 'open-cache' }));
       return h;
     },

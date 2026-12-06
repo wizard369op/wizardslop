@@ -1620,21 +1620,37 @@ fn next() -> Arc<Pending> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 ///
-/// Fewer on a PC with less memory ([`default_workers_for`]), and more
-/// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// `LARP_PIPELINE_MEMORY_CAP=1` (off unless set): fewer on a PC with less
+/// memory ([`default_workers_for`]), and more while the title is held at
+/// its menu ([`hold_workers_for`]): the second count, of which those past
+/// the first leave when the hold ends. Upstream larp counts so from
+/// v1.1.11 on; here it is asked for, as it took a 16 GiB PC from 12 workers
+/// to 4 and a 24 GiB one to 6 (16 threads), three times and twice as long.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    // `LARP_PIPELINE_WORKERS=<1..=24>`: that many, held or not, in place of the counts by
-    // processors and memory (1: one compile at a time, for a driver that faults with several).
+    // `LARP_PIPELINE_WORKERS=<1..=24>`: that many, held or not, in place of the count by
+    // processors (1: one compile at a time, for a driver that faults with several).
     let asked = std::env::var("LARP_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (workers, while_held) = match asked {
-        Some(n) => (n.clamp(1, 24), n.clamp(1, 24)),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
-    };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    let by_memory = std::env::var_os("LARP_PIPELINE_MEMORY_CAP").is_some_and(|v| v != "0");
+    let (workers, while_held) = workers_for(asked, by_memory, logical, ram_gib);
+    tracing::info!(workers, while_held, by_memory, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// The workers, and those while the title is held at its menu: the count
+/// asked for; else, capped by memory, [`default_workers_for`] and
+/// [`hold_workers_for`]; else three quarters of the logical processors, 2
+/// to 24, held or not.
+fn workers_for(asked: Option<usize>, by_memory: bool, logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
+    match asked {
+        Some(n) => (n.clamp(1, 24), n.clamp(1, 24)),
+        None if by_memory => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => {
+            let workers = (logical * 3 / 4).clamp(2, 24);
+            (workers, workers)
+        }
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -1653,7 +1669,7 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
-/// Default pipeline compiler worker count: scaled to CPU threads AND capped by
+/// With `LARP_PIPELINE_MEMORY_CAP`, the pipeline compiler worker count: scaled to CPU threads AND capped by
 /// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
 /// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
 ///
@@ -1903,6 +1919,27 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn workers_go_by_the_processors_unless_a_count_or_the_memory_cap_is_asked_for() {
+        // Neither asked for: three quarters of the processors, 2 to 24, whatever the memory, held or not.
+        assert_eq!(workers_for(None, false, 16, Some(15)), (12, 12));
+        assert_eq!(workers_for(None, false, 16, Some(31)), (12, 12));
+        assert_eq!(workers_for(None, false, 12, Some(15)), (9, 9));
+        assert_eq!(workers_for(None, false, 32, Some(31)), (24, 24));
+        assert_eq!(workers_for(None, false, 64, None), (24, 24));
+        assert_eq!(workers_for(None, false, 1, Some(7)), (2, 2));
+        // The memory cap: fewer on a PC with less memory, more while held where the memory lets.
+        assert_eq!(workers_for(None, true, 16, Some(15)), (4, 4));
+        assert_eq!(workers_for(None, true, 16, Some(23)), (6, 6));
+        assert_eq!(workers_for(None, true, 16, Some(31)), (12, 12));
+        assert_eq!(workers_for(None, true, 16, Some(63)), (12, 16));
+        // A count asked for wins over both, 1 to 24.
+        assert_eq!(workers_for(Some(1), true, 16, Some(15)), (1, 1));
+        assert_eq!(workers_for(Some(16), true, 16, Some(15)), (16, 16));
+        assert_eq!(workers_for(Some(0), false, 16, Some(31)), (1, 1));
+        assert_eq!(workers_for(Some(99), false, 16, Some(31)), (24, 24));
     }
 
     #[test]
