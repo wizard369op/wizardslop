@@ -148,11 +148,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        // One of the option's own values, by its text (as the catalog
+        // says), or a part from 0.33 to 1.
+        Target::UpscalerScale => match s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())) {
+            Some(c) => Some(c.value),
+            None => text.trim().parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)),
+        },
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -217,7 +218,7 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(larp_gpu::dlss::DEFAULT_SCALE)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),

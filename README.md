@@ -105,6 +105,17 @@ run waves of 32 and 64 lanes:
   game's folder. `LARP_FSR_PATH` and `LARP_DLSS_PATH` still name a folder.
   LARPSLOP's zip brings AMD's signed FidelityFX DLLs in `fsr\`, with AMD's
   license (`fsr\license.md`).
+- FSR and DLSS draw at the quality size unless told otherwise (from LARPSLOP
+  0.2.7): two thirds of each side of the output, the size the game's own
+  upscaler draws at on the console (2560 × 1440 for a 3840 × 2160 output). It
+  was performance, half of each side, which looked blurry. In the game, F10,
+  Upscaler mode and Upscaler sharpening change it; `LARP_UPSCALER_SCALE`
+  (quality, balanced, performance, ultra performance, or a part from 0.33 to
+  1) overrides it.
+- Frame generation (off unless turned on: F10, Frame generation) keeps the
+  game's interface out of the generated pictures and spaces the pictures it
+  shows evenly (from upstream larp). `LARP_FG_HUDLESS=0` and
+  `LARP_FG_PACE_MADE=0` turn each back to how it was.
 - Phone calls play their voices (from upstream larp).
 - The title's idle and lowest threads run at below normal, so they are not
   starved behind the layer's own threads (`LARP_TITLE_PRIORITIES=0` leaves the

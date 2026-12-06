@@ -66,10 +66,17 @@ pub const FSR: u32 = 2;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
+/// The render size asked for when the settings ask for none, as a part of
+/// the output size: quality, the part the title's own upscaler renders at
+/// on both consoles. (Performance, 0.5, was this fork's first default: at
+/// a 1920x1080 output FSR then upscales from 960x544, a picture players
+/// found blurry.)
+pub const DEFAULT_SCALE: f64 = 2.0 / 3.0;
+
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new((DEFAULT_SCALE as f32).to_bits());
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
