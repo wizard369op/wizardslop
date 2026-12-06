@@ -172,6 +172,32 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
+/// A buffer view's structure stride, whether it is raw, and its format;
+/// `None` if `view` is not a buffer view. (From upstream larp eab4d21.)
+fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            (d[..10].try_into().ok()?, *unordered)
+        }
+        _ => return None,
+    };
+    // SAFETY: buffer views' union members.
+    Some(unsafe {
+        if unordered {
+            let d = uav_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+        } else {
+            let d = srv_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+        }
+    })
+}
+
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -3500,11 +3526,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -3518,6 +3540,41 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         )
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host (`buffer_uav`) and translated
+/// shaders read untyped buffers through raw handles. A view with no
+/// description is taken as raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be ([`null_uav_buffer_raw`]): GPU-based validation reports a
+/// typed null under a raw handle ("UAV Dimension Expected: RawBuffer,
+/// UAV Dimension In Descriptor: TypedBuffer"). From upstream larp eab4d21.
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -3635,4 +3692,47 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A null unordered buffer view is of the kind the view it stands for
+    /// would have been made: raw for a raw or structured view (made raw on
+    /// the host, and read through raw handles), typed for a typed one.
+    /// (Upstream larp eab4d21/df1c3be, without its null-kind cache.)
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+                assert!(b.NumElements > 0);
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
+        // A view with no description: raw, as most buffer reads are.
+        assert!(is_raw(null_uav_buffer_desc(&View::Unordered(0, 0, None))), "no description");
+    }
 }

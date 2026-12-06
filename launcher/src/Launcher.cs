@@ -148,6 +148,12 @@ namespace LarpSlop
         // the updater (Update.cs): its checks start once the window has a handle
         readonly Updater updater;
         bool updaterStarted;
+        // the keyboard and the mouse (Controls.cs): what the game's settings file said when last read, why it could not
+        // be read or written ({kind: "read" | "write", detail}), and the count of reads (the page's own changes wait on it)
+        GameControls.Values controls;
+        Dictionary<string, object> controlsError;
+        int controlsRead;
+        string controlsNotTaken = "";
 
         public MainForm(string selftest, string updatedFrom)
         {
@@ -173,6 +179,7 @@ namespace LarpSlop
                 game = GameInfo.Read(Earlier.GameExe());
                 offered = game != null;
             }
+            ReadControls();
             // The PC check, off the window's thread, as soon as the window has a handle to hand its answer to (not in
             // the self-test: it makes D3D12 devices).
             if (selftest == null) HandleCreated += delegate { if (!pcStarted) { pcStarted = true; PcProbe(); } };
@@ -441,6 +448,7 @@ namespace LarpSlop
             sc["exists"] = File.Exists(Shell.ShortcutPath);
             s["shortcut"] = sc;
             s["compat"] = PcState();
+            s["controls"] = ControlsState();
             s["extraNote"] = Switches.Note(store.Text("extra", ""));
             s["setupError"] = setupError ?? "";
             s["release"] = release != null;
@@ -503,6 +511,8 @@ namespace LarpSlop
                     case "play": Play(); break;
                     case "stopGame": if (gameRun != null) gameRun.Stop(); break;
                     case "sizes": MeasureCaches(); break;
+                    // Settings, Controls shown: the game's settings file read again (it may have been changed by hand)
+                    case "controlsRead": ReadControls(); Push(); break;
                     // A cache is cleared only from its confirm in Settings (the page sends confirmed: true from the
                     // dialog's yes and from nowhere else).
                     case "clearPipelines": ClearCache("pipelines", Str(m, "confirmed") == "True"); break;
@@ -552,22 +562,31 @@ namespace LarpSlop
             int t7, p7 = Compat.SelfTest(failures, out t7); add(p7, t7);      // the PC check's rules on made-up PCs
             int t8, p8 = Updates.SelfTest(failures, out t8); add(p8, t8);      // versions, the releases page, signatures, a folder updated
             int t9, p9 = SaveImport.SelfTest(failures, out t9); add(p9, t9);   // saves found, brought in, a failure put back
-            string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
+            int t10, p10 = GameControls.SelfTest(failures, out t10); add(p10, t10); // the keys' tables, larp's ini edit, key lists
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 600 };
             t.Tick += delegate
             {
                 t.Stop();
-                // (the last two come from app.js: the drawers' headers it writes, the stage's buttons it draws from the
-                // state; a script that failed leaves them 0)
-                web.Run("[document.querySelector('#app').dataset.screen, document.querySelector('#wordmark').textContent, " +
-                        "getComputedStyle(document.body).backgroundColor, document.querySelectorAll('.drawer > .dh').length, " +
-                        "document.querySelectorAll('#s-actions button, #s-actions .play').length].join('|')",
-                    delegate (string result)
-                    {
-                        string ground = string.Format("rgb({0}, {1}, {2})", Ground.R, Ground.G, Ground.B);
-                        bool ok = result != null && result.Contains(ground + "|3|") && !result.EndsWith("|0") && passed == total;
-                        Result(ok ? 0 : 1, tests + " | page " + (result ?? "(no answer)") + " | runtime " + web.RuntimeVersion);
-                    });
+                // the page's capture of a key (app.js) names keys as GameControls.BrowserCodes and MouseButtons do
+                web.Run("window.LarpSlop && LarpSlop.keyCodes ? LarpSlop.keyCodes() : ''", delegate (string codes)
+                {
+                    object v;
+                    string got = codes != null && Json.Read("{\"v\":" + codes + "}").TryGetValue("v", out v) ? v as string : null, want = GameControls.PageCodes();
+                    total++;
+                    if (got == want) passed++; else failures.Add("controls: the page's key codes differ from GameControls.BrowserCodes: " + (got ?? "(no answer)"));
+                    string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
+                    // (the last two come from app.js: the drawers' headers it writes, the stage's buttons it draws from the
+                    // state; a script that failed leaves them 0)
+                    web.Run("[document.querySelector('#app').dataset.screen, document.querySelector('#wordmark').textContent, " +
+                            "getComputedStyle(document.body).backgroundColor, document.querySelectorAll('.drawer > .dh').length, " +
+                            "document.querySelectorAll('#s-actions button, #s-actions .play').length].join('|')",
+                        delegate (string result)
+                        {
+                            string ground = string.Format("rgb({0}, {1}, {2})", Ground.R, Ground.G, Ground.B);
+                            bool ok = result != null && result.Contains(ground + "|3|") && !result.EndsWith("|0") && passed == total;
+                            Result(ok ? 0 : 1, tests + " | page " + (result ?? "(no answer)") + " | runtime " + web.RuntimeVersion);
+                        });
+                });
             };
             t.Start();
         }
@@ -625,6 +644,16 @@ namespace LarpSlop
                     // (remembered for the next start of the launcher; the page needs no new state for it)
                     string t = Convert.ToString(value);
                     if (t == "play" || t == "settings" || t == "log") { store.Set("last_tab", t); store.Save(); }
+                    return;
+                // the keyboard and the mouse: kept in the game's settings file, not the launcher's store
+                case "control":
+                    Dictionary<string, object> c = value as Dictionary<string, object>;
+                    if (c != null) SetControl(Str(c, "name"), Str(c, "value"));
+                    return;
+                case "keysDefault":
+                    // (the layout's keys, those that say anything but `default`)
+                    string layout = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    if (layout == "pc" || layout == "pad") ResetKeys(layout);
                     return;
                 default: return;
             }
@@ -788,6 +817,95 @@ namespace LarpSlop
             return c;
         }
 
+        // ---------------------------------------------------------------- the keyboard and the mouse (Controls.cs)
+
+        // The game's settings file read again: at the start, when Settings shows Controls, after each change, and once the
+        // game has closed (its F10 menu changes the same lines). Lines larp does not take are logged once each time they
+        // change.
+        void ReadControls()
+        {
+            string error;
+            controls = GameControls.Read(GameControls.FilePath, out error);
+            controlsRead++;
+            controlsError = error != null ? ControlsError("read", error) : null;
+            if (error != null) LauncherLog.Write("controls: " + Places.Short(GameControls.FilePath) + " could not be read, the defaults are shown: " + error);
+            string notTaken = string.Join("; ", controls.NotTaken.ToArray());
+            if (notTaken != controlsNotTaken && notTaken.Length > 0)
+                LauncherLog.Write("controls: lines in " + Places.Short(GameControls.FilePath) + " larp does not take, shown as their defaults: " + notTaken);
+            controlsNotTaken = notTaken;
+        }
+
+        static Dictionary<string, object> ControlsError(string kind, string detail)
+        {
+            Dictionary<string, object> e = new Dictionary<string, object>();
+            e["kind"] = kind;
+            e["detail"] = SaveImport.Hide(detail);      // (no folder or name of the player's on the page)
+            return e;
+        }
+
+        // state.controls: the values as larp takes them; every action with its keys and its default ones (both layouts,
+        // in the contract's order); each key name as shown; whether the game runs (the page is read-only then: larp
+        // would write over a change at its next menu change); what went wrong; the count of reads.
+        Dictionary<string, object> ControlsState()
+        {
+            GameControls.Values v = controls;
+            Dictionary<string, object> c = new Dictionary<string, object>();
+            c["layout"] = v.Layout;
+            c["mouseLook"] = v.MouseLook;
+            c["sensitivity"] = v.Sensitivity;
+            c["invert"] = v.Invert;
+            c["steeringEase"] = v.Ease;
+            List<object> actions = new List<object>();
+            foreach (GameControls.Act a in GameControls.All)
+            {
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["id"] = a.Id;
+                d["layout"] = a.Layout;
+                d["mode"] = a.Mode;
+                d["label"] = a.Label;
+                d["keys"] = v.KeysFor(a);
+                d["def"] = a.Default;
+                actions.Add(d);
+            }
+            c["actions"] = actions;
+            c["shown"] = GameControls.Shown();
+            c["running"] = gameRun != null;
+            c["error"] = controlsError;
+            c["read"] = controlsRead;
+            return c;
+        }
+
+        // One setting from the page (the file's key and the page's value), written when it is one the launcher writes.
+        void SetControl(string name, string value)
+        {
+            string line = GameControls.Checked(name, value);
+            if (line == null) { LauncherLog.Write("controls: " + name + " = " + value + " is not one the launcher writes; nothing written"); return; }
+            WriteControls(new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>(name, line) }, name + " = " + line);
+        }
+
+        // "Reset all keys": the layout's keys, those whose line says anything but `default`, in one write.
+        void ResetKeys(string layout)
+        {
+            string error;
+            GameControls.Values now = GameControls.Read(GameControls.FilePath, out error);
+            List<KeyValuePair<string, string>> changes = GameControls.Defaults(now, layout);
+            if (error != null || changes.Count == 0) { ReadControls(); Push(); return; }
+            WriteControls(changes, "every " + layout + " key to its default (" + changes.Count + " lines)");
+        }
+
+        // The changes written, then the file read again. Not while the game runs: larp would write over them at its next
+        // menu change (the page is read-only then and says so).
+        void WriteControls(List<KeyValuePair<string, string>> changes, string what)
+        {
+            if (gameRun != null) { LauncherLog.Write("controls: " + what + " not written, the game runs"); Push(); return; }
+            string error = GameControls.Write(GameControls.FilePath, changes);
+            if (error == null) LauncherLog.Write("controls: " + what);
+            else LauncherLog.Write("controls: " + what + " could not be written to " + Places.Short(GameControls.FilePath) + ": " + error);
+            ReadControls();
+            if (error != null) controlsError = ControlsError("write", error);
+            Push();
+        }
+
         // ---------------------------------------------------------------- the game
 
         void SetBusy(Dictionary<string, object> b) { Ui(delegate { busy = b; Push(); }); }
@@ -939,6 +1057,8 @@ namespace LarpSlop
                 busy = null;
                 gameRun = null;
                 runningLog = null;
+                // the controls as the game's F10 menu may have left them
+                ReadControls();
                 // the pipelines the game's menu waited on: left unfinished, this cache folder's next start is a first
                 // start still; all made, it is not
                 string dir = CacheDir();

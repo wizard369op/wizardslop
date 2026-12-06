@@ -226,6 +226,7 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    pointer: host::Pointer,
 }
 
 impl Source for Sdl {
@@ -240,6 +241,10 @@ impl Source for Sdl {
 
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
+    }
+
+    fn mouse(&mut self, hold: bool) -> super::Mouse {
+        self.pointer.read(hold)
     }
 
     /// Leaves the speeds for the thread, which owns SDL.
@@ -270,6 +275,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                pointer: host::Pointer::default(),
             }))
         }
         Ok(Err(why)) => Err(why),

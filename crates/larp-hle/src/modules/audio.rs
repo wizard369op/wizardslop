@@ -924,8 +924,8 @@ fn voice_log(xma: &Xma) {
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
+/// helper and submission threads run above normal too (in upstream larp,
+/// with its helper priority switch on), and on a CPU of 8 cores their ten-odd
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who

@@ -612,7 +612,7 @@ button.upd:hover { background: rgba(246, 241, 232, 0.15); border-color: rgba(255
 .srow .nm { color: var(--text); }
 .srow .sk small { display: block; line-height: 1.4; }
 .srow .sv { flex-wrap: nowrap; }
-.srow .sv > span:not(.state) { white-space: nowrap; }
+.srow .sv > span:not(.state):not(.range) { white-space: nowrap; }
 .srow.top { align-items: flex-start; padding-top: 16px; }
 .srow.top .sv { padding-top: 2px; }
 .srow.col { flex-direction: column; align-items: stretch; gap: 10px; padding: 16px 0; }
@@ -642,15 +642,62 @@ textarea.code:focus-visible { outline: 2px solid var(--light-hi); outline-offset
 .snote .ic { width: 16px; height: 16px; margin-top: 1px; color: var(--warn); stroke-width: 2.4; }
 .snote[hidden] { display: none; }
 
-/* the keys, shown on asking */
-.keys { padding: 6px 0 14px; border-bottom: 1px solid var(--line); }
-.keys section + section { margin-top: 14px; }
-.keys h4 { margin: 10px 0 4px; font-size: 13.5px; font-weight: 600; color: var(--text); }
-.keys dl { margin: 0; }
-.keys dl > div { display: flex; align-items: center; gap: 14px; min-height: 30px; font-size: 13.5px; color: var(--text-2); }
-.keys dt { flex: none; width: 132px; display: flex; align-items: center; gap: 4px; }
-.keys dd { margin: 0; }
-.keys .kw { margin-left: 4px; font-size: 12.5px; color: var(--text-3); }
+/* Controls: the line over the settings that says where else they are */
+.sintro { margin: 14px 0 2px; font-size: 13.5px; line-height: 1.45; color: var(--text-3); }
+/* a row that can't be changed now (its control says why) */
+.srow.is-off .nm { color: var(--text-3); }
+
+/* look sensitivity: a cream track up to the value */
+.range { display: inline-flex; align-items: center; gap: 12px; }
+.range input[type="range"] { -webkit-appearance: none; appearance: none; width: 160px; height: 26px; margin: 0; background: transparent; cursor: pointer; }
+.range input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--light) 0, var(--light) var(--fill, 30%), rgba(255, 255, 255, 0.18) var(--fill, 30%));
+}
+.range input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 18px; height: 18px; margin-top: -7px; border-radius: 50%; border: 0;
+  background: var(--light-hi); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+}
+.range input[type="range"]:focus-visible { outline-offset: 4px; }
+.range input[type="range"]:disabled { cursor: default; opacity: 0.45; }
+.range output { min-width: 38px; text-align: right; font-size: 14px; font-weight: 600; color: var(--text); }
+.range input:disabled + output { color: var(--text-3); }
+
+/* the keys: each action's label, its keys in a box that takes a new one, and a way back to its default */
+.srow.keys-h { border-bottom: 0; }
+.keys { padding: 0 0 14px; border-bottom: 1px solid var(--line); }
+.keys section + section { margin-top: 10px; }
+.keys h4 { margin: 4px 0 2px; font-size: 13.5px; font-weight: 600; color: var(--text); }
+.krow { display: grid; grid-template-columns: minmax(0, 1fr) auto 30px; align-items: center; column-gap: 6px; min-height: 38px; }
+.kl { min-width: 0; display: flex; flex-direction: column; font-size: 13.5px; line-height: 1.35; color: var(--text-2); }
+.kl .kc { font-size: 12.5px; color: var(--warn); }
+.kl .kc .sep { margin: 0 5px; color: inherit; opacity: 0.7; }
+.kb {
+  min-width: 92px; height: 32px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px;
+  border: 1px solid transparent; border-radius: 8px; background: transparent;
+  color: var(--text); cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.kb:hover { background: var(--glass); border-color: var(--line-2); }
+.kb:focus-visible { outline-offset: 1px; }
+.kb[aria-disabled="true"] { cursor: default; }
+.kb[aria-disabled="true"]:hover { background: transparent; border-color: transparent; }
+.kb[aria-disabled="true"] kbd { opacity: 0.6; }
+.kb .knone { padding: 0 6px; font-size: 13px; color: var(--text-3); }
+/* waiting for a key: the box in cream */
+.krow.is-cap .kb { min-width: 132px; justify-content: center; border-color: var(--light); background: rgba(246, 241, 232, 0.1); box-shadow: 0 0 0 3px rgba(246, 241, 232, 0.1); }
+/* (its own ring shows where the keyboard is: no focus ring around it too) */
+.krow.is-cap .kb:focus-visible { outline: none; }
+.kb .kwait { padding: 0 6px; font-size: 13px; font-weight: 600; color: var(--light-hi); }
+.kd { display: flex; justify-content: flex-end; }
+.kd .ib { width: 30px; height: 30px; border-radius: 8px; }
+.kd .ib .ic { width: 16px; height: 16px; }
+.kd .ib[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.kd .ib[aria-disabled="true"]:hover { background: transparent; border-color: transparent; color: var(--text-2); }
+.khint { margin: 0 36px 6px 0; display: flex; justify-content: flex-end; align-items: flex-start; gap: 7px; font-size: 12.5px; line-height: 1.4; color: var(--text-3); text-align: right; }
+.khint .ic { width: 15px; height: 15px; margin-top: 1px; color: var(--warn); stroke-width: 2.4; }
 .keys-also { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; color: var(--text-3); }
 .keys-also span { display: inline-flex; align-items: center; gap: 4px; }
 kbd {
@@ -660,6 +707,7 @@ kbd {
   background: rgba(255, 255, 255, 0.07);
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
   font-family: var(--f-text); font-size: 11.5px; font-weight: 600; color: var(--text);
+  white-space: nowrap;
 }
 
 /* About */

@@ -9,6 +9,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DisplayConfigGetDeviceInfo,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +25,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -772,6 +777,13 @@ fn bury(finished: u64) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For the memory line (`crate::shadow::memory_line`): the objects that
+/// wait for a submission to finish now ([`RETIRED`]; upstream also counts
+/// its `RETIRED_RELEASE`, which this tree does not have).
+pub(crate) fn retired_waiting() -> usize {
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline creations and trims): said
 /// once when the host device is removed ([`log_removal_context`]), with
@@ -1398,6 +1410,73 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Native driver blob compatibility for the adapter selected by D3D12.
+pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+    // SAFETY: the live adapter fills a descriptor with value fields.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // The LUID addresses this adapter in the current boot. Windows returns a
+    // device interface path, which identifies the instance across boots.
+    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: desc.AdapterLuid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header starts a writable packet of its declared size.
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    if status != 0 {
+        tracing::debug!(status, "host adapter: no display device interface path");
+        return None;
+    }
+    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
+    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+        .ok()? as u64;
+    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+}
+
+fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+        || desc.VendorId == 0
+        || desc.DeviceId == 0
+        || driver == 0
+    {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let mut hash = blake3::Hasher::new();
+    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
+        hash.update(&id.to_le_bytes());
+    }
+    for &unit in &name[..end] {
+        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+        hash.update(&unit.to_le_bytes());
+    }
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    assert_eq!(a.adapter, restarted.adapter);
+    assert_eq!(a.adapter, recased.adapter);
+    assert_ne!(a.adapter, other_adapter.adapter);
+    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
 fn create() -> windows::core::Result<Host> {
     // What the run was given, before anything here can fail (`LARP_CONFIG_LINE=0`: not said).
     crate::configline::log();
@@ -1448,6 +1527,10 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        let native = !on_wine();
+        // PIX can also launch this process with the GPU capturer already loaded.
+        let pix = native
+            && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -1505,6 +1588,9 @@ fn create() -> windows::core::Result<Host> {
             // `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`. Set before any translation.
             let rdna2 = amd && !rdna4 && !crate::byteviews::offered(&device);
             larp_shader::emit::set_host_rdna2(rdna2);
+            // Any other AMD card (RX 7000, RX 9000) leaves out the pipelines AMD's newer
+            // drivers hang or crash on (`LARP_SKIP_PIPELINES`'s default; #8, #10).
+            crate::pipeline::set_amd_skip(amd && !rdna2);
             if rdna {
                 tracing::info!(
                     forms = larp_shader::emit::host_rdna_float(),
@@ -1547,6 +1633,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if native {
+            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3094,9 +3183,8 @@ struct Deferred {
     /// recorded behind the list's submission, counted once it has run.
     texture_backs: Vec<crate::copyback::Back>,
     /// For `crate::copyback`: the ranges of readback objects the list
-    /// declared written (copy, start, end), one entry per copy spanning
-    /// them.
-    readbacks: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// declared written, grouped by the copy for each generation.
+    readbacks: Vec<crate::copyback::readbacks::Writes>,
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
@@ -5064,6 +5152,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             }
             match what {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                    // Apply the same predicate as for the word in guest memory.
                     if wait.holds_for(*v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
@@ -10312,23 +10401,27 @@ impl HostList {
 
     /// For `crate::copyback`: the list declares `[address, address + len)`
     /// of the readback object whose copy is `shadow` written (shader
-    /// writes, a copy into it): copied back behind its submission. Kept as
-    /// one span per copy.
+    /// writes, a copy into it): copied back behind its submission.
     pub(crate) fn note_readback(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address.saturating_add(len);
+        if address == end {
+            return;
+        }
         let mut d = self.deferred();
-        match d.readbacks.iter_mut().find(|(s, _, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some(r) => {
-                r.1 = r.1.min(address);
-                r.2 = r.2.max(end);
+        match d.readbacks.iter_mut().find(|writes| std::sync::Arc::ptr_eq(&writes.shadow, shadow)) {
+            Some(writes) => writes.insert(address, end),
+            None => {
+                d.readbacks.push(crate::copyback::readbacks::Writes {
+                    shadow: shadow.clone(),
+                    ranges: vec![(address, end)],
+                });
             }
-            None => d.readbacks.push((shadow.clone(), address, end)),
         }
     }
 
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
         self.deferred().readbacks.clone()
     }
 
@@ -10336,6 +10429,11 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn land_readbacks_for_test(&self) {
+        read_backs(self);
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -12310,6 +12408,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -13080,6 +13179,63 @@ impl Host {
         }
     }
 
+    /// Title memory synchronized with enhanced barriers. Creating the buffer
+    /// with an initial layout keeps copies and shader accesses in the same
+    /// barrier model, including when a copy destination becomes a source in
+    /// one ExecuteCommandLists scope.
+    pub(crate) fn owned_title_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer, with a live heap for a placed allocation.
+        let made = unsafe {
+            if let Some((heap, offset)) = placement {
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else {
+                crate::made::at("card buffer", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                ).map(|()| {
+                    if let Some(buffer) = &buffer {
+                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        note_buffer("unordered access", buffer, size);
+                    }
+                })
+            }
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed over the whole of a heap of its own in the card's
     /// memory, with the heap: the buffer's bytes are the heap's, so a
@@ -13259,8 +13415,35 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    if unseen_cursor(message, lparam.0) {
+        return LRESULT(1);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// The pointer is held, unseen, in the window that has focus (the mouse
+/// turns the camera, `larp-hle` gameinput's keys).
+static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the pointer is to be unseen over our windows (the input's
+/// poll, which holds it in the window).
+pub fn hide_cursor(hidden: bool) {
+    CURSOR_HIDDEN.store(hidden, Ordering::Release);
+}
+
+/// For the procedure of a window (the title's, through `larp-hle`, or
+/// ours): true if `message` asks for the pointer's shape over the window's
+/// picture while the pointer is to be unseen; it is then set to none and
+/// the message goes no further.
+pub fn unseen_cursor(message: u32, lparam: isize) -> bool {
+    const HTCLIENT: isize = 1;
+    if message != WM_SETCURSOR || lparam & 0xFFFF != HTCLIENT || !CURSOR_HIDDEN.load(Ordering::Acquire) {
+        return false;
+    }
+    // SAFETY: plain call; no shape.
+    unsafe { SetCursor(None) };
+    true
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or
@@ -13415,3 +13598,6 @@ fn pump() {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod wait_test_support;

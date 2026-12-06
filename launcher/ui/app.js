@@ -112,6 +112,7 @@
     page: '<path d="M6.5 3.6h7.4l3.6 3.6v13.2h-11z"/><path d="M13.6 3.6v3.9h3.9"/><path d="M9.2 12.2h5.6M9.2 15.6h5.6"/>',
     shield: '<path d="M12 3.6l6.8 2.7v5.2c0 4.2-2.8 7.4-6.8 8.9-4-1.5-6.8-4.7-6.8-8.9V6.3z"/>',
     ext: '<path d="M8.4 15.6l7.2-7.2M9.8 8.4h5.8v5.8"/>',
+    undo: '<path d="M9 5.5L5 9.5l4 4"/><path d="M5 9.5h9a4.75 4.75 0 0 1 0 9.5h-3"/>',
   };
   function icon(name, cls) {
     return '<svg class="ic ' + (cls || '') + '" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + ICON[name] + '</svg>';
@@ -1184,7 +1185,7 @@
 
   const CATS = [['game', 'Game', 'disc'], ['display', 'Display', 'monitor'], ['controls', 'Controls', 'pad'],
                 ['caches', 'Caches', 'stack'], ['advanced', 'Advanced', 'code'], ['about', 'About', 'info']];
-  let cat = 'game', keysOpen = false;
+  let cat = 'game';
 
   // A setting goes to the host as set{key, value}; the line at the foot of the pane says it was kept.
   let savedTimer = 0;
@@ -1279,12 +1280,39 @@
       h += srow('Window', small('Opens no larger than your screen. Alt+Enter: borderless window.'), '');
       return h;
     },
-    controls: function () {
-      let h = srow('Keyboard', small('Works as a pad while the game’s window has focus.'),
-        '<button class="btn sm" type="button" data-act="keys" data-key="keys" aria-expanded="' + keysOpen + '" aria-controls="keys">' + (keysOpen ? 'Hide' : 'Show') + icon(keysOpen ? 'chevU' : 'chevD') + '</button>');
-      if (keysOpen) h += keysHTML();
-      h += srow('Xbox pads', small('Work too. Once one is used, the keyboard stops acting as a pad until the game starts again.'), '');
-      return h;
+    controls: function (s) {
+      const c = ctl(s), pc = c.layout !== 'pad';
+      // while the game runs: nothing here changes (larp would write over it), and every control says why
+      const why = c.running ? RUNNING : '';
+      const off = (w) => (w ? ' aria-disabled="true" title="' + esc(w) + '"' + (c.running ? ' aria-describedby="ctl-why"' : '') : '');
+      const radio = (seg, now, v, label, w, full) => '<button type="button" role="radio" data-value="' + v + '" data-key="' + seg + '-' + v + '" aria-checked="' + (now === v) +
+        '" tabindex="' + (now === v ? 0 : -1) + '"' + (w ? off(w) : full ? ' title="' + full + '"' : '') + '>' + label + '</button>';
+      let h = c.running ? '<p class="swhy" id="ctl-why" role="status">' + icon('info') + esc(RUNNING) + '</p>'
+                        : '<p class="sintro">The same settings are in the game’s F10 menu, on its Controls and Keys pages.</p>';
+      if (c.error) h += '<p class="snote">' + icon('bang') + '<span>' + esc(ctlError(c.error)) + '</span></p>';
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-kbl">Keyboard layout</span>' +
+        small(pc ? 'Keys as on a PC: one set on foot, one in a vehicle.' : 'Each key is a pad button, on foot and in a vehicle alike.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-kbl" data-seg="kbLayout">' + radio('kbl', c.layout, 'pc', 'PC keys and mouse', why) +
+        radio('kbl', c.layout, 'pad', 'Pad keys', why) + '</div></div></div>';
+      // (a row's name greys only where it does not apply: the mouse's rows while mouse look is off, steering ease with pad keys;
+      // while the game runs every control is dimmed instead, and the note at the top says why)
+      const noMouse = why || (c.mouseLook ? '' : 'Mouse look is off.');
+      h += srow('Mouse look', small('The mouse turns the camera. In the game the pointer is hidden while its window has focus; Alt+Tab lets it go.'),
+        togHTML(c.mouseLook, 'Mouse look', 'data-act="ctog" data-ctl="mouse_look"' + (why ? off(why) : ''), 'mouseLook'));
+      h += srow('<span id="l-sens">Look sensitivity</span>', small(c.mouseLook ? '1.00 is the default.' : 'Mouse look is off.'),
+        '<span class="range"><input type="range" min="0.25" max="3" step="0.05" data-in="sens" data-key="sens" aria-labelledby="l-sens"' +
+        (noMouse ? ' disabled title="' + esc(noMouse) + '"' : '') + '><output data-out="sens" aria-hidden="true"></output></span>', c.mouseLook ? '' : 'is-off');
+      h += srow('Invert vertical look', small(c.mouseLook ? 'Moving the mouse forward looks down.' : 'Mouse look is off.'),
+        togHTML(c.invert, 'Invert vertical look', 'data-act="ctog" data-ctl="mouse_invert"' + (noMouse ? off(noMouse) : ''), 'mouseInvert'), c.mouseLook ? '' : 'is-off');
+      // steering ease: the PC layout's steer keys in a vehicle
+      const noEase = why || (pc ? '' : 'Only with PC keys and mouse.');
+      h += '<div class="srow col' + (pc ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-ease">Steering ease</span>' +
+        small('In a vehicle, Steer left and Steer right turn to full over this time, not at once.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-ease" data-seg="ease">' +
+        EASES.map((v) => radio('ease', c.steeringEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
+      h += srow('Xbox and PlayStation pads', small('Work too, together with the keyboard and mouse.'), '');
+      if (c.running) capture = null;
+      return h + keysHTML(c, why);
     },
     caches: function (s) {
       const c = s.caches || {}, b = s.busy, why = busyWhy(s);
@@ -1348,25 +1376,234 @@
     return sbtn('Check now', 'updCheck', { ic: 'refresh', key: 'upd-act' });
   }
 
-  // the keys, shown on asking: the pad the keyboard stands in for, and the keys larp keeps for itself
-  const KEYS = {
-    buttons: [['Enter', 'A'], ['Backspace', 'B'], ['X', 'X'], ['Y', 'Y'], ['Q', 'LB'], ['E', 'RB'], ['Z', 'LT'], ['C', 'RT'], ['Esc', 'Menu'], ['Tab', 'View']],
-    sticks: [['W A S D', 'Left stick'], ['I J K L', 'Right stick'], ['F', 'Left stick click'], ['H', 'Right stick click'], ['↑ ↓ ← →', 'D-pad']],
-    also: [['F9', 'performance panel'], ['F10', 'settings menu'], ['Alt Enter', 'borderless window']],
+  // ---------------------------------------------------------------- Settings, Controls: the keyboard and the mouse
+  //
+  // The host keeps them in the game's own settings file (Controls.cs), the one the F10 menu's Controls and Keys pages
+  // write. state.controls: the values as larp takes them, every action of both layouts with its keys and its default
+  // ones (the contract's order), each key name as shown, whether the game runs (then nothing here changes: larp would
+  // write over it), what went wrong, and a count of the host's reads. A setting goes as set{key: 'control', value:
+  // {name: <the file's key>, value}}; "Reset all keys" as set{key: 'keysDefault', value: <layout>}.
+
+  const RUNNING = 'The game is running: change these in its F10 menu.';
+  const EASES = ['off', '100', '150', '200', '250', '300'];
+  // KeyboardEvent.code -> larp's key name (Controls.cs BrowserCodes: the build's self-check compares the two). Escape
+  // cancels a capture; any other code is not taken.
+  const CODE = (() => {
+    const m = { Enter: 'Enter', NumpadEnter: 'Enter', Tab: 'Tab', Backspace: 'Backspace', Space: 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left',
+                ArrowRight: 'Right', ShiftLeft: 'Shift', ShiftRight: 'RShift', ControlLeft: 'Ctrl', ControlRight: 'RCtrl', AltLeft: 'Alt', AltRight: 'RAlt',
+                CapsLock: 'CapsLock', Insert: 'Insert', Delete: 'Delete', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+                NumpadMultiply: 'NumMultiply', NumpadAdd: 'NumAdd', NumpadSubtract: 'NumSubtract', NumpadDecimal: 'NumDecimal', NumpadDivide: 'NumDivide',
+                Semicolon: 'Semicolon', Equal: 'Equals', Comma: 'Comma', Minus: 'Minus', Period: 'Period', Slash: 'Slash', Backquote: 'Backquote',
+                BracketLeft: 'LBracket', Backslash: 'Backslash', BracketRight: 'RBracket', Quote: 'Quote', IntlBackslash: 'IntlBackslash' };
+    for (let i = 0; i < 26; i++) { const l = String.fromCharCode(65 + i); m['Key' + l] = l; }
+    for (let i = 0; i < 10; i++) { m['Digit' + i] = String(i); m['Numpad' + i] = 'Num' + i; }
+    for (let i = 1; i <= 12; i++) if (i !== 9 && i !== 10) m['F' + i] = 'F' + i;
+    return m;
+  })();
+  const MOUSE = ['LMB', 'MMB', 'RMB', 'Mouse4', 'Mouse5'];          // MouseEvent.button 0 to 4
+  // the keys refused, and why (the rest that have no name: NOT_TAKEN)
+  const WINDOWS_KEY = 'The Windows key is Windows’ own.';
+  const REFUSED = { F9: 'F9 shows LARPSLOP’s performance panel in the game.', F10: 'F10 is LARPSLOP’s settings menu in the game.',
+                    MetaLeft: WINDOWS_KEY, MetaRight: WINDOWS_KEY, OSLeft: WINDOWS_KEY, OSRight: WINDOWS_KEY };
+  const NOT_TAKEN = 'LARPSLOP can’t use that key.';
+  const ARROW = { Up: '↑', Down: '↓', Left: '←', Right: '→' };
+  // the groups each layout's keys are listed in (in the contract's order within each)
+  const STICK = /^pad_(ls_|rs_|up$|down$|left$|right$|l3$|r3$)/;
+  const KGROUPS = {
+    pc: [['On foot', (a) => a.mode === 'foot' || a.mode === 'aiming'], ['In a vehicle', (a) => a.mode === 'vehicle'], ['On foot and in a vehicle', (a) => a.mode === 'both']],
+    pad: [['Buttons', (a) => !STICK.test(a.id)], ['Sticks and D-pad', (a) => STICK.test(a.id)]],
   };
-  function kbd(k) {
-    return k.split(' ').map((x) => '<kbd>' + esc(x) + '</kbd>').join('');
+
+  // the controls of the state, with a change on its way to the host shown until the host has read the file again
+  let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
+  let pending = null;            // {id, keys, read}: a key just set, until the host's next read
+  function ctl(s) {
+    const c = Object.assign({ layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', actions: [], shown: {}, running: false, error: null, read: 0 },
+                            (s && s.controls) || {});
+    if (pending && pending.read !== c.read) pending = null;
+    c.actions = c.actions.map((a) => (pending && a.id === pending.id ? Object.assign({}, a, { keys: pending.keys }) : a));
+    return c;
   }
-  function keysHTML() {
-    const list = (rows) => '<dl>' + rows.map((r) => '<div><dt>' + kbd(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd></div>').join('') + '</dl>';
-    return '<div class="keys" id="keys"><section><h4>Buttons</h4>' + list(KEYS.buttons) + '</section><section><h4>Sticks and D-pad</h4>' + list(KEYS.sticks) + '</section>' +
-      '<p class="keys-also">' + KEYS.also.map((r) => '<span>' + kbd(r[0]) + ' ' + esc(r[1]) + '</span>').join('') + '</p></div>';
+  function ctlError(e) {
+    return e.kind === 'read' ? 'Couldn’t read the game’s settings file, so the defaults are shown: ' + e.detail
+                             : 'Couldn’t save the change: ' + e.detail;
   }
+  const keyName = (c, k) => c.shown[k] || k;
+  const keysSaid = (c, keys) => (keys.length ? keys.map((k) => keyName(c, k)).join(', ') : 'no key');
+  const sameKeys = (a, b) => a.length === b.length && a.every((k) => b.indexOf(k) >= 0);
+  function chip(c, k) {
+    const t = esc(keyName(c, k));
+    return ARROW[k] ? '<kbd title="' + t + '"><span aria-hidden="true">' + ARROW[k] + '</span><span class="sr">' + t + '</span></kbd>' : '<kbd>' + t + '</kbd>';
+  }
+  // two actions one key presses at the same time: one layout, and modes that meet (on foot and aiming meet; both meets all)
+  const meet = (a, b) => a.layout === b.layout && (a.mode === 'both' || b.mode === 'both' || a.mode === b.mode || (a.mode !== 'vehicle' && b.mode !== 'vehicle'));
+
+  // the keys of the layout: each action's label, its keys in a box that takes a new one, and a way back to its default
+  function keysHTML(c, why) {
+    const layout = c.layout === 'pad' ? 'pad' : 'pc';
+    const list = c.actions.filter((a) => a.layout === layout);
+    if (capture && !list.some((a) => a.id === capture.id)) capture = null;
+    const off = why ? ' aria-disabled="true" title="' + esc(why) + '" aria-describedby="ctl-why"' : '';
+    const row = (a) => {
+      const cap = !!capture && capture.id === a.id;
+      const also = list.filter((b) => b !== a && meet(a, b) && b.keys.some((k) => a.keys.indexOf(k) >= 0)).map((b) => esc(b.label));
+      const keys = a.keys.length ? a.keys.map((k) => chip(c, k)).join('') : '<span class="knone">No key</span>';
+      const back = keysSaid(c, a.def);
+      let h = '<div class="krow' + (cap ? ' is-cap' : '') + '"><span class="kl">' + esc(a.label) + (also.length ? '<small class="kc">also ' + also.join(SEP) + '</small>' : '') + '</span>' +
+        '<button class="kb" type="button" data-act="capture" data-id="' + a.id + '" data-key="key-' + a.id + '" aria-label="' +
+        esc(a.label + ': ' + (cap ? 'press the new key' : keysSaid(c, a.keys) + '. Change')) + '"' + (cap ? ' aria-describedby="khint"' : off) + '>' +
+        (cap ? '<span class="kwait">Press a key…</span>' : keys) + '</button><span class="kd">' +
+        (!cap && !sameKeys(a.keys, a.def) ? '<button class="ib" type="button" data-act="keyDefault" data-id="' + a.id + '" data-key="keydef-' + a.id + '" aria-label="' +
+          esc(a.label + ': back to ' + back) + '"' + (off || ' title="Back to ' + esc(back) + '"') + '>' + icon('undo') + '</button>' : '') + '</span></div>';
+      if (cap) h += '<p class="khint" id="khint" role="status">' + (capture.note ? icon('bang') + '<span>' + esc(capture.note) + '</span>'
+                                                                               : '<span>Mouse buttons and the wheel count on this box. Esc cancels.</span>') + '</p>';
+      return h;
+    };
+    const changed = list.some((a) => !sameKeys(a.keys, a.def));
+    const sw = (c.actions.filter((a) => a.id === 'switch_mode')[0] || { keys: [] }).keys;
+    const note = 'Choose one, then press the new key or mouse button.' +
+      (layout === 'pc' && sw.length ? ' ' + sw.map((k) => keyName(c, k)).join(' or ') + ' switches between the keys on foot and in a vehicle.' : '');
+    let h = srow('Keys', small(esc(note)), sbtn('Reset all keys', 'keysDefault', { cls: 'quiet', ic: 'undo', why: why || (changed ? '' : 'Every key is at its default.') }), 'keys-h');
+    h += '<div class="keys" id="keys">' + KGROUPS[layout].map((g, i) => {
+      const rows = list.filter(g[1]);
+      return '<section aria-labelledby="kg-' + i + '"><h4 id="kg-' + i + '">' + g[0] + '</h4>' + rows.map(row).join('') + '</section>';
+    }).join('');
+    const k = (x) => '<kbd>' + x + '</kbd>';
+    h += '<p class="keys-also"><span>' + k('F9') + ' performance panel</span><span>' + k('F10') + ' settings menu</span><span>' + k('Alt') + k('Enter') +
+      ' borderless window</span></p></div>';
+    return h;
+  }
+
+  // a setting kept in the game's settings file
+  const control = (name, value) => setting('control', { name: name, value: value });
+  SEGS.kbLayout = (v) => { capture = null; control('keyboard_layout', v); };
+  SEGS.ease = (v) => control('steering_ease', v);
+
+  // the pane drawn again (a capture began, ended or refused a key), the focus on the action's key box
+  function redrawControls(focusId) {
+    if (openId !== 'settings' || cat !== 'controls' || !S) return;
+    renderSettings(DRAWERS.settings.body, S);
+    const b = focusId && $('[data-key="key-' + focusId + '"]', DRAWERS.settings.body);
+    if (b) b.focus();
+  }
+  function startCapture(id) {
+    const c = ctl(S);
+    if (c.running) return;
+    capture = { id: id, note: '' };
+    redrawControls(id);
+  }
+  function endCapture(focus) {
+    if (!capture) return;
+    const id = capture.id;
+    capture = null;
+    redrawControls(focus ? id : null);
+  }
+  // the key taken: the action's only key from now on
+  let swallowUp = '', swallowClick = false, ctrlTimer = 0;
+  function bind(name) {
+    const id = capture.id;
+    clearTimeout(ctrlTimer); ctrlTimer = 0;
+    capture = null;
+    pending = { id: id, keys: [name], read: ctl(S).read };
+    control('key_' + id, name);
+    redrawControls(id);
+  }
+  function refuse(note) { capture.note = note; redrawControls(capture.id); }
+
+  // While a capture is on, every key goes to it, before the page's own keys (the drawer's Esc and Tab, the radios'
+  // arrows) and the browser's: the key's name is taken, Esc cancels, the rest is refused with why. A mouse button or a
+  // wheel notch on the capturing box is taken too; a click anywhere else cancels (and does what it does).
+  window.addEventListener('keydown', (e) => {
+    if (!capture) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!modal.hidden) { capture = null; return; }
+    if (e.repeat) return;
+    if (e.code === 'Escape') { clearTimeout(ctrlTimer); ctrlTimer = 0; endCapture(true); return; }
+    // (AltGr comes as a left Ctrl then a right Alt, at once: a left Ctrl waits a moment for the right Alt)
+    if (e.code === 'ControlLeft') { swallowUp = e.code; clearTimeout(ctrlTimer); ctrlTimer = setTimeout(() => { if (capture) bind('Ctrl'); }, 40); return; }
+    const name = CODE[e.code];
+    if (name) { swallowUp = e.code; bind(name); return; }
+    refuse(REFUSED[e.code] || NOT_TAKEN);
+  }, true);
+  // (the key's release goes nowhere: a Space or Enter let go on the box would start a capture again)
+  window.addEventListener('keyup', (e) => {
+    if (!capture && e.code !== swallowUp) return;
+    if (e.code === swallowUp) swallowUp = '';
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  window.addEventListener('mousedown', (e) => {
+    swallowClick = false;
+    if (!capture) return;
+    const box = e.target.closest && e.target.closest('[data-act="capture"]');
+    if (!box || box.dataset.id !== capture.id) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    swallowClick = e.button === 0;              // (the click that follows is the binding's, not a new capture)
+    if (MOUSE[e.button]) bind(MOUSE[e.button]); else refuse(NOT_TAKEN);
+  }, true);
+  window.addEventListener('click', (e) => {
+    if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopImmediatePropagation(); return; }
+    if (capture && !(e.target.closest && e.target.closest('.krow.is-cap'))) { capture = null; setTimeout(() => redrawControls(null), 0); }
+  }, true);
+  // (the side buttons go nowhere: no back or forward)
+  window.addEventListener('mouseup', (e) => { if (e.button === 3 || e.button === 4) e.preventDefault(); }, true);
+  window.addEventListener('wheel', (e) => {
+    if (!capture || !e.deltaY) return;
+    const box = e.target.closest && e.target.closest('[data-act="capture"]');
+    if (!box || box.dataset.id !== capture.id) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    bind(e.deltaY < 0 ? 'WheelUp' : 'WheelDown');
+  }, { capture: true, passive: false });
+  window.addEventListener('blur', () => endCapture(false));
+
+  const keyCapture = (el) => { if (!capture || capture.id !== el.dataset.id) startCapture(el.dataset.id); };
+  function keyDefault(el) {
+    const a = ctl(S).actions.filter((x) => x.id === el.dataset.id)[0];
+    if (!a) return;
+    pending = { id: a.id, keys: a.def, read: ctl(S).read };
+    control('key_' + a.id, 'default');
+    redrawControls(a.id);
+  }
+  function keysDefault() {
+    const pad = ctl(S).layout === 'pad';
+    dialog({
+      title: 'Reset all keys?', lead: 'Every key in the ' + (pad ? 'pad keys' : 'PC keys and mouse') + ' list goes back to its default.',
+      yes: 'Reset all keys', no: 'Cancel', onYes: () => setting('keysDefault', pad ? 'pad' : 'pc'),
+    });
+  }
+  // a switch kept in the game's settings file (data-ctl: its key there)
+  function ctlToggle(el) {
+    const on = el.getAttribute('aria-checked') !== 'true';
+    el.setAttribute('aria-checked', String(on));
+    const st = el.previousElementSibling;
+    if (st && st.classList.contains('state')) st.textContent = on ? 'On' : 'Off';
+    control(el.dataset.ctl, on ? 'on' : 'off');
+  }
+
+  // look sensitivity: the slider's fill and its value with two decimals
+  function rangeOut(r) {
+    r.style.setProperty('--fill', ((r.value - r.min) / (r.max - r.min)) * 100 + '%');
+    const t = Number(r.value).toFixed(2);
+    r.setAttribute('aria-valuetext', t);
+    const o = r.parentNode.querySelector('[data-out]');
+    if (o) o.textContent = t;
+  }
+  let sensTimer = 0;
+  INPUTS.sens = (el) => {
+    rangeOut(el);
+    clearTimeout(sensTimer);
+    sensTimer = setTimeout(() => { sensTimer = 0; control('mouse_sensitivity', String(Number(el.value))); }, 250);
+  };
 
   // the values a player edits in place: set from the state only while they are not being edited
   let extraTimer = 0;
   function fillSettings(pane, s) {
     const set = s.settings || {};
+    const sens = $('[data-in="sens"]', pane);
+    if (sens) { if (document.activeElement !== sens && !sensTimer) sens.value = ctl(s).sensitivity; rangeOut(sens); }
     const box = $('[data-in="extra"]', pane);
     if (box) {
       if (document.activeElement !== box && !extraTimer) box.value = set.extra || '';
@@ -1400,7 +1637,13 @@
   function showCat(id, focus) {
     if (!PANES[id]) return;
     const d = DRAWERS.settings;
-    if (id !== cat) { cat = id; if (S) renderSettings(d.body, S); $('.spane', d.body).scrollTop = 0; }
+    if (id !== cat) {
+      capture = null;
+      cat = id;
+      if (S) renderSettings(d.body, S);
+      $('.spane', d.body).scrollTop = 0;
+      if (id === 'controls') send('controlsRead');      // (the game's settings file may have changed meanwhile)
+    }
     if (focus) { const b = $('[data-cat="' + id + '"]', d.body); if (b) b.focus(); }
   }
 
@@ -1410,7 +1653,9 @@
     open: function (opts, s) {
       if (opts.cat && PANES[opts.cat]) cat = opts.cat;
       if (s && !s.busy) send('sizes');     // (the caches' sizes, measured off the window's thread)
+      if (cat === 'controls') send('controlsRead');
     },
+    close: () => { capture = null; },
     render: renderSettings,
     keydown: function (e) {
       const b = e.target.closest && e.target.closest('.snav button');
@@ -2072,7 +2317,11 @@
     open: (el) => send('open', { what: el.dataset.what }),
     clearPipelines: () => confirmStep('clearPipelines'),
     clearShaders: () => confirmStep('clearShaders'),
-    keys: () => { keysOpen = !keysOpen; if (S) renderSettings(DRAWERS.settings.body, S); },
+    // Settings, Controls
+    capture: keyCapture,
+    keyDefault: keyDefault,
+    keysDefault: keysDefault,
+    ctog: ctlToggle,
     // updates
     update: (el) => { if (!updFresh(el)) updateDialog(); },
     updCheck: () => send('updateCheck'),
@@ -2501,6 +2750,8 @@
       filter: (f) => { const b = $('.seg[data-seg="filter"] [data-value="' + f + '"]', logBox()); if (b) segPick(b); },
       search: (q) => { const i = $('[data-in="search"]', logBox()); if (i) i.value = q; L.q = q; research(); },
     },
+    // (for the build's self-check) the page's capture of a key: code=name sorted by the code, then the mouse buttons
+    keyCodes: () => Object.keys(CODE).sort().map((k) => k + '=' + CODE[k]).join(',') + '|' + MOUSE.join(','),
     ui: { patch: patch, icon: icon, esc: esc, n: n, plural: plural, mins: mins, clockText: clockText, hhmm: hhmm, since: since, gbText: gbText,
           sizeText: sizeText, sep: SEP, judge: judge },
   };

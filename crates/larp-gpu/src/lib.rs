@@ -133,7 +133,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, hide_cursor, on_every_report, on_failure, on_frame_thread, on_report, unseen_cursor};
 /// Whether `switch` is on now, if it is one of those `LARP_AB` turns on and
 /// off while the title runs (`ab`); `None` for any other, and in a build
 /// without the `diagnostics` feature.

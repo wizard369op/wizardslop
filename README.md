@@ -48,6 +48,14 @@ of the game.
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it.
+- Keyboard and mouse (from 0.2.9): a PC layout (WASD, the mouse turns the
+  camera, the wheel swaps weapons, Caps Lock switches between the on-foot and
+  the vehicle keys, with a notice), or `pad`, larp's older keys that stand in
+  for pad buttons. Settings, Controls in the launcher and F10, Controls and
+  Keys in the game change the same settings (the layout, mouse look, its
+  speed and inversion, how fast the keys steer, and each action's key), kept
+  in the game's `settings.ini`. While the game runs the launcher only shows
+  them.
 - Each session's log is kept, with its frame rate, how much of the time it was
   at its cap and, when the game ends with an error, the cause larp's output
   names. A log can be exported as a zip, with your Windows user name, PC name
@@ -116,7 +124,11 @@ run waves of 32 and 64 lanes:
   game's interface out of the generated pictures and spaces the pictures it
   shows evenly (from upstream larp). `LARP_FG_HUDLESS=0` and
   `LARP_FG_PACE_MADE=0` turn each back to how it was.
-- Phone calls play their voices (from upstream larp).
+- Phone calls play their voices (from upstream larp), and the speakers in the
+  world, the far side of a phone call and TVs among them, are heard: the
+  console DSP's mono convolutions (the phone-speaker effect) are computed on
+  the CPU instead of left silent (upstream larp). `LARP_DSP_GAIN` (0 to 4)
+  scales them if they clip, and `LARP_DSP_CONVOLVE=0` leaves them silent.
 - The title's idle and lowest threads run at below normal, so they are not
   starved behind the layer's own threads (`LARP_TITLE_PRIORITIES=0` leaves the
   title's priorities as asked; `LARP_TITLE_PRIORITY_CAP=1` also makes its
@@ -127,6 +139,15 @@ run waves of 32 and 64 lanes:
   `0x80000003`, once the caches were full). larp then keeps the free part of
   that space for the game from the start (`LARP_LOW_MEMORY`: `keep` or
   `leave` decides it yourself).
+- From upstream larp (LARPSLOP 0.2.9): the audio stall that stopped the game
+  about 15 seconds in when no playback device opens; a hang where a job
+  waited forever on an object it couldn't find; placed views that grew for
+  the whole run (`LARP_OWNERLESS_VIEWS` keeps 1,048,576 of them) and three
+  more leaks; BC7 textures from the compressed streams decoded one pixel off
+  (`LARP_BCPACK_OLD_BC7=1` reads them as before); a newer save that doesn't
+  read no longer hides the last good one; one-time drawing (character
+  decorations, lighting tables) waits for its pipeline instead of being
+  dropped; the driver's pipeline blobs are kept per card and driver.
 - `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
 - `LARP_PIPELINE_PROGRESS=1` also writes the count shown while pipelines are
   made to the log, once a second (LARPSLOP reads it).
@@ -141,8 +162,9 @@ When something goes wrong:
   folder) names the host pipelines being made at that moment, with their
   shaders: a driver that faults while it compiles points at them.
   `LARP_SKIP_PIPELINES=<hash>,...` leaves out the pipelines with those
-  shaders (on an RX 9000 card it defaults to `06a8af4c912176a2`, which AMD's
-  driver crashes on in "Island Dreams"; set it empty to draw it);
+  shaders (on an RX 7000 or RX 9000 card it defaults to `06a8af4c912176a2`,
+  which AMD's driver hangs or crashes on in a zoom-in in story missions;
+  `LARP_SKIP_PIPELINES=none` draws it);
   `LARP_PIPELINE_WORKERS=1` makes pipelines one at a time.
 - The log starts with the build and every `LARP_*` variable the run was given
   (`config:` lines; `LARP_CONFIG_LINE=0` leaves them out). They show your

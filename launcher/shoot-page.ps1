@@ -4,10 +4,11 @@
 #
 #   .\launcher\shoot-page.ps1 -Out <folder>                          every state at 1280 x 800, a few at 1024 x 700
 #   .\launcher\shoot-page.ps1 -Out <folder> -States ready,crash      only those (each at 1280 x 800)
+#   .\launcher\shoot-page.ps1 -Out <folder> -States ready -Narrow    those at 1280 x 800 and at 1024 x 700
 #
 # Each picture is <state>.png (<state>-1024.png at 1024 x 700). The page is opened as index.html#<state>,still: the
 # states are preview.js's list, ",still" stops the motion so a picture is the same each time.
-param([Parameter(Mandatory)][string]$Out, [string[]]$States, [int]$Wait = 2500)
+param([Parameter(Mandatory)][string]$Out, [string[]]$States, [int]$Wait = 2500, [switch]$Narrow)
 $ErrorActionPreference = 'Stop'
 $page = Join-Path $PSScriptRoot 'ui\index.html'
 
@@ -19,7 +20,9 @@ $all = @(
     'crash-self', 'crash-panic', 'crash-abort', 'crash-oldgpu', 'crash-nodevice', 'crash-nomesh', 'crash-error', 'crash-code',
     'pc-should', 'pc-tested', 'pc-cant', 'pc-fixable', 'pc-checking', 'pc-unknown', 'pc-extras', 'pc-more', 'pc-win10',
     'pc-fixable-two', 'pc-rechecking', 'pc-files', 'pc-rdna2', 'pc-rdna4', 'pc-laptop', 'pc-laptop-s', 'pc-laptop-nos',
-    'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-display-extra', 'settings-controls', 'settings-controls-keys', 'settings-caches',
+    'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-display-extra', 'settings-controls',
+    'settings-controls-pad', 'settings-controls-capture', 'settings-controls-refused', 'settings-controls-conflict', 'settings-controls-nomouse',
+    'settings-controls-running', 'settings-controls-error', 'settings-caches',
     'settings-caches-running', 'settings-advanced', 'settings-advanced-note', 'settings-about',
     'update-ready', 'update-dialog', 'update-running', 'update-out', 'updated', 'settings-about-ready', 'settings-about-downloading',
     'settings-about-error', 'settings-about-out', 'settings-about-source', 'settings-about-off',
@@ -28,7 +31,8 @@ $all = @(
     'import', 'import-wait', 'import-found', 'import-none', 'import-error', 'import-done', 'import-failed'
 )
 $small = @('first-start', 'ready', 'cant-run', 'compiling', 'crash', 'pc-should', 'pc-tested', 'pc-cant',
-           'settings', 'settings-display', 'settings-caches', 'settings-advanced', 'settings-controls-keys', 'log', 'log-filtered', 'log-crash', 'export')
+           'settings', 'settings-display', 'settings-caches', 'settings-advanced', 'settings-controls', 'settings-controls-pad',
+           'settings-controls-capture', 'settings-controls-running', 'log', 'log-filtered', 'log-crash', 'export')
 
 $browser = @(
     (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
@@ -58,3 +62,4 @@ function Shoot([string]$state, [int]$w, [int]$h, [string]$file) {
 $list = if ($States) { @($States | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { $all }
 foreach ($s in $list) { Shoot $s 1280 800 (Join-Path $Out "$s.png") }
 if (-not $States) { foreach ($s in $small) { Shoot $s 1024 700 (Join-Path $Out "$s-1024.png") } }
+elseif ($Narrow) { foreach ($s in $list) { Shoot $s 1024 700 (Join-Path $Out "$s-1024.png") } }

@@ -4,6 +4,8 @@
 
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
+use crate::modules::gameinput::keys::{self, ACTIONS, Layout};
+
 pub(super) struct File {
     lines: Vec<String>,
 }
@@ -32,13 +34,17 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Controls => "controls",
+        Page::Keys => "keys",
     }
 }
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
+        // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
+        // stay on the first line and hide its key, as `controls.ini` skips it.
         File {
-            lines: text.lines().map(str::to_owned).collect(),
+            lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
         }
     }
 
@@ -107,6 +113,21 @@ impl File {
 
 /// The values an option takes, for its comment and for a warning.
 pub(super) fn values(setting: &Setting) -> String {
+    // Many numbers a step apart: the first, the last and the step.
+    let numbers: Vec<f64> = setting.choices.iter().filter_map(|c| c.text.parse::<f64>().ok()).collect();
+    if numbers.len() > 12 && numbers.len() == setting.choices.len() {
+        let step = numbers[1] - numbers[0];
+        if numbers.windows(2).all(|w| ((w[1] - w[0]) - step).abs() < 1e-9) {
+            let last = setting.choices.len() - 1;
+            let step = format!("{step:.3}");
+            return format!(
+                "default, {} to {} in steps of {}",
+                setting.choices[0].text,
+                setting.choices[last].text,
+                step.trim_end_matches('0').trim_end_matches('.')
+            );
+        }
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()
@@ -146,7 +167,7 @@ pub(super) fn when(when: When) -> String {
 pub(super) fn default_text() -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
-; console build has no menu for, and the layer's own options.
+; console build has no menu for, the layer's own options, and the keyboard and the mouse.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
 ; default this file changes nothing. The menu over the game (F10) shows the same options and writes
@@ -155,7 +176,7 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Controls, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
@@ -163,6 +184,8 @@ pub(super) fn default_text() -> String {
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
+            Page::Controls => out.push_str("; The keyboard and the mouse. The launcher's Controls page changes them too.\n"),
+            Page::Keys => {}
         }
         out.push_str(&format!("[{}]\n", section(page)));
         for s in SETTINGS.iter().filter(|s| s.page == page) {
@@ -176,5 +199,56 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
+    out.push_str(&keys_text());
     out
+}
+
+/// The file's keys section as written when there is none: every action at
+/// its default keys.
+fn keys_text() -> String {
+    let mut out = String::from(
+        "
+; The keys of each action: default, none, or key names separated by commas (`Shift, X`). Names: a letter or a
+; digit, F1 to F12 (not F9 or F10, which are the layer's), Enter, Esc, Tab, Backspace, Space, Up, Down, Left,
+; Right, Shift, RShift, Ctrl, RCtrl, Alt, RAlt, CapsLock, Insert, Delete, Home, End, PageUp, PageDown, Num0 to
+; Num9, NumMultiply, NumAdd, NumSubtract, NumDecimal, NumDivide, Semicolon, Equals, Comma, Minus, Period, Slash,
+; Backquote, LBracket, Backslash, RBracket, Quote, IntlBackslash (the key beside the left Shift on European
+; keyboards), LMB, RMB, MMB, Mouse4, Mouse5, WheelUp, WheelDown, or a virtual key in hex (0xC1). The keyboard_layout option says which actions are used: the pc ones or the pad
+; ones. The PC keys have two sets, on foot and in a vehicle; the switch_mode action's key switches between
+; them. Takes effect at once.
+[keys]
+",
+    );
+    let mut group = None;
+    for a in ACTIONS {
+        let this = (a.layout, a.mode == keys::Mode::Vehicle);
+        if group != Some(this) {
+            group = Some(this);
+            out.push_str(match this {
+                (Layout::Pc, false) => "\n; PC keys (keyboard_layout = pc), on foot and both.\n",
+                (Layout::Pc, true) => "\n; PC keys, in a vehicle.\n",
+                (Layout::Pad, _) => "\n; Pad keys (keyboard_layout = pad): each key a pad button.\n",
+            });
+        }
+        out.push_str(&format!("key_{} = default    ; {}: {}\n", a.id, a.label, keys::write_keys(a.keys)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_line() {
+        // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
+        // start the file with U+FEFF.
+        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
+        assert_eq!(file.strays().count(), 0);
+
+        let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
+        assert_eq!(commented.strays().count(), 0);
+    }
 }

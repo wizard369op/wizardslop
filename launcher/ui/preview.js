@@ -13,7 +13,10 @@
 //            same, the game set to run as a Series S) pc-laptop-nos (the same, no FSR beside larp.exe: no Use Series S)
 //   settings settings (= settings-game) settings-earlier (the earlier launcher's saves) settings-display
 //            settings-display-s (the Series S picked) settings-display-nos (no FSR beside larp.exe: the Series S can't be picked)
-//            settings-display-extra (a frame-rate cap the Extra switches set) settings-controls settings-controls-keys
+//            settings-display-extra (a frame-rate cap the Extra switches set) settings-controls (PC keys and mouse)
+//            settings-controls-pad (pad keys) settings-controls-capture (a key being changed) settings-controls-refused (F10
+//            pressed for it) settings-controls-conflict (a key bound twice, keys and the mouse changed) settings-controls-nomouse
+//            (mouse look off) settings-controls-running (the game running: read-only) settings-controls-error (a change not saved)
 //            settings-caches settings-caches-running settings-advanced
 //            settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
 //   log      log (the last session) log-crash log-cap60 (a session at the 60 fps cap) log-filtered (warnings, a search) log-following (the running game's)
@@ -269,6 +272,50 @@
              'Error: IOException 0x80070020: The process cannot access the file because it is being used by another process.\n' +
              'Result: nothing was changed, your saves are as they were' };
 
+  // ---- the keyboard and the mouse: the game's settings file as Controls.cs reads it (the contract's tables) ----
+  var ACTIONS = [
+    'forward|pc|foot|Move forward|W', 'back|pc|foot|Move back|S', 'left|pc|foot|Move left|A',
+    'right|pc|foot|Move right|D', 'sprint|pc|foot|Run, again to sprint|Shift', 'jump|pc|foot|Jump, climb|Space',
+    'crouch|pc|foot|Crouch|Ctrl, X', 'shoot|pc|foot|Shoot|LMB', 'aim|pc|foot|Aim|RMB',
+    'interact|pc|foot|Interact|E', 'cover|pc|foot|Cover|Q', 'camera|pc|foot|Camera (hold)|V',
+    'swap_weapon|pc|aiming|Swap weapon (while aiming)|WheelUp, WheelDown', 'accelerate|pc|vehicle|Accelerate|W', 'brake|pc|vehicle|Brake, reverse|S',
+    'steer_left|pc|vehicle|Steer left|A', 'steer_right|pc|vehicle|Steer right|D', 'lean_forward|pc|vehicle|Lean forward|Shift',
+    'lean_back|pc|vehicle|Lean back|Ctrl', 'handbrake|pc|vehicle|Handbrake|Space', 'vehicle_shoot|pc|vehicle|Shoot from the vehicle|LMB',
+    'sidearm|pc|vehicle|Draw a sidearm|RMB', 'horn|pc|vehicle|Horn, nitrous|E', 'radio|pc|vehicle|Radio (hold)|Q',
+    'headlights|pc|vehicle|Headlights|H', 'duck|pc|vehicle|Duck|X', 'vehicle_camera|pc|vehicle|Camera (hold)|V',
+    'enter_exit|pc|both|Get in, get out|F', 'switch_mode|pc|both|Switch on-foot/vehicle keys|CapsLock', 'reload|pc|both|Reload, melee|R',
+    'zoom|pc|both|Zoom (while aiming)|MMB', 'look_behind|pc|both|Look behind (hold)|C', 'loadout|pc|both|Loadout (hold), holster|Tab',
+    'detonate|pc|both|Detonate|G', 'partner_menu|pc|both|Partner menu (hold)|Alt', 'hud|pc|both|HUD and objective|Z',
+    'map|pc|both|Map|M, P', 'pause|pc|both|Pause|Esc', 'accept|pc|both|Menus: accept|Enter',
+    'menu_back|pc|both|Menus: back|Backspace', 'phone_up|pc|both|Phone, D-pad up|Up', 'phone_down|pc|both|Phone, D-pad down|Down',
+    'phone_left|pc|both|Phone, D-pad left|Left', 'phone_right|pc|both|Phone, D-pad right|Right', 'pad_a|pad|both|A|Enter',
+    'pad_b|pad|both|B|Backspace', 'pad_x|pad|both|X|X', 'pad_y|pad|both|Y|Y',
+    'pad_lb|pad|both|LB|Q', 'pad_rb|pad|both|RB|E', 'pad_lt|pad|both|LT|Z',
+    'pad_rt|pad|both|RT|C', 'pad_menu|pad|both|Menu|Esc', 'pad_view|pad|both|View|Tab',
+    'pad_up|pad|both|D-pad up|Up', 'pad_down|pad|both|D-pad down|Down', 'pad_left|pad|both|D-pad left|Left',
+    'pad_right|pad|both|D-pad right|Right', 'pad_ls_up|pad|both|Left stick up|W', 'pad_ls_down|pad|both|Left stick down|S',
+    'pad_ls_left|pad|both|Left stick left|A', 'pad_ls_right|pad|both|Left stick right|D', 'pad_rs_up|pad|both|Right stick up|I',
+    'pad_rs_down|pad|both|Right stick down|K', 'pad_rs_left|pad|both|Right stick left|J', 'pad_rs_right|pad|both|Right stick right|L',
+    'pad_l3|pad|both|Left stick click|F', 'pad_r3|pad|both|Right stick click|H',
+  ];
+  // (each key name as shown, where it is not its own name)
+  var SHOWN = {
+    RShift: 'Right Shift', RCtrl: 'Right Ctrl', RAlt: 'Right Alt', CapsLock: 'Caps Lock', PageUp: 'Page Up', PageDown: 'Page Down',
+    Num0: 'Num 0', Num1: 'Num 1', Num2: 'Num 2', Num3: 'Num 3', Num4: 'Num 4', Num5: 'Num 5',
+    Num6: 'Num 6', Num7: 'Num 7', Num8: 'Num 8', Num9: 'Num 9', NumMultiply: 'Num *', NumAdd: 'Num +',
+    NumSubtract: 'Num -', NumDecimal: 'Num .', NumDivide: 'Num /', Semicolon: ';', Equals: '=', Comma: ',',
+    Minus: '-', Period: '.', Slash: '/', Backquote: '`', LBracket: '[', Backslash: '\\',
+    RBracket: ']', Quote: '\'', LMB: 'Left mouse', RMB: 'Right mouse', MMB: 'Middle mouse', Mouse4: 'Mouse 4',
+    Mouse5: 'Mouse 5', WheelUp: 'Wheel up', WheelDown: 'Wheel down',
+  };
+  function controls() {
+    return { layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', shown: SHOWN, running: false, error: null, read: 1,
+             actions: ACTIONS.map(function (r) { var p = r.split('|'), k = p[4].split(', '); return { id: p[0], layout: p[1], mode: p[2], label: p[3], keys: k.slice(), def: k }; }) };
+  }
+  state.controls = controls();
+  var CTL = state.controls;
+  function action(id) { return CTL.actions.filter(function (a) { return a.id === id; })[0]; }
+
   // ---- the states ----
   var drawerOf = {}, drawerOpts = {};
   if (hash.indexOf('settings') === 0) {
@@ -296,6 +343,16 @@
   }
   if (hash === 'settings-display-extra') { state.settings.frameRate = '60'; state.settings.extra = 'LARP_FRAME_RATE=50'; state.settings.frameRateExtra = '50'; }
   if (hash === 'log-empty') state.sessions = [];
+  if (hash === 'settings-controls-pad') CTL.layout = 'pad';
+  if (hash === 'settings-controls-conflict') {
+    action('shoot').keys = ['Space']; action('cover').keys = ['Mouse4'];
+    CTL.sensitivity = 1.35; CTL.invert = true; CTL.steeringEase = '300';
+  }
+  if (hash === 'settings-controls-nomouse') CTL.mouseLook = false;
+  if (hash === 'settings-controls-running') CTL.running = true;
+  if (hash === 'settings-controls-error') {
+    CTL.error = { kind: 'write', detail: 'The process cannot access the file \'%LOCALAPPDATA%\\larpslop\\data\\7952987A\\settings.ini\' because it is being used by another process.' };
+  }
 
   if (hash.indexOf('first') === 0) {
     state.firstStart = true;
@@ -382,7 +439,8 @@
     state.busy.since = ago(110);
     state.busy.compile = { made: 9800, of: 23512, held: false, began: ago(108), at: ago(0.4), rate: 89.1 };
   }
-  if (hash === 'running' || hash === 'log-following' || hash === 'settings-caches-running' || hash === 'stop' || hash === 'update-running') {
+  if (hash === 'running' || hash === 'log-following' || hash === 'settings-caches-running' || hash === 'settings-controls-running' || hash === 'stop' ||
+      hash === 'update-running') {
     state.busy = live(42 * 60, false);
     state.busy.stage = 'running';
     state.busy.since = ago(42 * 60 - 31);
@@ -505,7 +563,15 @@
           if (!m) return;
           setTimeout(function () { var el = document.querySelector('[data-key="' + m[1] + '"]'); if (el) el.focus(); }, 200);
         });
-        if (hash === 'settings-controls-keys') setTimeout(function () { document.querySelector('[data-act="keys"]').click(); }, 80);
+        // a key being changed: its box clicked (and F10 pressed for it); a key bound twice, scrolled to
+        if (hash === 'settings-controls-capture' || hash === 'settings-controls-refused') setTimeout(function () {
+          document.querySelector('[data-key="key-jump"]').click();
+          if (hash === 'settings-controls-refused') setTimeout(function () { window.dispatchEvent(new KeyboardEvent('keydown', { code: 'F10', key: 'F10', bubbles: true, cancelable: true })); }, 60);
+        }, 250);
+        if (hash === 'settings-controls-conflict') setTimeout(function () {
+          var row = document.querySelector('[data-key="key-shoot"]'), pane = row.closest('.spane');
+          pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientHeight / 2;
+        }, 250);
         if (hash === 'log-filtered') setTimeout(function () { SB.logView.filter('warn'); SB.logView.search('input'); }, 200);
         if (hash === 'clear' || hash === 'clear-shaders') setTimeout(function () { SB.confirm('clearShaders'); }, 60);
         if (hash === 'clear-pipelines') setTimeout(function () { SB.confirm('clearPipelines'); }, 60);
@@ -549,8 +615,12 @@
         state.compat = JSON.parse(JSON.stringify(was)); state.compat.state = 'checking'; push();
         setTimeout(function () { state.compat = was.verdict ? was : PCS.tested; push(); }, 1800);
         break;
+      case 'controlsRead': push(); break;
       case 'set':
         if (msg.key === 'autoUpdate') { U.auto = !!msg.value; push(); break; }
+        // the keyboard and the mouse, as Controls.cs writes them and reads them back
+        if (msg.key === 'control') { controlSet(msg.value.name, msg.value.value); push(); break; }
+        if (msg.key === 'keysDefault') { CTL.actions.forEach(function (a) { if (a.layout === msg.value) a.keys = a.def.slice(); }); CTL.read++; push(); break; }
         if (msg.key !== 'lastTab') {
           state.settings[msg.key] = msg.value;
           // (as Switches.ExtraFrameRate: the last LARP_FRAME_RATE line of 1 to 60)
@@ -611,6 +681,17 @@
       default: break;
     }
   });
+
+  function controlSet(name, value) {
+    var a = name.indexOf('key_') === 0 ? action(name.slice(4)) : null;
+    if (a) a.keys = value === 'default' ? a.def.slice() : [value];
+    else if (name === 'keyboard_layout') CTL.layout = value;
+    else if (name === 'mouse_look') CTL.mouseLook = value === 'on';
+    else if (name === 'mouse_invert') CTL.invert = value === 'on';
+    else if (name === 'mouse_sensitivity') CTL.sensitivity = +value;
+    else if (name === 'steering_ease') CTL.steeringEase = value;
+    CTL.read++;
+  }
 
   // A short pretend start, so the bar can be seen moving in a browser: larp.exe starting, its count of pipelines
   // at the game's menu when none are kept (the count climbs fast in the first seconds), the title's input.

@@ -51,6 +51,18 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// What the keyboard is (`larp_hle` gameinput's keys): 0 PC keys and
+    /// the mouse, 1 each key a pad button.
+    KeysLayout,
+    /// The mouse turns the camera, as the right stick: 0 off, 1 on.
+    MouseLook,
+    /// The mouse look's speed, a factor from 0.25 to 3.
+    MouseSensitivity,
+    /// Mouse forward looks down: 0 off, 1 on.
+    MouseInvert,
+    /// The PC keys' steering in a vehicle eased: milliseconds from the
+    /// centre to full; 0 at once.
+    SteerEase,
 }
 
 impl Target {
@@ -67,6 +79,11 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::KeysLayout => Some("pc"),
+            Target::MouseLook => Some("on"),
+            Target::MouseSensitivity => Some("1"),
+            Target::MouseInvert => Some("off"),
+            Target::SteerEase => Some("200"),
         }
     }
 
@@ -81,7 +98,12 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::KeysLayout
+            | Target::MouseLook
+            | Target::MouseSensitivity
+            | Target::MouseInvert
+            | Target::SteerEase => false,
         }
     }
 }
@@ -131,6 +153,11 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The keyboard and the mouse: the layer's own options.
+    Controls,
+    /// The keys of each action (`larp_hle` gameinput's keys); no option
+    /// of [`SETTINGS`] is on it.
+    Keys,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -167,6 +194,20 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+
+/// The mouse look's speeds offered: 0.25 to 3 in steps of 0.05.
+const SENSITIVITY: &[Choice] = &[
+    c("0.25", 0.25), c("0.3", 0.3), c("0.35", 0.35), c("0.4", 0.4), c("0.45", 0.45), c("0.5", 0.5),
+    c("0.55", 0.55), c("0.6", 0.6), c("0.65", 0.65), c("0.7", 0.7), c("0.75", 0.75), c("0.8", 0.8),
+    c("0.85", 0.85), c("0.9", 0.9), c("0.95", 0.95), c("1", 1.0), c("1.05", 1.05), c("1.1", 1.1),
+    c("1.15", 1.15), c("1.2", 1.2), c("1.25", 1.25), c("1.3", 1.3), c("1.35", 1.35), c("1.4", 1.4),
+    c("1.45", 1.45), c("1.5", 1.5), c("1.55", 1.55), c("1.6", 1.6), c("1.65", 1.65), c("1.7", 1.7),
+    c("1.75", 1.75), c("1.8", 1.8), c("1.85", 1.85), c("1.9", 1.9), c("1.95", 1.95), c("2", 2.0),
+    c("2.05", 2.05), c("2.1", 2.1), c("2.15", 2.15), c("2.2", 2.2), c("2.25", 2.25), c("2.3", 2.3),
+    c("2.35", 2.35), c("2.4", 2.4), c("2.45", 2.45), c("2.5", 2.5), c("2.55", 2.55), c("2.6", 2.6),
+    c("2.65", 2.65), c("2.7", 2.7), c("2.75", 2.75), c("2.8", 2.8), c("2.85", 2.85), c("2.9", 2.9),
+    c("2.95", 2.95), c("3", 3.0)
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -420,6 +461,56 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "keyboard_layout",
+        page: Page::Controls,
+        label: "Keyboard layout",
+        about: "pc: PC keys and the mouse (W A S D, the mouse looks and shoots; Caps Lock switches between the on-foot and the vehicle keys). pad: each key is a pad button (Enter A, W A S D and I J K L the sticks).",
+        target: Target::KeysLayout,
+        choices: &[c("pc", 0.0), c("pad", 1.0)],
+        when: When::Now,
+        env: Some("LARP_KEYS_LAYOUT"),
+    },
+    Setting {
+        key: "mouse_look",
+        page: Page::Controls,
+        label: "Mouse look",
+        about: "The mouse turns the camera, as the right stick does, in either layout. While the game's window has focus the pointer is hidden and held in it (Alt+Tab lets go).",
+        target: Target::MouseLook,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_MOUSE"),
+    },
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Controls,
+        label: "Mouse sensitivity",
+        about: "How far the camera turns for a move of the mouse, a factor on the default's (1).",
+        target: Target::MouseSensitivity,
+        choices: SENSITIVITY,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENSITIVITY"),
+    },
+    Setting {
+        key: "mouse_invert",
+        page: Page::Controls,
+        label: "Invert mouse look",
+        about: "Mouse forward looks down.",
+        target: Target::MouseInvert,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_MOUSE_INVERT"),
+    },
+    Setting {
+        key: "steering_ease",
+        page: Page::Controls,
+        label: "Steering ease (ms)",
+        about: "PC keys in a vehicle: A and D move the steering from the centre to full over this many milliseconds, and back in half of it, instead of at once.",
+        target: Target::SteerEase,
+        choices: &[c("off", 0.0), c("100", 100.0), c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0)],
+        when: When::Now,
+        env: Some("LARP_STEER_EASE"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

@@ -1,0 +1,781 @@
+// LARPSLOP launcher: the keyboard and the mouse. Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
+//
+// Their settings live in the game's own settings file, the one larp's F10 menu writes: <data>\<title id>\settings.ini
+// (crates\larp-hle\src\settings\file.rs), in two sections of their own. [controls] holds the keyboard's layout, mouse
+// look and its speed, and steering ease; [keys] one line per action, key_<id> = <keys>. The launcher reads that file
+// and changes it one line at a time the way larp does, so Settings, Controls and the F10 menu's Controls and Keys
+// pages change the same values. Nothing here is ever passed to larp.exe in its environment: an environment variable
+// would fix the option in the F10 menu. While the game runs the launcher writes nothing (larp would write over it at
+// its next menu change); the file is read again once the game has closed.
+//
+// The two tables below are the contract between larp and LARPSLOP (kbm-contract.md, 6 Dec 2026): a larp-hle test reads
+// them from this file to check both sides agree, so they keep their exact form, one row a string, no padding.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace LarpSlop
+{
+    static class GameControls
+    {
+        // id|layout|mode|label|default keys. Modes: foot (on foot), vehicle (in a vehicle), both, aiming (on foot with
+        // the aim key held). The PC layout keeps its own idea of whether the player drives, switched by switch_mode.
+        public static readonly string[] Actions = {
+            "forward|pc|foot|Move forward|W",
+            "back|pc|foot|Move back|S",
+            "left|pc|foot|Move left|A",
+            "right|pc|foot|Move right|D",
+            "sprint|pc|foot|Run, again to sprint|Shift",
+            "jump|pc|foot|Jump, climb|Space",
+            "crouch|pc|foot|Crouch|Ctrl, X",
+            "shoot|pc|foot|Shoot|LMB",
+            "aim|pc|foot|Aim|RMB",
+            "interact|pc|foot|Interact|E",
+            "cover|pc|foot|Cover|Q",
+            "camera|pc|foot|Camera (hold)|V",
+            "swap_weapon|pc|aiming|Swap weapon (while aiming)|WheelUp, WheelDown",
+            "accelerate|pc|vehicle|Accelerate|W",
+            "brake|pc|vehicle|Brake, reverse|S",
+            "steer_left|pc|vehicle|Steer left|A",
+            "steer_right|pc|vehicle|Steer right|D",
+            "lean_forward|pc|vehicle|Lean forward|Shift",
+            "lean_back|pc|vehicle|Lean back|Ctrl",
+            "handbrake|pc|vehicle|Handbrake|Space",
+            "vehicle_shoot|pc|vehicle|Shoot from the vehicle|LMB",
+            "sidearm|pc|vehicle|Draw a sidearm|RMB",
+            "horn|pc|vehicle|Horn, nitrous|E",
+            "radio|pc|vehicle|Radio (hold)|Q",
+            "headlights|pc|vehicle|Headlights|H",
+            "duck|pc|vehicle|Duck|X",
+            "vehicle_camera|pc|vehicle|Camera (hold)|V",
+            "enter_exit|pc|both|Get in, get out|F",
+            "switch_mode|pc|both|Switch on-foot/vehicle keys|CapsLock",
+            "reload|pc|both|Reload, melee|R",
+            "zoom|pc|both|Zoom (while aiming)|MMB",
+            "look_behind|pc|both|Look behind (hold)|C",
+            "loadout|pc|both|Loadout (hold), holster|Tab",
+            "detonate|pc|both|Detonate|G",
+            "partner_menu|pc|both|Partner menu (hold)|Alt",
+            "hud|pc|both|HUD and objective|Z",
+            "map|pc|both|Map|M, P",
+            "pause|pc|both|Pause|Esc",
+            "accept|pc|both|Menus: accept|Enter",
+            "menu_back|pc|both|Menus: back|Backspace",
+            "phone_up|pc|both|Phone, D-pad up|Up",
+            "phone_down|pc|both|Phone, D-pad down|Down",
+            "phone_left|pc|both|Phone, D-pad left|Left",
+            "phone_right|pc|both|Phone, D-pad right|Right",
+            "pad_a|pad|both|A|Enter",
+            "pad_b|pad|both|B|Backspace",
+            "pad_x|pad|both|X|X",
+            "pad_y|pad|both|Y|Y",
+            "pad_lb|pad|both|LB|Q",
+            "pad_rb|pad|both|RB|E",
+            "pad_lt|pad|both|LT|Z",
+            "pad_rt|pad|both|RT|C",
+            "pad_menu|pad|both|Menu|Esc",
+            "pad_view|pad|both|View|Tab",
+            "pad_up|pad|both|D-pad up|Up",
+            "pad_down|pad|both|D-pad down|Down",
+            "pad_left|pad|both|D-pad left|Left",
+            "pad_right|pad|both|D-pad right|Right",
+            "pad_ls_up|pad|both|Left stick up|W",
+            "pad_ls_down|pad|both|Left stick down|S",
+            "pad_ls_left|pad|both|Left stick left|A",
+            "pad_ls_right|pad|both|Left stick right|D",
+            "pad_rs_up|pad|both|Right stick up|I",
+            "pad_rs_down|pad|both|Right stick down|K",
+            "pad_rs_left|pad|both|Right stick left|J",
+            "pad_rs_right|pad|both|Right stick right|L",
+            "pad_l3|pad|both|Left stick click|F",
+            "pad_r3|pad|both|Right stick click|H",
+        };
+
+        // name|vk hex|shown as. F9 and F10 are larp's own (the performance panel, the settings menu): never bound.
+        public static readonly string[] Keys = {
+            "A|41|A",
+            "B|42|B",
+            "C|43|C",
+            "D|44|D",
+            "E|45|E",
+            "F|46|F",
+            "G|47|G",
+            "H|48|H",
+            "I|49|I",
+            "J|4A|J",
+            "K|4B|K",
+            "L|4C|L",
+            "M|4D|M",
+            "N|4E|N",
+            "O|4F|O",
+            "P|50|P",
+            "Q|51|Q",
+            "R|52|R",
+            "S|53|S",
+            "T|54|T",
+            "U|55|U",
+            "V|56|V",
+            "W|57|W",
+            "X|58|X",
+            "Y|59|Y",
+            "Z|5A|Z",
+            "0|30|0",
+            "1|31|1",
+            "2|32|2",
+            "3|33|3",
+            "4|34|4",
+            "5|35|5",
+            "6|36|6",
+            "7|37|7",
+            "8|38|8",
+            "9|39|9",
+            "F1|70|F1",
+            "F2|71|F2",
+            "F3|72|F3",
+            "F4|73|F4",
+            "F5|74|F5",
+            "F6|75|F6",
+            "F7|76|F7",
+            "F8|77|F8",
+            "F11|7A|F11",
+            "F12|7B|F12",
+            "Enter|0D|Enter",
+            "Esc|1B|Esc",
+            "Tab|09|Tab",
+            "Backspace|08|Backspace",
+            "Space|20|Space",
+            "Up|26|Up",
+            "Down|28|Down",
+            "Left|25|Left",
+            "Right|27|Right",
+            "Shift|A0|Shift",
+            "RShift|A1|Right Shift",
+            "Ctrl|A2|Ctrl",
+            "RCtrl|A3|Right Ctrl",
+            "Alt|A4|Alt",
+            "RAlt|A5|Right Alt",
+            "CapsLock|14|Caps Lock",
+            "Insert|2D|Insert",
+            "Delete|2E|Delete",
+            "Home|24|Home",
+            "End|23|End",
+            "PageUp|21|Page Up",
+            "PageDown|22|Page Down",
+            "Num0|60|Num 0",
+            "Num1|61|Num 1",
+            "Num2|62|Num 2",
+            "Num3|63|Num 3",
+            "Num4|64|Num 4",
+            "Num5|65|Num 5",
+            "Num6|66|Num 6",
+            "Num7|67|Num 7",
+            "Num8|68|Num 8",
+            "Num9|69|Num 9",
+            "NumMultiply|6A|Num *",
+            "NumAdd|6B|Num +",
+            "NumSubtract|6D|Num -",
+            "NumDecimal|6E|Num .",
+            "NumDivide|6F|Num /",
+            "Semicolon|BA|;",
+            "Equals|BB|=",
+            "Comma|BC|,",
+            "Minus|BD|-",
+            "Period|BE|.",
+            "Slash|BF|/",
+            "Backquote|C0|`",
+            "LBracket|DB|[",
+            "Backslash|DC|\\",
+            "RBracket|DD|]",
+            "Quote|DE|'",
+            "IntlBackslash|E2|< >",
+            "LMB|01|Left mouse",
+            "RMB|02|Right mouse",
+            "MMB|04|Middle mouse",
+            "Mouse4|05|Mouse 4",
+            "Mouse5|06|Mouse 5",
+            "WheelUp|0E|Wheel up",
+            "WheelDown|0F|Wheel down",
+        };
+
+        // The page's capture (app.js CODE): KeyboardEvent.code -> key name, as the contract lists it. Escape cancels a
+        // capture; any other code (F9, F10, the Windows keys, the menu key, ...) is not taken. The build's self-check
+        // compares the page's own table with this one.
+        public static readonly string[] BrowserCodes = BuildBrowserCodes();
+
+        static string[] BuildBrowserCodes()
+        {
+            List<string> c = new List<string>();
+            for (char k = 'A'; k <= 'Z'; k++) c.Add("Key" + k + "|" + k);
+            for (int d = 0; d <= 9; d++) c.Add("Digit" + d + "|" + d);
+            for (int f = 1; f <= 12; f++) if (f != 9 && f != 10) c.Add("F" + f + "|F" + f);
+            c.AddRange(new string[] {
+                "Enter|Enter", "NumpadEnter|Enter", "Tab|Tab", "Backspace|Backspace", "Space|Space",
+                "ArrowUp|Up", "ArrowDown|Down", "ArrowLeft|Left", "ArrowRight|Right",
+                "ShiftLeft|Shift", "ShiftRight|RShift", "ControlLeft|Ctrl", "ControlRight|RCtrl", "AltLeft|Alt", "AltRight|RAlt",
+                "CapsLock|CapsLock", "Insert|Insert", "Delete|Delete", "Home|Home", "End|End", "PageUp|PageUp", "PageDown|PageDown",
+            });
+            for (int d = 0; d <= 9; d++) c.Add("Numpad" + d + "|Num" + d);
+            c.AddRange(new string[] {
+                "NumpadMultiply|NumMultiply", "NumpadAdd|NumAdd", "NumpadSubtract|NumSubtract", "NumpadDecimal|NumDecimal", "NumpadDivide|NumDivide",
+                "Semicolon|Semicolon", "Equal|Equals", "Comma|Comma", "Minus|Minus", "Period|Period", "Slash|Slash", "Backquote|Backquote",
+                "BracketLeft|LBracket", "Backslash|Backslash", "BracketRight|RBracket", "Quote|Quote", "IntlBackslash|IntlBackslash",
+            });
+            return c.ToArray();
+        }
+        // MouseEvent.button 0 to 4 -> key name (the wheel: deltaY < 0 WheelUp, > 0 WheelDown)
+        public static readonly string[] MouseButtons = { "LMB", "MMB", "RMB", "Mouse4", "Mouse5" };
+
+        // The two as one line, the way the page's LarpSlop.keyCodes() writes its own: code=name sorted by the code,
+        // joined by commas, then a |, then the mouse buttons' names in order.
+        public static string PageCodes()
+        {
+            List<string> rows = new List<string>(BrowserCodes);
+            rows.Sort(delegate (string a, string b) { return string.CompareOrdinal(a.Split('|')[0], b.Split('|')[0]); });
+            return string.Join(",", rows.ConvertAll(delegate (string r) { return r.Replace('|', '='); }).ToArray()) + "|" + string.Join(",", MouseButtons);
+        }
+
+        // ---------------------------------------------------------------- the tables, read
+
+        public class Act
+        {
+            public string Id, Layout, Mode, Label;
+            public string[] Default;
+            public string Line { get { return "key_" + Id; } }
+        }
+        public class Key { public string Name, Shown; public int Vk; }
+
+        public static readonly List<Act> All = new List<Act>();
+        static readonly Dictionary<string, Act> byId = new Dictionary<string, Act>(StringComparer.Ordinal);
+        static readonly Dictionary<string, Key> byName = new Dictionary<string, Key>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<int, Key> byVk = new Dictionary<int, Key>();
+        // names larp also reads (in any case)
+        static readonly Dictionary<string, string> aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+            { "Back", "Backspace" }, { "Caps", "CapsLock" }, { "X1", "Mouse4" }, { "X2", "Mouse5" },
+        };
+        // F9, F10: larp's own (as a hex VK too)
+        const int F9 = 0x78, F10 = 0x79;
+
+        static GameControls()
+        {
+            foreach (string row in Keys)
+            {
+                string[] p = row.Split('|');
+                if (p.Length != 3) continue;
+                int vk;
+                if (!int.TryParse(p[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out vk)) continue;
+                Key k = new Key { Name = p[0], Vk = vk, Shown = p[2] };
+                if (!byName.ContainsKey(k.Name)) byName[k.Name] = k;
+                if (!byVk.ContainsKey(vk)) byVk[vk] = k;
+            }
+            foreach (string row in Actions)
+            {
+                string[] p = row.Split('|');
+                if (p.Length != 5) continue;
+                Act a = new Act { Id = p[0], Layout = p[1], Mode = p[2], Label = p[3], Default = ParseKeys(p[4]) ?? new string[0] };
+                All.Add(a);
+                if (!byId.ContainsKey(a.Id)) byId[a.Id] = a;
+            }
+        }
+
+        public static Act Find(string id) { Act a; return id != null && byId.TryGetValue(id, out a) ? a : null; }
+
+        // name -> shown as, for the page
+        public static Dictionary<string, object> Shown()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            foreach (Key k in byName.Values) d[k.Name] = k.Shown;
+            return d;
+        }
+
+        // ---------------------------------------------------------------- the file
+
+        public static string FilePath { get { return Path.Combine(Places.Data, Places.TitleId + @"\settings.ini"); } }
+
+        public const string Section = "controls", KeysSection = "keys";
+        public const string Layout = "keyboard_layout", MouseLook = "mouse_look", Sensitivity = "mouse_sensitivity", Invert = "mouse_invert",
+                            Ease = "steering_ease";
+        public static readonly string[] Eases = { "off", "100", "150", "200", "250", "300" };
+        public const double SensitivityLeast = 0.25, SensitivityMost = 3, SensitivityStep = 0.05;
+
+        // What the file says, each value as larp takes it: its default where the file has no line for it, says
+        // `default`, or has a value larp does not take (larp warns of that one in its log and uses the default too).
+        public class Values
+        {
+            public string Layout = "pc";
+            public bool MouseLook = true, Invert;
+            public double Sensitivity = 1;
+            public string Ease = "200";
+            public readonly Dictionary<string, string[]> KeysOf = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            public readonly Dictionary<string, string> Raw = new Dictionary<string, string>(StringComparer.Ordinal);   // the key's last line's value
+            public readonly List<string> NotTaken = new List<string>();                                                 // "key = value", for the log
+
+            public string[] KeysFor(Act a) { string[] k; return KeysOf.TryGetValue(a.Id, out k) ? k : a.Default; }
+            // the action's keys differ from its default (in any order)
+            public bool Changed(Act a) { return !Same(KeysFor(a), a.Default); }
+        }
+
+        // The file read (a missing file: every default, no error). `error`: why it could not be read (the defaults then).
+        public static Values Read(string path, out string error)
+        {
+            error = null;
+            try
+            {
+                if (!File.Exists(path)) return FromLines(new List<string>());
+                bool crlf;
+                return FromLines(Lines(File.ReadAllText(path, Encoding.UTF8), out crlf));
+            }
+            catch (Exception e)
+            {
+                error = e.Message;
+                return FromLines(new List<string>());
+            }
+        }
+
+        public static Values FromLines(List<string> lines)
+        {
+            Values v = new Values();
+            // (larp reads keys in any section; the last line of a key is the one that counts)
+            foreach (string l in lines)
+            {
+                string key, value;
+                if (Entry(l, out key, out value)) v.Raw[key] = value;
+            }
+            string raw;
+            if (v.Raw.TryGetValue(Layout, out raw)) v.Layout = Take(v, Layout, raw, OneOf(raw, "pc", "pad"), "pc");
+            if (v.Raw.TryGetValue(MouseLook, out raw)) v.MouseLook = Take(v, MouseLook, raw, OneOf(raw, "on", "off"), "on") == "on";
+            if (v.Raw.TryGetValue(Invert, out raw)) v.Invert = Take(v, Invert, raw, OneOf(raw, "on", "off"), "off") == "on";
+            if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
+            if (v.Raw.TryGetValue(Sensitivity, out raw))
+            {
+                double s = SensitivityOf(raw);
+                if (double.IsNaN(s) && !IsDefault(raw)) v.NotTaken.Add(Sensitivity + " = " + raw);
+                v.Sensitivity = double.IsNaN(s) ? 1 : s;
+            }
+            foreach (Act a in All)
+            {
+                if (!v.Raw.TryGetValue(a.Line, out raw)) continue;
+                string[] keys = ParseKeys(raw);
+                if (keys == null && !IsDefault(raw)) v.NotTaken.Add(a.Line + " = " + raw);
+                if (keys != null) v.KeysOf[a.Id] = keys;
+            }
+            return v;
+        }
+
+        static bool IsDefault(string raw) { return raw.Trim().Equals("default", StringComparison.OrdinalIgnoreCase); }
+
+        // raw's value when it is one of `choices` (in any case), else null
+        static string OneOf(string raw, params string[] choices)
+        {
+            string t = raw.Trim().ToLowerInvariant();
+            return Array.IndexOf(choices, t) >= 0 ? t : null;
+        }
+
+        static string Take(Values v, string key, string raw, string got, string otherwise)
+        {
+            if (got != null) return got;
+            if (!IsDefault(raw)) v.NotTaken.Add(key + " = " + raw);
+            return otherwise;
+        }
+
+        // A sensitivity larp takes: a number from 0.25 to 3 (written with a point); NaN for anything else (and `default`).
+        public static double SensitivityOf(string raw)
+        {
+            double s;
+            if (!double.TryParse(raw.Trim(), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out s)) return double.NaN;
+            return s >= SensitivityLeast - 1e-9 && s <= SensitivityMost + 1e-9 ? s : double.NaN;
+        }
+
+        // A sensitivity as the file has it: on the slider's step of 0.05, two decimals at most (1, 1.35, 0.5).
+        public static string SensitivityText(double s)
+        {
+            double stepped = Math.Round(Math.Round(s / SensitivityStep) * SensitivityStep, 2);
+            return stepped.ToString("0.##", CultureInfo.InvariantCulture);
+        }
+
+        // ---------------------------------------------------------------- key lists
+
+        // A [keys] value as larp reads it: key names (any case; `0x01` to `0xFE` for any key; Back, Caps, X1 and X2 too)
+        // split at commas or spaces, each name once, in the order given; `none`: no key (an empty list). Null for
+        // `default`, and for anything larp does not take (one name it does not know, F9 or F10, nothing at all).
+        static readonly char[] Splits = { ',', ' ', '\t' };
+        public static string[] ParseKeys(string value)
+        {
+            string t = (value ?? "").Trim();
+            if (t.Length == 0 || t.Equals("default", StringComparison.OrdinalIgnoreCase)) return null;
+            if (t.Equals("none", StringComparison.OrdinalIgnoreCase)) return new string[0];
+            List<string> names = new List<string>();
+            foreach (string part in t.Split(Splits, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string name = NameOf(part);
+                if (name == null) return null;
+                if (!names.Contains(name)) names.Add(name);
+            }
+            return names.Count > 0 ? names.ToArray() : null;
+        }
+
+        // One key's name as the file writes it (Ctrl, Space, 0x91 for a key that has no name here), or null.
+        public static string NameOf(string part)
+        {
+            string alias;
+            if (aliases.TryGetValue(part, out alias)) part = alias;
+            Key k;
+            if (byName.TryGetValue(part, out k)) return k.Name;
+            Match m = Regex.Match(part, "^0[xX]([0-9a-fA-F]{1,2})$");
+            if (!m.Success) return null;
+            int vk = int.Parse(m.Groups[1].Value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+            if (vk < 0x01 || vk > 0xFE || vk == F9 || vk == F10) return null;
+            return byVk.TryGetValue(vk, out k) ? k.Name : "0x" + vk.ToString("X2", CultureInfo.InvariantCulture);
+        }
+
+        // A key list as the file writes it: "Ctrl, X"; "none" for no key.
+        public static string KeysText(string[] keys) { return keys == null || keys.Length == 0 ? "none" : string.Join(", ", keys); }
+
+        static bool Same(string[] a, string[] b)
+        {
+            if (a.Length != b.Length) return false;
+            foreach (string x in a) if (Array.IndexOf(b, x) < 0) return false;
+            return true;
+        }
+
+        // ---------------------------------------------------------------- what the page may set
+
+        // The line's value for a setting the page asks for (`name` the file's key, `value` the page's), or null when it
+        // is not one the launcher writes: a [controls] value larp takes, `default`, or one key's name for a key_ line.
+        public static string Checked(string name, string value)
+        {
+            value = (value ?? "").Trim();
+            if (value.Equals("default", StringComparison.OrdinalIgnoreCase)) return name == Layout || name == MouseLook || name == Invert || name == Ease || name == Sensitivity || IsKeyLine(name) ? "default" : null;
+            switch (name)
+            {
+                case Layout: return OneOf(value, "pc", "pad");
+                case MouseLook: case Invert: return OneOf(value, "on", "off");
+                case Ease: return OneOf(value, Eases);
+                case Sensitivity:
+                    double s = SensitivityOf(value);
+                    return double.IsNaN(s) ? null : SensitivityText(s);
+            }
+            if (!IsKeyLine(name)) return null;
+            string[] keys = ParseKeys(value);
+            return keys != null && keys.Length == 1 ? keys[0] : null;
+        }
+
+        static bool IsKeyLine(string name) { return name != null && name.StartsWith("key_", StringComparison.Ordinal) && Find(name.Substring(4)) != null; }
+
+        public static string SectionOf(string name) { return name.StartsWith("key_", StringComparison.Ordinal) ? KeysSection : Section; }
+
+        // "Reset all keys": `default` for each of the layout's actions whose line says anything else.
+        public static List<KeyValuePair<string, string>> Defaults(Values v, string layout)
+        {
+            List<KeyValuePair<string, string>> changes = new List<KeyValuePair<string, string>>();
+            foreach (Act a in All)
+            {
+                string raw;
+                if (a.Layout == layout && v.Raw.TryGetValue(a.Line, out raw) && !IsDefault(raw)) changes.Add(new KeyValuePair<string, string>(a.Line, "default"));
+            }
+            return changes;
+        }
+
+        // ---------------------------------------------------------------- the file's lines, edited as larp edits them
+
+        // A file's text as its lines (larp's str::lines: "\n" or "\r\n" ends a line; no last empty line for the last
+        // newline). `crlf`: its lines end in "\r\n", so they are written back so.
+        public static List<string> Lines(string text, out bool crlf)
+        {
+            crlf = text.Contains("\r\n");
+            List<string> lines = new List<string>(text.Split('\n'));
+            if (lines.Count > 0 && lines[lines.Count - 1].Length == 0) lines.RemoveAt(lines.Count - 1);
+            for (int i = 0; i < lines.Count; i++) if (lines[i].EndsWith("\r", StringComparison.Ordinal)) lines[i] = lines[i].Substring(0, lines[i].Length - 1);
+            return lines;
+        }
+
+        public static string Text(List<string> lines, bool crlf)
+        {
+            string nl = crlf ? "\r\n" : "\n";
+            return string.Join(nl, lines.ToArray()) + nl;
+        }
+
+        // A `key = value` line, as larp reads one (file.rs, entry): not blank, not a comment (; or #), not a [section];
+        // the key before the first =, the value after it up to a ; or #, both trimmed.
+        public static bool Entry(string line, out string key, out string value)
+        {
+            key = value = null;
+            string t = line.Trim();
+            if (t.Length == 0 || t[0] == ';' || t[0] == '#' || t[0] == '[') return false;
+            int eq = t.IndexOf('=');
+            if (eq < 0) return false;
+            key = t.Substring(0, eq).Trim();
+            string v = t.Substring(eq + 1);
+            int c = v.IndexOfAny(new char[] { ';', '#' });
+            value = (c >= 0 ? v.Substring(0, c) : v).Trim();
+            return true;
+        }
+
+        // `key = value` as larp's File::set writes it: in place of the key's last line (in any section); a key the file
+        // does not have goes after the last entry of its section (or right under its header); a section the file does
+        // not have is added at its end, after a blank line (none in an empty file). Every other line stays as it is.
+        public static void Set(List<string> lines, string key, string value, string section)
+        {
+            string line = key + " = " + value;
+            for (int i = lines.Count - 1; i >= 0; i--)
+            {
+                string k, v;
+                if (Entry(lines[i], out k, out v) && k == key) { lines[i] = line; return; }
+            }
+            string header = "[" + section + "]";
+            int start = lines.FindIndex(delegate (string l) { return l.Trim() == header; });
+            if (start >= 0)
+            {
+                int end = start + 1;
+                while (end < lines.Count && !lines[end].Trim().StartsWith("[", StringComparison.Ordinal)) end++;
+                int after = start;
+                for (int i = end - 1; i > start; i--)
+                {
+                    string k, v;
+                    if (Entry(lines[i], out k, out v)) { after = i; break; }
+                }
+                lines.Insert(after + 1, line);
+                return;
+            }
+            if (lines.Count > 0) lines.Add("");
+            lines.Add(header);
+            lines.Add(line);
+        }
+
+        // The changes (the file's key -> its value) made to the file at `path` as larp makes them, then the file put in
+        // its place: written to settings.ini.new, then that moved over it (a file that is not there yet: one holding
+        // only these lines). Null when done, else why not.
+        public static string Write(string path, List<KeyValuePair<string, string>> changes)
+        {
+            string tmp = path + ".new";
+            try
+            {
+                bool crlf = false;
+                List<string> lines = File.Exists(path) ? Lines(File.ReadAllText(path, Encoding.UTF8), out crlf) : new List<string>();
+                foreach (KeyValuePair<string, string> c in changes) Set(lines, c.Key, c.Value, SectionOf(c.Key));
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(tmp, Text(lines, crlf), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+                return null;
+            }
+            catch (Exception e)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                return e.Message;
+            }
+        }
+
+        // ---------------------------------------------------------------- the tests (--selftest)
+
+        public static int SelfTest(List<string> failures, out int total)
+        {
+            int passed = 0, count = 0;
+            Action<string, bool, string> check = delegate (string name, bool ok, string seen)
+            {
+                count++;
+                if (ok) passed++; else failures.Add("controls " + name + (seen != null ? ": got " + seen : ""));
+            };
+            Func<string[], string> show = delegate (string[] k) { return k == null ? "(null)" : "[" + string.Join("|", k) + "]"; };
+
+            // the tables: every row well formed, as the contract has them
+            Regex id = new Regex("^[a-z0-9_]+$");
+            List<string> bad = new List<string>(), ids = new List<string>();
+            foreach (string row in Actions)
+            {
+                string[] p = row.Split('|');
+                bool ok = p.Length == 5 && id.IsMatch(p[0]) && !ids.Contains(p[0]) && (p[1] == "pc" || p[1] == "pad") &&
+                          Array.IndexOf(new string[] { "foot", "vehicle", "both", "aiming" }, p[2]) >= 0 && (p[1] == "pc" || p[2] == "both") &&
+                          p[3].Length > 0 && p[3] == p[3].Trim() && p[4] == p[4].Trim() && ParseKeys(p[4]) != null && ParseKeys(p[4]).Length > 0 &&
+                          KeysText(ParseKeys(p[4])) == p[4];
+                if (!ok) bad.Add(row);
+                if (p.Length > 0) ids.Add(p[0]);
+            }
+            check("actions: every row well formed", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
+            check("actions: 44 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 44 &&
+                  All.FindAll(delegate (Act a) { return a.Layout == "pad"; }).Count == 24 && All.Count == Actions.Length, All.Count.ToString(CultureInfo.InvariantCulture));
+            List<string> longer = All.FindAll(delegate (Act a) { return a.Label.Length > 30; }).ConvertAll(delegate (Act a) { return a.Label; });
+            check("actions: no label over 30 characters (the F10 menu's column)", longer.Count == 0, string.Join(", ", longer.ToArray()));
+            bad.Clear();
+            List<string> names = new List<string>(), vks = new List<string>();
+            foreach (string row in Keys)
+            {
+                string[] p = row.Split('|');
+                int vk;
+                bool ok = p.Length == 3 && Regex.IsMatch(p[0], "^[A-Za-z0-9]+$") && !names.Contains(p[0].ToLowerInvariant()) && Regex.IsMatch(p[1], "^[0-9A-F]{2}$") &&
+                          int.TryParse(p[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out vk) && vk >= 1 && vk <= 0xFE && vk != F9 && vk != F10 &&
+                          !vks.Contains(p[1]) && p[2].Length > 0 && p[2] == p[2].Trim();
+                if (!ok) bad.Add(row);
+                if (p.Length == 3) { names.Add(p[0].ToLowerInvariant()); vks.Add(p[1]); }
+            }
+            check("keys: every row well formed", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
+            check("keys: 102 of them", Keys.Length == 102 && byName.Count == 102 && byVk.Count == 102, Keys.Length.ToString(CultureInfo.InvariantCulture));
+            check("keys: F9 and F10 are larp's", NameOf("F9") == null && NameOf("F10") == null && NameOf("0x78") == null && NameOf("0x79") == null, null);
+            bad.Clear();
+            foreach (Act a in All) foreach (string k in a.Default) if (!byName.ContainsKey(k)) bad.Add(a.Id + ": " + k);
+            check("actions: every default key a known name", bad.Count == 0, string.Join(", ", bad.ToArray()));
+            // no default key pressed by two actions at once (one layout; on foot and aiming meet, and both meets every mode)
+            bad.Clear();
+            foreach (Act a in All)
+                foreach (Act b in All)
+                    if (string.CompareOrdinal(a.Id, b.Id) < 0 && Meet(a, b))
+                        foreach (string k in a.Default) if (Array.IndexOf(b.Default, k) >= 0) bad.Add(a.Id + "/" + b.Id + ": " + k);
+            check("actions: no default key bound twice in one mode", bad.Count == 0, string.Join(", ", bad.ToArray()));
+
+            // the page's capture: every browser code the contract lists, to a known name; every key name but Esc (which
+            // cancels a capture) reachable from a key, a mouse button or the wheel
+            bad.Clear();
+            List<string> codes = new List<string>(), reached = new List<string>();
+            foreach (string row in BrowserCodes)
+            {
+                string[] p = row.Split('|');
+                if (p.Length != 2 || codes.Contains(p[0]) || !byName.ContainsKey(p[1]) || byName[p[1]].Name != p[1]) bad.Add(row);
+                if (p.Length == 2) { codes.Add(p[0]); reached.Add(p[1]); }
+            }
+            check("browser codes: each to a known name", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
+            check("browser codes: the contract's 95", BrowserCodes.Length == 95 && codes.Contains("NumpadEnter") && codes.Contains("Equal") && codes.Contains("BracketLeft") &&
+                  !codes.Contains("Escape") && !codes.Contains("F9") && !codes.Contains("F10") && !codes.Contains("MetaLeft") && !codes.Contains("ContextMenu"),
+                  BrowserCodes.Length.ToString(CultureInfo.InvariantCulture));
+            reached.AddRange(MouseButtons);
+            reached.Add("WheelUp"); reached.Add("WheelDown");
+            List<string> unreached = new List<string>();
+            foreach (Key k in byName.Values) if (!reached.Contains(k.Name)) unreached.Add(k.Name);
+            check("browser codes: every key but Esc can be pressed on the page", unreached.Count == 1 && unreached[0] == "Esc", string.Join(", ", unreached.ToArray()));
+
+            // key lists
+            object[][] parses = {
+                new object[] { "W", "[W]" }, new object[] { "ctrl, x", "[Ctrl|X]" }, new object[] { "Ctrl,X", "[Ctrl|X]" }, new object[] { "Ctrl X", "[Ctrl|X]" },
+                new object[] { "  space  ", "[Space]" }, new object[] { "0x20", "[Space]" }, new object[] { "0X0e", "[WheelUp]" }, new object[] { "0x91", "[0x91]" },
+                new object[] { "0x5", "[Mouse4]" }, new object[] { "Back", "[Backspace]" }, new object[] { "caps", "[CapsLock]" }, new object[] { "x1, X2", "[Mouse4|Mouse5]" },
+                new object[] { "none", "[]" }, new object[] { "NONE", "[]" }, new object[] { "default", "(null)" }, new object[] { "Default", "(null)" },
+                new object[] { "", "(null)" }, new object[] { " , ", "(null)" }, new object[] { "F9", "(null)" }, new object[] { "0x78", "(null)" },
+                new object[] { "Foo", "(null)" }, new object[] { "W, Foo", "(null)" }, new object[] { "0x00", "(null)" }, new object[] { "0xFF", "(null)" },
+                new object[] { "0x1G", "(null)" }, new object[] { "0x123", "(null)" }, new object[] { "W, w,W", "[W]" }, new object[] { "m p", "[M|P]" },
+                new object[] { "rshift ralt", "[RShift|RAlt]" }, new object[] { "LMB,rmb", "[LMB|RMB]" }, new object[] { "Num0 numdecimal", "[Num0|NumDecimal]" },
+                new object[] { "none, W", "(null)" },
+            };
+            foreach (object[] c in parses)
+            {
+                string got = show(ParseKeys((string)c[0]));
+                check("keys \"" + c[0] + "\"", got == (string)c[1], got);
+            }
+            check("keys written", KeysText(new string[0]) == "none" && KeysText(new string[] { "Ctrl", "X" }) == "Ctrl, X" && KeysText(new string[] { "Space" }) == "Space", null);
+
+            // [controls] values, as larp takes them
+            Values cv = FromLines(new List<string> { "keyboard_layout = PAD", "mouse_look = Off", "mouse_invert = on", "mouse_sensitivity = 1.35", "steering_ease = 150" });
+            check("controls: read", cv.Layout == "pad" && !cv.MouseLook && cv.Invert && cv.Sensitivity == 1.35 && cv.Ease == "150" && cv.NotTaken.Count == 0,
+                  cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease);
+            cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175" });
+            check("controls: values larp does not take are the defaults", cv.Layout == "pc" && cv.MouseLook && !cv.Invert && cv.Sensitivity == 1 && cv.Ease == "200" &&
+                  cv.NotTaken.Count == 4, string.Join(", ", cv.NotTaken.ToArray()));
+            check("controls: no file, every default", FromLines(new List<string>()).Layout == "pc" && FromLines(new List<string>()).MouseLook &&
+                  FromLines(new List<string>()).Sensitivity == 1 && FromLines(new List<string>()).Ease == "200" && !FromLines(new List<string>()).Invert, null);
+            check("sensitivity read", SensitivityOf("0.25") == 0.25 && SensitivityOf("3") == 3 && double.IsNaN(SensitivityOf("0.2")) && double.IsNaN(SensitivityOf("1,5")) &&
+                  double.IsNaN(SensitivityOf("abc")) && double.IsNaN(SensitivityOf("default")) && SensitivityOf(" 1.5 ") == 1.5, null);
+            check("sensitivity written", SensitivityText(1) == "1" && SensitivityText(1.35) == "1.35" && SensitivityText(0.5) == "0.5" && SensitivityText(0.25) == "0.25" &&
+                  SensitivityText(3) == "3" && SensitivityText(1.3333) == "1.35" && SensitivityText(0.7000000001) == "0.7",
+                  SensitivityText(1.3333) + " " + SensitivityText(0.7000000001));
+            // the keys of a file: the last line counts, in any section; values larp does not take are the defaults
+            cv = FromLines(new List<string> { "[keys]", "key_jump = C", "key_forward = Bogus", "[picture]", "key_jump = Space, G", "key_pad_a = none", "key_crouch = x, ctrl" });
+            Act jump = Find("jump"), forward = Find("forward"), padA = Find("pad_a"), crouch = Find("crouch");
+            check("keys: read from a file", show(cv.KeysFor(jump)) == "[Space|G]" && show(cv.KeysFor(forward)) == "[W]" && show(cv.KeysFor(padA)) == "[]" &&
+                  cv.NotTaken.Count == 1 && cv.NotTaken[0] == "key_forward = Bogus", show(cv.KeysFor(jump)) + " " + string.Join(", ", cv.NotTaken.ToArray()));
+            check("keys: changed or not", cv.Changed(jump) && !cv.Changed(forward) && cv.Changed(padA) && !cv.Changed(crouch), null);
+            List<KeyValuePair<string, string>> reset = Defaults(cv, "pc");
+            check("keys: reset all, the layout's own lines", reset.Count == 3 && reset.TrueForAll(delegate (KeyValuePair<string, string> p) { return p.Value == "default" && p.Key != "key_pad_a"; }),
+                  string.Join(", ", reset.ConvertAll(delegate (KeyValuePair<string, string> p) { return p.Key; }).ToArray()));
+
+            // what the page may set
+            check("set: controls", Checked(Layout, "pad") == "pad" && Checked(Layout, "x") == null && Checked(MouseLook, "OFF") == "off" && Checked(Invert, "on") == "on" &&
+                  Checked(Ease, "250") == "250" && Checked(Ease, "120") == null && Checked(Sensitivity, "1.3333") == "1.35" && Checked(Sensitivity, "0.1") == null &&
+                  Checked(Sensitivity, "1") == "1" && Checked(Layout, "default") == "default" && Checked("frame_rate", "60") == null, null);
+            check("set: keys", Checked("key_jump", "space") == "Space" && Checked("key_jump", "F10") == null && Checked("key_jump", "Ctrl, X") == null &&
+                  Checked("key_jump", "default") == "default" && Checked("key_nope", "W") == null && Checked("key_shoot", "LMB") == "LMB" &&
+                  Checked("key_jump", "none") == null && Checked("upscaler", "default") == null, null);
+
+            // larp's lines
+            string ek, ev;
+            check("entry", Entry("  key = value # c", out ek, out ev) && ek == "key" && ev == "value" && Entry("a=b;c", out ek, out ev) && ek == "a" && ev == "b" &&
+                  !Entry("[keys]", out ek, out ev) && !Entry("; a = b", out ek, out ev) && !Entry("# a = b", out ek, out ev) && !Entry("garbage", out ek, out ev) &&
+                  !Entry("   ", out ek, out ev), null);
+
+            // the edit, as larp's File::set
+            Func<string, string, string, string, string> edit = delegate (string text, string key, string value, string section)
+            {
+                bool crlf;
+                List<string> lines = Lines(text, out crlf);
+                Set(lines, key, value, section);
+                return Text(lines, crlf);
+            };
+            string got2 = edit("[keys]\nkey_jump = Space\n; c\nkey_jump = X ; old\n", "key_jump", "C", "keys");
+            check("edit: the key's last line replaced", got2 == "[keys]\nkey_jump = Space\n; c\nkey_jump = C\n", got2);
+            got2 = edit("[picture]\nupscaler = default\nkey_jump = X\n[keys]\nkey_map = M\n", "key_jump", "C", "keys");
+            check("edit: a key in another section replaced there", got2 == "[picture]\nupscaler = default\nkey_jump = C\n[keys]\nkey_map = M\n", got2);
+            got2 = edit("; top\n[controls]\nmouse_look = on\n; about the next\n\n[keys]\nkey_jump = Space\n", "mouse_invert", "on", "controls");
+            check("edit: after the section's last entry", got2 == "; top\n[controls]\nmouse_look = on\nmouse_invert = on\n; about the next\n\n[keys]\nkey_jump = Space\n", got2);
+            got2 = edit("[keys]\n; none yet\n\n[picture]\nx = 1\n", "key_jump", "C", "keys");
+            check("edit: under the header of a section with no entry", got2 == "[keys]\nkey_jump = C\n; none yet\n\n[picture]\nx = 1\n", got2);
+            got2 = edit("; c\n[picture]\nx = 1\n", "key_jump", "C", "keys");
+            check("edit: a new section at the end", got2 == "; c\n[picture]\nx = 1\n\n[keys]\nkey_jump = C\n", got2);
+            got2 = edit("", "mouse_look", "off", "controls");
+            check("edit: an empty file", got2 == "[controls]\nmouse_look = off\n", got2);
+            got2 = edit("garbage line\n[keys]\nfoo = bar\n# x = y\nkey_jump = Space", "key_map", "P", "keys");
+            check("edit: comments and unknown lines kept", got2 == "garbage line\n[keys]\nfoo = bar\n# x = y\nkey_jump = Space\nkey_map = P\n", got2);
+            got2 = edit("; c\r\n[keys]\r\nkey_jump = Space\r\n", "key_jump", "G", "keys");
+            check("edit: CRLF kept", got2 == "; c\r\n[keys]\r\nkey_jump = G\r\n", got2.Replace("\r", "\\r").Replace("\n", "\\n"));
+            got2 = edit("; c\n[keys]\nkey_jump = Space", "key_jump", "G", "keys");
+            check("edit: LF kept, a last newline added", got2 == "; c\n[keys]\nkey_jump = G\n", got2);
+
+            // a real file: written, read back, the .new gone; a folder made for a file not there yet
+            string root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string path = Path.Combine(root, @"7952987A\settings.ini");
+                string err = Write(path, new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>(MouseLook, "off"), new KeyValuePair<string, string>("key_jump", "C") });
+                string text = File.Exists(path) ? File.ReadAllText(path) : "(none)";
+                check("file: made", err == null && text == "[controls]\nmouse_look = off\n\n[keys]\nkey_jump = C\n" && !File.Exists(path + ".new"), err ?? text);
+                File.WriteAllText(path, "; the game's own\r\n[picture]\r\nupscaler = default\r\n");
+                err = Write(path, new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>(Sensitivity, "1.35") });
+                text = File.ReadAllText(path);
+                check("file: edited", err == null && text == "; the game's own\r\n[picture]\r\nupscaler = default\r\n\r\n[controls]\r\nmouse_sensitivity = 1.35\r\n" &&
+                      !File.Exists(path + ".new"), err ?? text);
+                string rerr;
+                Values back = Read(path, out rerr);
+                check("file: read back", rerr == null && back.Sensitivity == 1.35 && back.Layout == "pc", rerr);
+                back = Read(Path.Combine(root, "none.ini"), out rerr);
+                check("file: not there, the defaults", rerr == null && back.Sensitivity == 1 && back.MouseLook, rerr);
+            }
+            catch (Exception e) { check("file", false, e.Message); }
+            finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+
+            // the controls never go into the run's environment (an environment variable fixes an option in the F10 menu)
+            Store s = new Store();
+            s.Set("perf_panel", true);
+            s.Set("resolution", "1920x1080");
+            s.Set("frame_rate", "60");
+            Dictionary<string, bool> knows = new Dictionary<string, bool>();
+            knows[Switches.Progress] = true;
+            Dictionary<string, string> run = Switches.ForRun(s, knows, @"D:\caches", null, null);
+            List<string> odd = new List<string>();
+            foreach (string k in run.Keys)
+                if (Array.IndexOf(new string[] { "LARP_LOG", "LARP_PIPELINE_PROGRESS", "LARP_DATA_DIR", "LARP_PLAIN_SAVES", "LARP_FRAME_RATE", "LARP_CACHE_DIR",
+                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION" }, k.ToUpperInvariant()) < 0 ||
+                    Regex.IsMatch(k, "MOUSE|KEY|LAYOUT|STEER|SENS|INVERT|CONTROL", RegexOptions.IgnoreCase)) odd.Add(k);
+            check("no control in the run's environment", odd.Count == 0, string.Join(", ", odd.ToArray()));
+
+            total = count;
+            return passed;
+        }
+
+        // Two actions pressed by one key at the same time: one layout, and modes that meet (both meets every mode; on
+        // foot and aiming meet, as aiming is on foot).
+        public static bool Meet(Act a, Act b)
+        {
+            if (a.Layout != b.Layout) return false;
+            if (a.Mode == "both" || b.Mode == "both" || a.Mode == b.Mode) return true;
+            return a.Mode != "vehicle" && b.Mode != "vehicle";
+        }
+    }
+}

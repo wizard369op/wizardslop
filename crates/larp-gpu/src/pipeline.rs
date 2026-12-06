@@ -94,7 +94,11 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_hashed(stage, bytes, blake3::hash(bytes))
+}
+
+/// `full` was computed from these bytes, not from a pipeline's short recorded name.
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -627,17 +631,26 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Pipelines left out by default on an RX 9000 card (see [`skipped_shader`]).
-const RDNA4_SKIP: &str = "06a8af4c912176a2";
+/// Pipelines left out by default on an RX 7000 or RX 9000 card (see [`skipped_shader`]).
+const AMD_SKIP: &str = "06a8af4c912176a2";
+
+/// Whether the host takes [`AMD_SKIP`] by default: an AMD card that is not an RX 6000
+/// (RX 7000, RX 9000), set by the host device before any draw.
+static AMD_SKIP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_amd_skip(on: bool) {
+    AMD_SKIP_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        // Unset: on an RX 9000 card (RDNA 4), the pipelines AMD's driver crashes on
-        // are left out by default (issue #10: 06a8af4c912176a2, the zoom-in at the
-        // bachelor party in "Island Dreams"). Set, even empty, it replaces that list.
+        // Unset: on an RX 7000 or RX 9000 card, the pipelines AMD's driver hangs or crashes
+        // on are left out by default (06a8af4c912176a2, a zoom-in in two story missions: a
+        // driver crash on an RX 9070 XT, issue #10, and the card hung on an RX 7900 XTX,
+        // issue #8). Set, even empty, it replaces that list.
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_else(|_| {
-            if larp_shader::emit::host_rdna4() { RDNA4_SKIP.to_owned() } else { String::new() }
+            if AMD_SKIP_ON.load(std::sync::atomic::Ordering::Relaxed) { AMD_SKIP.to_owned() } else { String::new() }
         });
         parse_skip_hashes(&value)
     });
@@ -848,6 +861,12 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// The exclusive end of a subobject inside the stream, or no end if the
+/// size overflows or extends beyond the description.
+fn subobject_end(at: usize, size: usize, total: usize) -> Option<usize> {
+    let end = at.checked_add(size)?;
+    (end <= total).then_some(end)
+}
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -867,7 +886,11 @@ pub(crate) extern "system" fn create_stream(
     let mut graphics = host::GraphicsState::default();
     let mut record = created::Record::new(true);
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc
+        .size
+        .checked_sub(at)
+        .is_some_and(|remaining| remaining >= 8)
+    {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -877,6 +900,16 @@ pub(crate) extern "system" fn create_stream(
                 "pipeline subobject: of unknown size, the rest of the description is ignored"
             );
             break;
+        };
+        let Some(end) = subobject_end(at, size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                total = desc.size,
+                "pipeline subobject: truncated, the description is rejected"
+            );
+            return E_INVALIDARG;
         };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -889,7 +922,7 @@ pub(crate) extern "system" fn create_stream(
                 record.subobject(kind, desc.stream.add(at), size);
             }
         }
-        at += size;
+        at = end;
     }
     hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
 }
@@ -912,6 +945,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
@@ -1045,4 +1079,18 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::subobject_end;
+
+    #[test]
+    fn stream_subobject_bounds_are_checked_without_overflow() {
+        assert_eq!(subobject_end(0, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 16), Some(16));
+        assert_eq!(subobject_end(8, 9, 16), None);
+        assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    }
 }

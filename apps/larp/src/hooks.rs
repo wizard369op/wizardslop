@@ -39,6 +39,44 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Points the early return of the title's audio mix, taken when it has no
+/// output stream, at the function's own exit that gives the stream
+/// manager's lock back (`larp_game::hooks::AudioMixUnlock`), if it is a
+/// build we have it for. Without it, once the title's setup of the
+/// playback device has failed the audio thread waits for the lock forever
+/// and the title breaks when an effect command buffer is full. Call before
+/// the title runs. From upstream larp 1822959, without its watch of the
+/// no-output mode (that needs `larp_loader::callhook`, not in this tree).
+pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
+        );
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a read of its code.
+    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
+        return;
+    };
+    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
+    // one of the same length to another exit of the same function.
+    match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// The interface pool's size, on 2 MiB pages, for two 3840x2160 surfaces of
 /// the title's 4K interface layout and two `w x h` RGBA8 targets, 64 KiB
 /// tiled (`SW_64KB_D_X`, 128x128 pixels a tile). The title breaks at

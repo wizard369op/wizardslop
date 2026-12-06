@@ -1,7 +1,11 @@
 //! The layer's settings for the title (`larp_game::settings`): the
 //! settings file beside the saves, the values it gives put into the
 //! title's settings blocks at the title's own points, and the menu over
-//! the game that changes them (F10, [`input`]).
+//! the game that changes them (F10, [`input`]). The keyboard and the mouse
+//! are set here too: the layer's own options of the Controls page, and
+//! each action's keys (the file's `key_<action>` lines, the Keys page),
+//! given to the input (`crate::modules::gameinput::keys`). The launcher
+//! writes the same file.
 //!
 //! How a value reaches the title: at the entry of every
 //! `frame_settings_mgr_apply` ([`applying`]), the block the title is about
@@ -28,7 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+use crate::modules::gameinput::keys::{self, ACTIONS};
+
+pub use menu::{ADD, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -105,6 +111,9 @@ struct State {
     path: PathBuf,
     file: file::File,
     opts: Vec<Opt>,
+    /// Per action of [`ACTIONS`]: the file's keys for it, `None` for its
+    /// default. Given to the input at once when changed.
+    binds: Vec<Option<Vec<u8>>>,
     menu: menu::Menu,
     /// The title's settings manager as the hooks found it, and whether its
     /// update is hooked (changes at once).
@@ -194,6 +203,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // `pc` or `pad`.
+        Target::KeysLayout => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // `0`, `off` turn it off; `1`, `on` on.
+        Target::MouseLook | Target::MouseInvert => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // A factor from 0.05 to 10 (the menu offers 0.25 to 3).
+        Target::MouseSensitivity => text.trim().parse::<f64>().ok().filter(|v| (0.05..=10.0).contains(v)),
+        // Milliseconds from 0 (at once, or `off`) to 2000.
+        Target::SteerEase => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=2000.0).contains(v)),
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -222,6 +246,13 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::KeysLayout => keys::update(|c| {
+            c.layout = if value == Some(1.0) { keys::Layout::Pad } else { keys::Layout::Pc };
+        }),
+        Target::MouseLook => keys::update(|c| c.mouse_look = value != Some(0.0)),
+        Target::MouseSensitivity => keys::update(|c| c.sensitivity = value.unwrap_or(1.0) as f32),
+        Target::MouseInvert => keys::update(|c| c.invert = value == Some(1.0)),
+        Target::SteerEase => keys::update(|c| c.steer_ms = value.unwrap_or(200.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -236,7 +267,13 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::KeysLayout => keys::status(),
+        Target::MouseLook
+        | Target::MouseSensitivity
+        | Target::MouseInvert
+        | Target::SteerEase
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -305,7 +342,22 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let mut binds: Vec<Option<Vec<u8>>> = vec![None; ACTIONS.len()];
     for e in file.entries() {
+        if let Some(i) = keys::action_of_key(e.key) {
+            match keys::parse_keys(e.value) {
+                Some(b) => binds[i] = b,
+                None => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a list of keys for {} (default, none, or key names such as \
+                     `Shift, X`; F9 and F10 are the layer's), ignored",
+                    path.display(),
+                    e.line,
+                    e.value,
+                    e.key
+                ),
+            }
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -331,6 +383,20 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
+    keys::update(|c| c.binds.clone_from(&binds));
+    let changed: Vec<String> = binds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.as_ref().map(|k| format!("{}={}", ACTIONS[i].id, keys::write_keys(k))))
+        .collect();
+    println!(
+        "keys           {}",
+        if changed.is_empty() {
+            "every action on its default keys".to_owned()
+        } else {
+            format!("off their defaults: {}", changed.join(", "))
+        }
+    );
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -375,6 +441,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
+        binds,
         menu: menu::Menu::default(),
         manager: None,
         live: false,
@@ -533,7 +600,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::KeysLayout
+            | Target::MouseLook
+            | Target::MouseSensitivity
+            | Target::MouseInvert
+            | Target::SteerEase => None,
         }
     }
 }
@@ -568,7 +640,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::KeysLayout
+            | Target::MouseLook
+            | Target::MouseSensitivity
+            | Target::MouseInvert
+            | Target::SteerEase => {}
         }
     }
 }

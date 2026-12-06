@@ -279,6 +279,9 @@ impl Source for Scripted {
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
+    fn mouse(&mut self, hold: bool) -> super::Mouse {
+        self.host.mouse(hold)
+    }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }

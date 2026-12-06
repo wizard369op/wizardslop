@@ -434,7 +434,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             on,
-            "config: catalog default on BYTE_OFFSET_VIEWS CONFIG_LINE EARLY_DEPTH TITLE_PRIORITIES"
+            "config: catalog default on BYTE_OFFSET_VIEWS CONFIG_LINE DSP_CONVOLVE EARLY_DEPTH FG_HUDLESS FG_PACE_MADE TITLE_PRIORITIES"
         );
     }
 }
