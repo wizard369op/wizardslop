@@ -167,7 +167,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("SHADER_SAVE", "unset", "Each shader is written to this folder as the title gave it and as translated, by its hash."),
     value("SHARPENING", "the saved setting", "Overrides the setting for this run: off, or 0.1 to 1, the sharpening of the upscaled picture."),
     value("SIZE_HANDLE", "1 on an RX 9000 card, 0 elsewhere", "1 or 0: a buffer the program measures is measured through a handle of its own, marked non-uniform (AMD's RDNA 4 compiler faults when the size query shares the loads' handle; gamingwithhomie/larp d5656ef). Part of the shader translations."),
-    value("SKIP_PIPELINES", "unset", "A list of 16-digit shader hashes: the draws and dispatches of pipelines with these shaders are left out."),
+    value("SKIP_PIPELINES", "06a8af4c912176a2 on an RX 9000 card, none elsewhere", "A list of 16-digit shader hashes: the draws and dispatches of pipelines with these shaders are left out (on an RX 9000 card, 06a8af4c912176a2 by default: AMD's driver crashes on it in \"Island Dreams\"; set it empty to draw it)."),
     value("STACKS", "unset", "Diagnostics builds: a list of seconds from the start; every thread's stack is printed at each."),
     value("STALL_S", "20", "The seconds without a new frame after which a stall is reported (0: never)."),
     off("STREAMED_FINAL_CHECK", One, "Diagnostics builds: each final range of the streamed chunks is checksummed at its first copy and again whenever a copy of it is passed over."),

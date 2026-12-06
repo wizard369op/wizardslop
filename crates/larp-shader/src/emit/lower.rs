@@ -2028,6 +2028,11 @@ pub fn set_host_rdna4(on: bool) {
     HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host is an AMD RDNA 4 card, as [`set_host_rdna4`] last set it.
+pub fn host_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a buffer view the program measures (`getDimensions`) is measured through a handle
 /// of its own, marked non-uniform, rather than the handle its loads read through: on an RX 9000
 /// host ([`set_host_rdna4`]), off elsewhere; `LARP_SIZE_HANDLE=0|1` overrides.
