@@ -63,6 +63,9 @@ pub enum Target {
     /// The PC keys' steering in a vehicle eased: milliseconds from the
     /// centre to full; 0 at once.
     SteerEase,
+    /// The title's button pictures ([`crate::prompts`]): 0 automatic, 1 the
+    /// title's own (Xbox), 2 PlayStation symbols, 3 key caps.
+    ButtonPrompts,
 }
 
 impl Target {
@@ -84,6 +87,7 @@ impl Target {
             Target::MouseSensitivity => Some("1"),
             Target::MouseInvert => Some("off"),
             Target::SteerEase => Some("200"),
+            Target::ButtonPrompts => Some("auto"),
         }
     }
 
@@ -103,7 +107,8 @@ impl Target {
             | Target::MouseLook
             | Target::MouseSensitivity
             | Target::MouseInvert
-            | Target::SteerEase => false,
+            | Target::SteerEase
+            | Target::ButtonPrompts => false,
         }
     }
 }
@@ -511,6 +516,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("100", 100.0), c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0)],
         when: When::Now,
         env: Some("LARP_STEER_EASE"),
+    },
+    Setting {
+        key: "button_prompts",
+        page: Page::Controls,
+        label: "Button prompts",
+        about: "The game's button pictures. auto: PlayStation symbols when a PlayStation pad is connected at the start, the keys you press (key caps, LMB and RMB for the mouse) when no pad is, else Xbox. xbox: the game's own. playstation: PlayStation symbols. keys: key caps of the keys bound here.",
+        target: Target::ButtonPrompts,
+        choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0)],
+        when: When::Start("the game draws its button pictures once, when it starts"),
+        env: Some("LARP_PROMPTS"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

@@ -38,7 +38,8 @@ pub fn run(
         plain_saves::prepare(&mut prepared)?;
     }
     let hash = prepared.original_hash.to_hex();
-    match larp_game::identify(&hash) {
+    let build = larp_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -137,6 +138,8 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // After the settings (the style asked for, the keys bound), before any title thread.
+    button_prompts(&image, build);
     if let Some(res) = larp_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(
             &hash,
@@ -201,6 +204,48 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// The title's button pictures (`larp_game::prompts`), chosen once at the
+/// start: the settings' `button_prompts` or `LARP_PROMPTS`, automatic when
+/// neither says (PlayStation symbols with a PlayStation pad connected, key
+/// caps with no pad, else the title's own Xbox pictures). Key caps name the
+/// keys the settings bind (`gameinput::prompt_keys`). One line says the
+/// style, why, and whether the hook was placed.
+fn button_prompts(image: &larp_loader::LoadedImage, build: Option<&larp_game::KnownBuild>) {
+    use larp_game::prompts::{self, Choice, Style};
+    use larp_hle::modules::gameinput::{Pads, prompt_keys};
+    let (choice, from) = larp_hle::settings::button_prompts();
+    let pads = std::cell::OnceCell::new();
+    let seen = || *pads.get_or_init(Pads::now);
+    let style = choice.style(|| seen().playstation.is_some(), || seen().any());
+    let why = match (choice, pads.get()) {
+        (Choice::Auto, Some(pads)) => format!("automatic, {} at the start", pads.describe()),
+        (Choice::Auto, None) => "automatic".to_owned(),
+        (_, _) => format!("asked for by {from}"),
+    };
+    let shown = match style {
+        None => "Xbox, the game's own",
+        Some(Style::PlayStation) => "PlayStation symbols",
+        Some(Style::KeyCaps) => "key caps",
+    };
+    let placed = match (style, build) {
+        (None, _) => "no hook needed".to_owned(),
+        (Some(_), None) => "hook not placed: unknown build".to_owned(),
+        (Some(style), Some(build)) => {
+            if style == Style::KeyCaps {
+                prompts::use_bound_keys(prompt_keys());
+            }
+            // SAFETY: the mapped and bound image of the build the offsets
+            // belong to; no title thread runs yet.
+            match unsafe { prompts::hook::install(image, build.key_prompts, style) } {
+                Ok(()) => "hook placed".to_owned(),
+                Err(refused) => format!("hook not placed: {refused}"),
+            }
+        }
+    };
+    println!("prompts        {shown} ({why}): {placed}");
+    prompts::set_status(format!("This run shows {shown} ({why})."));
 }
 
 /// The title's calls into the console's ray-tracing structure builder

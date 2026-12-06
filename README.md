@@ -47,7 +47,10 @@ of the game.
   number from 1 to 60) overrides it, and the setting says so.
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
-  without it.
+  without it. SDL starts in the background (from 0.3.0): when it takes
+  longer than 2 seconds, the pads are read through XInput until it is ready,
+  an idea from [Vaahtopahvi](https://github.com/Vaahtopahvi)'s pull
+  request #9.
 - Keyboard and mouse (from 0.2.9): a PC layout (WASD, the mouse turns the
   camera, the wheel swaps weapons, Caps Lock switches between the on-foot and
   the vehicle keys, with a notice), or `pad`, larp's older keys that stand in
@@ -56,6 +59,16 @@ of the game.
   speed and inversion, how fast the keys steer, and each action's key), kept
   in the game's `settings.ini`. While the game runs the launcher only shows
   them.
+- Button prompts (from 0.3.0): the buttons the game shows follow your
+  controls. Settings, Controls, Button prompts (and F10, Controls in the
+  game): Automatic shows PlayStation symbols when a PlayStation pad is
+  connected as the game starts, the keys you press when no pad is (a key cap
+  of each key bound in Controls, LMB and RMB for the mouse buttons; a control
+  the mouse drives keeps its pad picture), and the game's own Xbox pictures
+  otherwise. Xbox, PlayStation and Keyboard pick one. It is picked as the
+  game starts, so a pad connected or a key changed later shows at the next
+  start. `LARP_PROMPTS` (auto, xbox, playstation, keys) in the Extra switches
+  overrides it. Ported from upstream larp's prompts, both styles.
 - Each session's log is kept, with its frame rate, how much of the time it was
   at its cap and, when the game ends with an error, the cause larp's output
   names. A log can be exported as a zip, with your Windows user name, PC name

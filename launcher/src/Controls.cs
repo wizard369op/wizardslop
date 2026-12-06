@@ -2,7 +2,7 @@
 //
 // Their settings live in the game's own settings file, the one larp's F10 menu writes: <data>\<title id>\settings.ini
 // (crates\larp-hle\src\settings\file.rs), in two sections of their own. [controls] holds the keyboard's layout, mouse
-// look and its speed, and steering ease; [keys] one line per action, key_<id> = <keys>. The launcher reads that file
+// look and its speed, steering ease, and the button prompts; [keys] one line per action, key_<id> = <keys>. The launcher reads that file
 // and changes it one line at a time the way larp does, so Settings, Controls and the F10 menu's Controls and Keys
 // pages change the same values. Nothing here is ever passed to larp.exe in its environment: an environment variable
 // would fix the option in the F10 menu. While the game runs the launcher writes nothing (larp would write over it at
@@ -296,8 +296,11 @@ namespace LarpSlop
 
         public const string Section = "controls", KeysSection = "keys";
         public const string Layout = "keyboard_layout", MouseLook = "mouse_look", Sensitivity = "mouse_sensitivity", Invert = "mouse_invert",
-                            Ease = "steering_ease";
+                            Ease = "steering_ease", Prompts = "button_prompts";
         public static readonly string[] Eases = { "off", "100", "150", "200", "250", "300" };
+        // The button pictures the game shows (crates\larp-game\src\prompts.rs, Choice), read once as the game starts: auto
+        // (PlayStation symbols with a PlayStation pad connected, the keys' caps with no pad, else Xbox), xbox, playstation, keys.
+        public static readonly string[] PromptChoices = { "auto", "xbox", "playstation", "keys" };
         public const double SensitivityLeast = 0.25, SensitivityMost = 3, SensitivityStep = 0.05;
 
         // What the file says, each value as larp takes it: its default where the file has no line for it, says
@@ -308,6 +311,7 @@ namespace LarpSlop
             public bool MouseLook = true, Invert;
             public double Sensitivity = 1;
             public string Ease = "200";
+            public string Prompts = "auto";
             public readonly Dictionary<string, string[]> KeysOf = new Dictionary<string, string[]>(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Raw = new Dictionary<string, string>(StringComparer.Ordinal);   // the key's last line's value
             public readonly List<string> NotTaken = new List<string>();                                                 // "key = value", for the log
@@ -348,6 +352,7 @@ namespace LarpSlop
             if (v.Raw.TryGetValue(MouseLook, out raw)) v.MouseLook = Take(v, MouseLook, raw, OneOf(raw, "on", "off"), "on") == "on";
             if (v.Raw.TryGetValue(Invert, out raw)) v.Invert = Take(v, Invert, raw, OneOf(raw, "on", "off"), "off") == "on";
             if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
+            if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, PromptOf(raw), "auto");
             if (v.Raw.TryGetValue(Sensitivity, out raw))
             {
                 double s = SensitivityOf(raw);
@@ -365,6 +370,18 @@ namespace LarpSlop
         }
 
         static bool IsDefault(string raw) { return raw.Trim().Equals("default", StringComparison.OrdinalIgnoreCase); }
+
+        // A button prompts value as larp takes it: one of PromptChoices, or the other names larp reads for them (upstream
+        // larp's: ps and dualsense, keycaps, keyboard and kb); null for anything else.
+        static string PromptOf(string raw)
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "ps": case "dualsense": return "playstation";
+                case "keycaps": case "keyboard": case "kb": return "keys";
+            }
+            return OneOf(raw, PromptChoices);
+        }
 
         // raw's value when it is one of `choices` (in any case), else null
         static string OneOf(string raw, params string[] choices)
@@ -447,12 +464,14 @@ namespace LarpSlop
         public static string Checked(string name, string value)
         {
             value = (value ?? "").Trim();
-            if (value.Equals("default", StringComparison.OrdinalIgnoreCase)) return name == Layout || name == MouseLook || name == Invert || name == Ease || name == Sensitivity || IsKeyLine(name) ? "default" : null;
+            if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
+                return name == Layout || name == MouseLook || name == Invert || name == Ease || name == Sensitivity || name == Prompts || IsKeyLine(name) ? "default" : null;
             switch (name)
             {
                 case Layout: return OneOf(value, "pc", "pad");
                 case MouseLook: case Invert: return OneOf(value, "on", "off");
                 case Ease: return OneOf(value, Eases);
+                case Prompts: return OneOf(value, PromptChoices);
                 case Sensitivity:
                     double s = SensitivityOf(value);
                     return double.IsNaN(s) ? null : SensitivityText(s);
@@ -664,14 +683,20 @@ namespace LarpSlop
             check("keys written", KeysText(new string[0]) == "none" && KeysText(new string[] { "Ctrl", "X" }) == "Ctrl, X" && KeysText(new string[] { "Space" }) == "Space", null);
 
             // [controls] values, as larp takes them
-            Values cv = FromLines(new List<string> { "keyboard_layout = PAD", "mouse_look = Off", "mouse_invert = on", "mouse_sensitivity = 1.35", "steering_ease = 150" });
-            check("controls: read", cv.Layout == "pad" && !cv.MouseLook && cv.Invert && cv.Sensitivity == 1.35 && cv.Ease == "150" && cv.NotTaken.Count == 0,
-                  cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease);
-            cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175" });
+            Values cv = FromLines(new List<string> { "keyboard_layout = PAD", "mouse_look = Off", "mouse_invert = on", "mouse_sensitivity = 1.35", "steering_ease = 150",
+                                                     "button_prompts = PlayStation" });
+            check("controls: read", cv.Layout == "pad" && !cv.MouseLook && cv.Invert && cv.Sensitivity == 1.35 && cv.Ease == "150" && cv.Prompts == "playstation" &&
+                  cv.NotTaken.Count == 0, cv.Layout + " " + cv.MouseLook + " " + cv.Invert + " " + cv.Sensitivity + " " + cv.Ease + " " + cv.Prompts);
+            cv = FromLines(new List<string> { "keyboard_layout = keyboard", "mouse_look = yes", "mouse_invert = default", "mouse_sensitivity = 3.5", "steering_ease = 175",
+                                              "button_prompts = switch" });
             check("controls: values larp does not take are the defaults", cv.Layout == "pc" && cv.MouseLook && !cv.Invert && cv.Sensitivity == 1 && cv.Ease == "200" &&
-                  cv.NotTaken.Count == 4, string.Join(", ", cv.NotTaken.ToArray()));
+                  cv.Prompts == "auto" && cv.NotTaken.Count == 5, string.Join(", ", cv.NotTaken.ToArray()));
             check("controls: no file, every default", FromLines(new List<string>()).Layout == "pc" && FromLines(new List<string>()).MouseLook &&
-                  FromLines(new List<string>()).Sensitivity == 1 && FromLines(new List<string>()).Ease == "200" && !FromLines(new List<string>()).Invert, null);
+                  FromLines(new List<string>()).Sensitivity == 1 && FromLines(new List<string>()).Ease == "200" && !FromLines(new List<string>()).Invert &&
+                  FromLines(new List<string>()).Prompts == "auto", null);
+            check("controls: button prompts by larp's other names", FromLines(new List<string> { "button_prompts = ps" }).Prompts == "playstation" &&
+                  FromLines(new List<string> { "button_prompts = Keyboard" }).Prompts == "keys" && FromLines(new List<string> { "button_prompts = default" }).Prompts == "auto" &&
+                  FromLines(new List<string> { "button_prompts = xbox" }).Prompts == "xbox", null);
             check("sensitivity read", SensitivityOf("0.25") == 0.25 && SensitivityOf("3") == 3 && double.IsNaN(SensitivityOf("0.2")) && double.IsNaN(SensitivityOf("1,5")) &&
                   double.IsNaN(SensitivityOf("abc")) && double.IsNaN(SensitivityOf("default")) && SensitivityOf(" 1.5 ") == 1.5, null);
             check("sensitivity written", SensitivityText(1) == "1" && SensitivityText(1.35) == "1.35" && SensitivityText(0.5) == "0.5" && SensitivityText(0.25) == "0.25" &&
@@ -690,7 +715,8 @@ namespace LarpSlop
             // what the page may set
             check("set: controls", Checked(Layout, "pad") == "pad" && Checked(Layout, "x") == null && Checked(MouseLook, "OFF") == "off" && Checked(Invert, "on") == "on" &&
                   Checked(Ease, "250") == "250" && Checked(Ease, "120") == null && Checked(Sensitivity, "1.3333") == "1.35" && Checked(Sensitivity, "0.1") == null &&
-                  Checked(Sensitivity, "1") == "1" && Checked(Layout, "default") == "default" && Checked("frame_rate", "60") == null, null);
+                  Checked(Sensitivity, "1") == "1" && Checked(Layout, "default") == "default" && Checked("frame_rate", "60") == null &&
+                  Checked(Prompts, "keys") == "keys" && Checked(Prompts, "AUTO") == "auto" && Checked(Prompts, "ps") == null && Checked(Prompts, "default") == "default", null);
             check("set: keys", Checked("key_jump", "space") == "Space" && Checked("key_jump", "F10") == null && Checked("key_jump", "Ctrl, X") == null &&
                   Checked("key_jump", "default") == "default" && Checked("key_nope", "W") == null && Checked("key_shoot", "LMB") == "LMB" &&
                   Checked("key_jump", "none") == null && Checked("upscaler", "default") == null, null);

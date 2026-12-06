@@ -855,6 +855,7 @@ namespace LarpSlop
             c["sensitivity"] = v.Sensitivity;
             c["invert"] = v.Invert;
             c["steeringEase"] = v.Ease;
+            c["prompts"] = v.Prompts;
             List<object> actions = new List<object>();
             foreach (GameControls.Act a in GameControls.All)
             {

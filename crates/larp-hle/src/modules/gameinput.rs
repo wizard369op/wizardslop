@@ -27,11 +27,15 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub(crate) mod keys;
+mod prompt_keys;
 mod script;
 mod sdl;
 mod stats;
 
 use keys::{KeyPad, Mouse};
+/// For the button prompts: the keys in force on each pad control, and the
+/// pads there at the start.
+pub use prompt_keys::{Pads, prompt_keys};
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;

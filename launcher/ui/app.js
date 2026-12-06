@@ -1311,6 +1311,12 @@
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-ease" data-seg="ease">' +
         EASES.map((v) => radio('ease', c.steeringEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
       h += srow('Xbox and PlayStation pads', small('Work too, together with the keyboard and mouse.'), '');
+      // button prompts: the pictures of the buttons in the game, chosen as it starts
+      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-prompts">Button prompts</span>' +
+        small('The buttons the game shows. Automatic: PlayStation symbols when a PlayStation pad is connected as the game starts, ' +
+          'your keys (LMB and RMB for the mouse) when no pad is, else Xbox. Takes effect at the next start.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-prompts" data-seg="prompts">' +
+        PROMPTS.map((p) => radio('prompts', c.prompts, p[0], p[1], why)).join('') + '</div></div></div>';
       if (c.running) capture = null;
       return h + keysHTML(c, why);
     },
@@ -1386,6 +1392,8 @@
 
   const RUNNING = 'The game is running: change these in its F10 menu.';
   const EASES = ['off', '100', '150', '200', '250', '300'];
+  // the button prompts' values in the settings file, and their names here
+  const PROMPTS = [['auto', 'Automatic'], ['xbox', 'Xbox'], ['playstation', 'PlayStation'], ['keys', 'Keyboard']];
   // KeyboardEvent.code -> larp's key name (Controls.cs BrowserCodes: the build's self-check compares the two). Escape
   // cancels a capture; any other code is not taken.
   const CODE = (() => {
@@ -1418,7 +1426,8 @@
   let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
   let pending = null;            // {id, keys, read}: a key just set, until the host's next read
   function ctl(s) {
-    const c = Object.assign({ layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', actions: [], shown: {}, running: false, error: null, read: 0 },
+    const c = Object.assign({ layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', actions: [], shown: {}, running: false,
+                              error: null, read: 0 },
                             (s && s.controls) || {});
     if (pending && pending.read !== c.read) pending = null;
     c.actions = c.actions.map((a) => (pending && a.id === pending.id ? Object.assign({}, a, { keys: pending.keys }) : a));
@@ -1478,6 +1487,7 @@
   const control = (name, value) => setting('control', { name: name, value: value });
   SEGS.kbLayout = (v) => { capture = null; control('keyboard_layout', v); };
   SEGS.ease = (v) => control('steering_ease', v);
+  SEGS.prompts = (v) => control('button_prompts', v);
 
   // the pane drawn again (a capture began, ended or refused a key), the focus on the action's key box
   function redrawControls(focusId) {

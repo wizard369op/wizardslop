@@ -4,6 +4,7 @@
 
 pub mod hooks;
 pub mod mips;
+pub mod prompts;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
@@ -15,10 +16,21 @@ pub struct KnownBuild {
     pub label: &'static str,
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
+    /// Checked offsets for the button prompts' hook ([`prompts::hook`]).
+    pub key_prompts: prompts::HookOffsets,
 }
 
-/// Builds we support. Empty until the executable is available.
-pub const KNOWN_BUILDS: &[KnownBuild] = &[];
+/// Builds we support: the one larp runs (Series 1.0.2.1; its hash is
+/// `RETAIL_BUILD` in apps/larp's hooks too). The prompts' offsets are
+/// upstream larp's (b8c34eb).
+pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
+    label: "Xbox Series master",
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    key_prompts: prompts::HookOffsets {
+        movie_address_builder: prompts::PointerOffset(0x62f_3388),
+        string_assign: prompts::CodeOffset(0xeb_ba60),
+    },
+}];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {

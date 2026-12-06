@@ -218,6 +218,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=2000.0).contains(v)),
         },
+        // One of the option's own values, by its text, or upstream larp's
+        // other names for them.
+        Target::ButtonPrompts => larp_game::prompts::Choice::parse(&text).map(|c| c.value()),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -253,6 +256,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MouseSensitivity => keys::update(|c| c.sensitivity = value.unwrap_or(1.0) as f32),
         Target::MouseInvert => keys::update(|c| c.invert = value == Some(1.0)),
         Target::SteerEase => keys::update(|c| c.steer_ms = value.unwrap_or(200.0) as u32),
+        // Read once at the start, before the hook is placed (`button_prompts`).
+        Target::ButtonPrompts => {}
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -268,6 +273,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::KeysLayout => keys::status(),
+        Target::ButtonPrompts => larp_game::prompts::status(),
         Target::MouseLook
         | Target::MouseSensitivity
         | Target::MouseInvert
@@ -294,6 +300,28 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
         .find(|o| matches!(o.def.target, Target::OutputSize { .. }))
         .and_then(Opt::written)
         .map(size_of)
+}
+
+/// The button prompts this run is asked for, from `LARP_PROMPTS` or the
+/// settings file (automatic when neither says), and which of them said it.
+/// Call after [`load`].
+pub fn button_prompts() -> (larp_game::prompts::Choice, &'static str) {
+    use larp_game::prompts::Choice;
+    let guard = state();
+    let Some(o) = guard
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.target == Target::ButtonPrompts))
+    else {
+        return (Choice::Auto, "default");
+    };
+    let from = if o.env.is_some() {
+        "LARP_PROMPTS"
+    } else if o.running.is_some() {
+        "settings"
+    } else {
+        "default"
+    };
+    (o.written().and_then(Choice::from_value).unwrap_or(Choice::Auto), from)
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -605,7 +633,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MouseLook
             | Target::MouseSensitivity
             | Target::MouseInvert
-            | Target::SteerEase => None,
+            | Target::SteerEase
+            | Target::ButtonPrompts => None,
         }
     }
 }
@@ -645,7 +674,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MouseLook
             | Target::MouseSensitivity
             | Target::MouseInvert
-            | Target::SteerEase => {}
+            | Target::SteerEase
+            | Target::ButtonPrompts => {}
         }
     }
 }

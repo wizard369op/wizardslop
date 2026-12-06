@@ -18,6 +18,14 @@
 //! the edge lines ([`super::Packets`]): it rises by more than one between
 //! two polls when the pad changed more than once between them.
 //!
+//! The hub's start waits [`START_WAIT`] for SDL to start and look at the
+//! pads, which usually takes milliseconds. When it takes longer (a slow
+//! look at Windows' devices, a pad on Bluetooth), the hub does not wait
+//! more: XInput's pads serve meanwhile, and SDL's take over at the first
+//! poll after SDL is ready, so a slow start still finds a DualSense (the
+//! idea of wizardslop PR #9, by Vaahtopahvi). Should SDL not start at all
+//! after that, XInput's pads stay.
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -25,8 +33,8 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -43,8 +51,9 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
-/// How long the hub's start waits for SDL to start before it gives up on it.
-const START_WAIT: Duration = Duration::from_secs(10);
+/// How long the hub's start waits for SDL to start and look at the pads;
+/// after it, XInput's pads serve until SDL is ready.
+const START_WAIT: Duration = Duration::from_secs(2);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
 /// that holds until the next. A speed is sent for this long and sent again
 /// after [`RUMBLE_RESEND`] (SDL then only moves its end), so it holds until
@@ -214,23 +223,47 @@ struct Snapshot {
     changes: u32,
 }
 
+/// How SDL's start went (what started, or why not), and whether the hub's
+/// start has stopped waiting to hear it.
+#[derive(Default)]
+struct Start {
+    outcome: Option<Result<String, String>>,
+    gave_up: bool,
+}
+
 /// Between the thread and the source.
 struct Shared {
+    /// SDL runs and its first look at the pads is in [`Self::pads`].
+    ready: AtomicBool,
+    start: Mutex<Start>,
+    /// Told when [`Self::start`] has its outcome.
+    started: Condvar,
     pads: Mutex<[Option<Snapshot>; PADS]>,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
+/// The source: SDL's pads once SDL is ready, XInput's until then; the
+/// keyboard as with XInput.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
     pointer: host::Pointer,
+    xinput: host::Host,
+    /// This poll's pads are SDL's (decided at slot 0, so that every slot of
+    /// a poll comes from one of the two).
+    from_sdl: bool,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
+        if slot == 0 {
+            self.from_sdl = self.shared.ready.load(Ordering::Acquire);
+        }
+        if !self.from_sdl {
+            return self.xinput.pad(slot);
+        }
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
             return None;
@@ -247,43 +280,68 @@ impl Source for Sdl {
         self.pointer.read(hold)
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// Leaves the speeds for the thread, which owns SDL, once SDL is ready;
+    /// until then they go to XInput's pads, which serve meanwhile.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        let mut xinput = self.xinput.rumbler();
+        Box::new(move |slot, low, high| {
+            if shared.ready.load(Ordering::Acquire) {
+                lock(&shared.rumble)[slot] = Some((low, high));
+            } else {
+                xinput(slot, low, high);
+            }
+        })
     }
 }
 
-/// Starts SDL on a thread of its own and, once its gamepads run and the pads
-/// there are open, the source over them; why not, when it does not start.
+/// Starts SDL on a thread of its own and the source over its pads, after
+/// waiting up to [`START_WAIT`] for SDL to be ready (XInput's pads serve
+/// while it is not); why not, when SDL does not start within the wait.
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
+        ready: AtomicBool::new(false),
+        start: Mutex::new(Start::default()),
+        started: Condvar::new(),
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
     });
-    // Unbuffered: a thread that starts after the wait gave up finds no one
-    // to tell, and stops SDL.
-    let (ready, started) = std::sync::mpsc::sync_channel(0);
     let theirs = shared.clone();
-    std::thread::spawn(move || {
-        larp_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
-    });
-    match started.recv_timeout(START_WAIT) {
-        Ok(Ok(what)) => {
+    std::thread::Builder::new()
+        .spawn(move || {
+            larp_tracy::thread_name("gameinput: sdl");
+            run(&theirs);
+        })
+        .map_err(|e| format!("SDL's thread did not start: {e}"))?;
+    let source = |shared| -> Box<dyn Source> {
+        Box::new(Sdl {
+            shared,
+            packets: Packets::default(),
+            pointer: host::Pointer::default(),
+            xinput: host::Host::default(),
+            from_sdl: false,
+        })
+    };
+    let (mut start, _) = shared
+        .started
+        .wait_timeout_while(lock(&shared.start), START_WAIT, |s| s.outcome.is_none())
+        .unwrap_or_else(PoisonError::into_inner);
+    match start.outcome.take() {
+        Some(Ok(what)) => {
+            drop(start);
             tracing::info!("host pads: from {what}");
-            Ok(Box::new(Sdl {
-                shared,
-                packets: Packets::default(),
-                pointer: host::Pointer::default(),
-            }))
+            Ok(source(shared))
         }
-        Ok(Err(why)) => Err(why),
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "SDL's gamepads did not start within {} s",
-            START_WAIT.as_secs()
-        )),
-        Err(RecvTimeoutError::Disconnected) => Err("SDL's thread ended before SDL started".into()),
+        Some(Err(why)) => Err(why),
+        None => {
+            start.gave_up = true;
+            drop(start);
+            tracing::info!(
+                "host pads: from XInput while SDL starts (over {} s so far); SDL's pads take over once it is ready",
+                START_WAIT.as_secs()
+            );
+            Ok(source(shared))
+        }
     }
 }
 
@@ -397,13 +455,31 @@ struct Thread<'a> {
     rumble_refused: bool,
 }
 
-/// The thread that owns SDL: starts it, tells `ready` how it went, then
+/// Gives the hub's start how SDL's start went; once that no longer waits,
+/// says it in the log here.
+fn tell(shared: &Shared, outcome: Result<String, String>, took: Duration) {
+    let mut start = lock(&shared.start);
+    if start.gave_up {
+        match &outcome {
+            Ok(what) => tracing::info!(
+                "host pads: from {what}, ready {:.1} s after it was asked for; XInput's pads served until now",
+                took.as_secs_f64()
+            ),
+            Err(why) => tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}"),
+        }
+    }
+    start.outcome = Some(outcome);
+    shared.started.notify_all();
+}
+
+/// The thread that owns SDL: starts it, says how it went ([`tell`]), then
 /// ticks for as long as the process runs.
-fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+fn run(shared: &Shared) {
+    let asked = Instant::now();
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
-            let _ = ready.send(Err(why));
+            tell(shared, Err(why), asked.elapsed());
             return;
         }
     };
@@ -415,12 +491,10 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         refused: Vec::new(),
         rumble_refused: false,
     };
-    // The first poll sees the pads there are.
+    // The first poll from SDL sees the pads there are.
     thread.tick();
-    if ready.send(Ok(what)).is_err() {
-        thread.stop();
-        return;
-    }
+    shared.ready.store(true, Ordering::Release);
+    tell(shared, Ok(what), asked.elapsed());
     loop {
         std::thread::sleep(TICK);
         thread.tick();
@@ -558,16 +632,6 @@ impl Thread<'_> {
             }
             pad.rumble = (!stop).then(|| (speeds, Instant::now()));
         }
-    }
-
-    /// Closes the pads and stops SDL.
-    fn stop(&mut self) {
-        for pad in self.pads.iter_mut().filter_map(Option::take) {
-            // SAFETY: an open gamepad, closed once.
-            unsafe { (self.api.close_gamepad)(pad.gamepad) };
-        }
-        // SAFETY: SDL's call, on the thread that started it.
-        unsafe { (self.api.quit)() };
     }
 }
 

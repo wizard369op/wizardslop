@@ -309,7 +309,7 @@
     Mouse5: 'Mouse 5', WheelUp: 'Wheel up', WheelDown: 'Wheel down',
   };
   function controls() {
-    return { layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', shown: SHOWN, running: false, error: null, read: 1,
+    return { layout: 'pc', mouseLook: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', shown: SHOWN, running: false, error: null, read: 1,
              actions: ACTIONS.map(function (r) { var p = r.split('|'), k = p[4].split(', '); return { id: p[0], layout: p[1], mode: p[2], label: p[3], keys: k.slice(), def: k }; }) };
   }
   state.controls = controls();
@@ -346,7 +346,7 @@
   if (hash === 'settings-controls-pad') CTL.layout = 'pad';
   if (hash === 'settings-controls-conflict') {
     action('shoot').keys = ['Space']; action('cover').keys = ['Mouse4'];
-    CTL.sensitivity = 1.35; CTL.invert = true; CTL.steeringEase = '300';
+    CTL.sensitivity = 1.35; CTL.invert = true; CTL.steeringEase = '300'; CTL.prompts = 'playstation';
   }
   if (hash === 'settings-controls-nomouse') CTL.mouseLook = false;
   if (hash === 'settings-controls-running') CTL.running = true;
@@ -690,6 +690,7 @@
     else if (name === 'mouse_invert') CTL.invert = value === 'on';
     else if (name === 'mouse_sensitivity') CTL.sensitivity = +value;
     else if (name === 'steering_ease') CTL.steeringEase = value;
+    else if (name === 'button_prompts') CTL.prompts = value === 'default' ? 'auto' : value;
     CTL.read++;
   }
 
