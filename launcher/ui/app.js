@@ -384,6 +384,7 @@
       case 'rdna4-crash': return ['A driver crash before the menu is reported on <span class="nw">RX 9000</span> cards.',
         '<span class="nw">LARP_PIPELINE_WORKERS=1</span> in Settings, Advanced, Extra switches may avoid it.'];
       case 'no-rt11': return 'It lacks DirectX ray tracing tier 1.1, so larp turns the game’s ray tracing off.';
+      case 'sm-unknown': return 'Its shader model can’t be read here: this Windows’ own DirectX 12 knows 6.5 at most. The newer one larp brings reads it when the game starts.';
       case 'barriers-unknown': return 'Whether it has DirectX 12 enhanced barriers, which larp needs, can’t be read here: this Windows’ DirectX 12 is older than the one larp brings.';
       case 'two-cards': return 'This PC also has ' + esc(joinAnd(r.others || [])) + '. larp uses the card Windows lists first; to choose it, add larp.exe in Windows’ Settings, System, Display, Graphics.';
       case 'no-card': return [DX12U_NEED, 'Install or update the graphics driver first.'];
