@@ -91,7 +91,11 @@ of the game.
   Darner's; Caps Lock still switches them by hand; from 0.3.6 I, J, K and L
   push the right stick up, left, down and right, for the prompts that want
   it pushed one way or turned, which the mouse cannot do: in the world it
-  turns the camera, not the stick), or `pad`, larp's older
+  turns the camera, not the stick; from 0.3.7, at the controls of a plane or
+  helicopter, W and S push the nose down and pull it up, A and D roll, Shift
+  is the throttle and Ctrl the brake, where W and S were throttle and brake
+  as in a car and the game's prompt to pull the stick back showed S), or
+  `pad`, larp's older
   keys that stand in for pad buttons. Settings, Controls in the launcher and F10, Controls and
   Keys in the game change the same settings (the layout, mouse look, its
   speed and inversion, how fast the keys steer, and each action's key), kept
@@ -160,8 +164,11 @@ run waves of 32 and 64 lanes:
   out as before).
 - The view heaps hold 1,000,000 views on every card: the replacement shaders
   are built for that heap (AMD offers more, which moved their slots).
-- RX 6000 cards (RDNA2, told apart by a driver without buffer views by byte
-  offset) lose the device seconds into the world: their driver makes wrong
+- RX 6000 cards (RDNA2, told apart by their device id from LARPSLOP 0.3.7;
+  a card the table does not know, and every AMD card before 0.3.7, by a
+  driver without buffer views by byte offset, which took an RX 7000 or
+  RX 9000 card on an old driver for one) lose the device seconds into the
+  world: their driver makes wrong
   addresses from some descriptor heap indices. There, a heap index is read as
   one value for the wave before its handle is made (`LARP_HEAP_FIRST_LANE=1`,
   on there and off elsewhere), as found by the testers of
@@ -245,6 +252,21 @@ run waves of 32 and 64 lanes:
   - `LARP_SKIP_BINK` (`1`, `all`) skips the game's movies, `LARP_AGILITY=0`
     runs on Windows' own DirectX 12, and `LARP_TITLE_WATCHDOG=0` stops the
     game from ending itself after a 30 second stall.
+- From [larp-amd](https://github.com/iceboerg00/larp-amd) and the pull
+  requests open there (LARPSLOP 0.3.7):
+  - The game's own range allocator runs under its lock: two of its threads
+    could break its lists, and the game hung at a busy place until its
+    watchdog ended it (found in VIctory, pull request 466).
+  - Memory on the card is no longer let go after 2 seconds when the card is
+    full (upstream larp's, in LARPSLOP since 0.3.4): larp-amd saw an RX 6800 XT
+    fault in freed memory right after a save loaded.
+  - A copy of a texture into a readback block puts the texture in a
+    copy-source layout first: the in-game phone's photos came out black on
+    RX 7000 and RX 9000 cards there (pull request 393).
+  - After a change of render size or upscaler mode, views the game has ended
+    no longer keep the old size's memory on the card (pull request 444).
+  - When the card is lost with `LARP_D3D12_DRED=1`, a list that stopped at a
+    barrier names the draws around it (pull request 489's second part).
 - `LARP_PLAIN_SAVES=1` loads saves that are not encrypted.
 - `LARP_PIPELINE_PROGRESS=1` also writes the count shown while pipelines are
   made to the log, once a second (LARPSLOP reads it).

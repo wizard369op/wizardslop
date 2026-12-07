@@ -598,6 +598,8 @@ fn mode_text(mode: Mode) -> &'static str {
         Mode::Vehicle => "in a vehicle",
         Mode::Both => "both",
         Mode::Aiming => "aiming",
+        Mode::Driving => "driving",
+        Mode::Flying => "flying",
     }
 }
 

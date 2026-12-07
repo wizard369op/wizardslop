@@ -1311,7 +1311,7 @@
                         : '<p class="sintro">The same settings are in the game’s F10 menu, on its Controls and Keys pages.</p>';
       if (c.error) h += '<p class="snote">' + icon('bang') + '<span>' + esc(ctlError(c.error)) + '</span></p>';
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-kbl">Keyboard layout</span>' +
-        small(pc ? 'Keys as on a PC: one set on foot, one in a vehicle.' : 'Each key is a pad button, on foot and in a vehicle alike.') + '</div>' +
+        small(pc ? 'Keys as on a PC: one set on foot, one in a vehicle, and a few of their own in a plane or helicopter.' : 'Each key is a pad button, on foot and in a vehicle alike.') + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-kbl" data-seg="kbLayout">' + radio('kbl', c.layout, 'pc', 'PC keys and mouse', why) +
         radio('kbl', c.layout, 'pad', 'Pad keys', why) + '</div></div></div>';
       // (a row's name greys only where it does not apply: the mouse's rows while mouse look is off, steering ease with pad keys;
@@ -1463,7 +1463,8 @@
   // the groups each layout's keys are listed in (in the contract's order within each)
   const STICK = /^pad_(ls_|rs_|up$|down$|left$|right$|l3$|r3$)/;
   const KGROUPS = {
-    pc: [['On foot', (a) => a.mode === 'foot' || a.mode === 'aiming'], ['In a vehicle', (a) => a.mode === 'vehicle'], ['On foot and in a vehicle', (a) => a.mode === 'both']],
+    pc: [['On foot', (a) => a.mode === 'foot' || a.mode === 'aiming'], ['In a vehicle', (a) => a.mode === 'vehicle' || a.mode === 'driving'],
+         ['In a plane or helicopter', (a) => a.mode === 'flying'], ['On foot and in a vehicle', (a) => a.mode === 'both']],
     pad: [['Buttons', (a) => !STICK.test(a.id)], ['Sticks and D-pad', (a) => STICK.test(a.id)]],
   };
 
@@ -1490,8 +1491,11 @@
     const t = esc(keyName(c, k));
     return ARROW[k] ? '<kbd title="' + t + '"><span aria-hidden="true">' + ARROW[k] + '</span><span class="sr">' + t + '</span></kbd>' : '<kbd>' + t + '</kbd>';
   }
-  // two actions one key presses at the same time: one layout, and modes that meet (on foot and aiming meet; both meets all)
-  const meet = (a, b) => a.layout === b.layout && (a.mode === 'both' || b.mode === 'both' || a.mode === b.mode || (a.mode !== 'vehicle' && b.mode !== 'vehicle'));
+  // two actions one key presses at the same time: one layout, and modes that meet (on foot and aiming meet; vehicle meets
+  // driving and flying, which never meet each other; both meets all)
+  const onFoot = (a) => a.mode === 'foot' || a.mode === 'aiming';
+  const meet = (a, b) => a.layout === b.layout && (a.mode === 'both' || b.mode === 'both' || a.mode === b.mode ||
+                                                   (onFoot(a) || onFoot(b) ? onFoot(a) && onFoot(b) : a.mode === 'vehicle' || b.mode === 'vehicle'));
 
   // the keys of the layout: each action's label, its keys in a box that takes a new one, and a way back to its default
   function keysHTML(c, why) {

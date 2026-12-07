@@ -230,19 +230,28 @@ fn keys_text() -> String {
 ; Num9, NumMultiply, NumAdd, NumSubtract, NumDecimal, NumDivide, Semicolon, Equals, Comma, Minus, Period, Slash,
 ; Backquote, LBracket, Backslash, RBracket, Quote, IntlBackslash (the key beside the left Shift on European
 ; keyboards), LMB, RMB, MMB, Mouse4, Mouse5, WheelUp, WheelDown, or a virtual key in hex (0xC1). The keyboard_layout option says which actions are used: the pc ones or the pad
-; ones. The PC keys have two sets, on foot and in a vehicle; the switch_mode action's key switches between
-; them. Takes effect at once.
+; ones. The PC keys have sets: on foot, in a vehicle, and at an aircraft's controls (a plane, a helicopter:
+; these take the place of the driving ones there). They follow where you sit; the switch_mode action's key
+; switches between the on-foot and the vehicle keys by hand. Takes effect at once.
 [keys]
 ",
     );
     let mut group = None;
     for a in ACTIONS {
-        let this = (a.layout, a.mode == keys::Mode::Vehicle);
+        let this = (
+            a.layout,
+            match a.mode {
+                keys::Mode::Vehicle | keys::Mode::Driving => 1,
+                keys::Mode::Flying => 2,
+                _ => 0,
+            },
+        );
         if group != Some(this) {
             group = Some(this);
             out.push_str(match this {
-                (Layout::Pc, false) => "\n; PC keys (keyboard_layout = pc), on foot and both.\n",
-                (Layout::Pc, true) => "\n; PC keys, in a vehicle.\n",
+                (Layout::Pc, 0) => "\n; PC keys (keyboard_layout = pc), on foot and both.\n",
+                (Layout::Pc, 1) => "\n; PC keys, in a vehicle.\n",
+                (Layout::Pc, _) => "\n; PC keys, at an aircraft's controls.\n",
                 (Layout::Pad, _) => "\n; Pad keys (keyboard_layout = pad): each key a pad button.\n",
             });
         }

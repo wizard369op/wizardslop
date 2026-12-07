@@ -722,6 +722,38 @@ fn sweep() {
     crate::shadow::let_go_idle();
 }
 
+/// At a quiescent submit boundary, let ended title views stop pinning a
+/// superseded pool's heap. The ordinary sweep can also run behind flights,
+/// so descriptor edits must not be added to that path.
+fn reclaim_pool_views() {
+    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+    let before = crate::regions::pool_placements();
+    if before < 2 || started() > finished() {
+        return;
+    }
+    let now = now_ms();
+    let ended = crate::descriptor::ended_count();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == before && (last.1 == ended || now < last.2 + 1000) {
+        return;
+    }
+    // A generation change must also reconsider views that ended before the
+    // old reservation was superseded. On later passes use the bounded log.
+    let entries = (last.0 == before)
+        .then(|| crate::descriptor::ended_in(last.1, ended))
+        .flatten()
+        .map(|mut entries| {
+            entries.sort_unstable();
+            entries.dedup();
+            entries
+        });
+    let count = crate::descriptor::reclaim_pool_views(before, entries.as_deref());
+    if count > 0 || last.0 != before {
+        tracing::info!(before, count, "alias pool: retired ended views of superseded placements");
+    }
+    *last = (before, ended, now);
+}
+
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -1982,10 +2014,12 @@ fn create() -> windows::core::Result<Host> {
             // instructions are then written as the card's own (`LARP_RDNA_FLOAT`, on; `=0`
             // spells them out as on every other host). By the card, whatever
             // LARP_HOST_MAX_WAVE says. AMD port, from our AMD VIctory fork.
-            let card = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            let card_adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                 .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-                .and_then(|adapter| adapter.GetDesc1())
-                .ok()
+                .ok();
+            let card = card_adapter
+                .as_ref()
+                .and_then(|adapter| adapter.GetDesc1().ok())
                 .map(|desc| (desc.VendorId, desc.DeviceId));
             let amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
             let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
@@ -1994,10 +2028,14 @@ fn create() -> windows::core::Result<Host> {
             // faults on a buffer's size query that shares its handle (`LARP_SIZE_HANDLE`).
             let rdna4 = card.is_some_and(|(vendor, id)| vendor == 0x1002 && id & 0xff00 == 0x7500);
             larp_shader::emit::set_host_rdna4(rdna4);
-            // Another AMD card whose driver offers no buffer views by byte offset is an RX 6000
-            // card (RDNA 2), whose driver makes wrong addresses from some heap indices:
-            // `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`. Set before any translation.
-            let rdna2 = amd && !rdna4 && !crate::byteviews::offered(&device);
+            // An RX 6000 card (RDNA 2), whose driver makes wrong addresses from some heap indices
+            // (`LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`), is known by its device id
+            // (`crate::amdgen`, larp-amd 9e3068f); an AMD card the table does not know, by a driver
+            // that offers no buffer views by byte offset. That alone took an RX 7000 or RX 9000
+            // card on an old driver for an RX 6000 one. Set before any translation.
+            let generation = card.filter(|_| amd).and_then(|(_, id)| crate::amdgen::generation(id));
+            let byte_offset_views = crate::byteviews::offered(&device);
+            let rdna2 = amd && !rdna4 && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
             larp_shader::emit::set_host_rdna2(rdna2);
             // Any other AMD card (RX 7000, RX 9000) leaves out the pipelines AMD's newer
             // drivers hang or crash on (`LARP_SKIP_PIPELINES`'s default; #8, #10).
@@ -2010,13 +2048,27 @@ fn create() -> windows::core::Result<Host> {
                 );
             }
             if amd {
+                let driver = card_adapter
+                    .as_ref()
+                    .and_then(|adapter| adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                    .map_or_else(|| "unknown".to_owned(), crate::amdgen::driver_version);
+                if crate::amdgen::driver_too_old(generation, byte_offset_views) {
+                    tracing::warn!(
+                        driver = %driver,
+                        "host device: this AMD driver offers no buffer views by byte offset on an RX 7000 or RX 9000 card: it is older than the ones this build is tried with; update it (AMD Software: Adrenalin Edition)"
+                    );
+                }
                 tracing::info!(
+                    card = %card.map(|(vendor, id)| format!("{vendor:04x}:{id:04x}")).unwrap_or_default(),
+                    generation = generation.map_or("not in the table: by the driver", crate::amdgen::AmdGen::name),
+                    driver = %driver,
+                    byte_offset_views,
                     rdna2,
                     rdna4,
                     size_handle = larp_shader::emit::size_handle(),
                     first_lane = larp_shader::emit::heap_first_lane().describe(),
                     nonuniform = larp_shader::emit::heap_nonuniform().describe(),
-                    "host device: heap indices (an RX 6000 card, known by no byte offset views: read as one value for the wave in pixel programs, LARP_HEAP_FIRST_LANE; marked non-uniform in the programs LARP_HEAP_NONUNIFORM names; on an RX 9000 card a buffer's size read through a handle of its own, LARP_SIZE_HANDLE)"
+                    "host device: heap indices (an RX 6000 card, known by its device id or, where the table does not know the card, by no byte offset views: read as one value for the wave in pixel programs, LARP_HEAP_FIRST_LANE; marked non-uniform in the programs LARP_HEAP_NONUNIFORM names; on an RX 9000 card a buffer's size read through a handle of its own, LARP_SIZE_HANDLE)"
                 );
             }
         }
@@ -9472,6 +9524,7 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             sweep();
+            reclaim_pool_views();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // Run sweep without draining the GPU pipeline: stage::sweep and
@@ -10668,13 +10721,24 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
-        let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
-            }
-        }
-        Some(layout)
+        self.layout_of_now(copy, 0)
+    }
+
+    /// The host layout of flattened subresource `subresource` of `copy` at
+    /// this point of the list's recording: the submitted layout with this
+    /// list's own barrier entries covering `subresource` applied in order.
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -14251,21 +14315,43 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
+///
+/// A barrier is the old kind (op 15) or the enhanced kind (op 45,
+/// `crate::barriers`); the enhanced ones were not counted as barriers, so a
+/// window ran on past them. A list that stopped at a barrier, which has no
+/// marker, shows the work on both sides of the run of barriers it stopped in
+/// (larp-amd pull request 489, issue 459).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
+    let done = done.min(history.len());
+    // Stopped at a barrier: the run of barriers around it is [before, after).
+    let on_barrier = history.get(done).is_some_and(barrier);
+    let (mut before, mut after) = (done, done);
+    if on_barrier {
+        while before > 0 && barrier(&history[before - 1]) {
+            before -= 1;
+        }
+        after = done + 1;
+        while history.get(after).is_some_and(barrier) {
+            after += 1;
+        }
+    }
+    let from = history[..before].iter().rposition(barrier).map_or(0, |b| b + 1);
+    let to = history[after..]
         .iter()
         .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
+        .map_or(history.len(), |b| (after + b).max((done + 1).min(history.len())));
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut shown = 0;
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // mesh draws stopped at its 45th. Of a run of barriers only the one
+    // the list stopped at is shown, so a long run does not use up the twelve.
+    for i in from.max(before.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || (barrier(&op) && i != done) || shown == 12 {
             continue;
         }
         shown += 1;
@@ -14277,6 +14363,77 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    const MARK: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const DRAW: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED;
+    const MESH: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
+    const NEW: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+    const OLD: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+
+    fn marks(of: &[(u32, &str)]) -> Vec<(u32, String)> {
+        of.iter().map(|(at, s)| (*at, format!("draw [pixel {s}]"))).collect()
+    }
+
+    #[test]
+    fn an_enhanced_barrier_ends_the_window() {
+        let history = [MARK, DRAW, NEW, MARK, DRAW, MARK, MESH, MARK, MESH, NEW, MARK, DRAW];
+        let markers = marks(&[(0, "aaaa"), (3, "bbbb"), (5, "cccc"), (7, "dddd"), (10, "eeee")]);
+        let text = in_flight(&history, &markers, 6);
+        assert!(text.starts_with(", commands 3..9 between its barriers:"), "{text}");
+        for (hash, inside) in [("aaaa", false), ("bbbb", true), ("cccc", true), ("dddd", true), ("eeee", false)] {
+            assert_eq!(text.contains(hash), inside, "{hash}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_stop_at_a_barrier_shows_the_work_on_both_sides() {
+        let history = [MARK, DRAW, MARK, DRAW, NEW, MARK, DRAW, MARK, MESH, NEW, MARK, DRAW];
+        let markers = marks(&[(0, "aaaa"), (2, "bbbb"), (5, "cccc"), (7, "dddd"), (10, "eeee")]);
+        let text = in_flight(&history, &markers, 4);
+        assert!(text.starts_with(", commands 0..9 between its barriers:"), "{text}");
+        assert!(text.contains("command 4 (op 45): no marker"), "{text}");
+        for (hash, inside) in [("aaaa", true), ("bbbb", true), ("cccc", true), ("dddd", true), ("eeee", false)] {
+            assert_eq!(text.contains(hash), inside, "{hash}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_barriers_hides_nothing_and_the_last_command_does_not_panic() {
+        // Stopped at the first of two barriers at the list's start.
+        let text = in_flight(&[NEW, OLD, MARK, MESH, NEW], &marks(&[(2, "aaaa")]), 0);
+        assert!(text.starts_with(", commands 0..4 between its barriers:"), "{text}");
+        assert!(text.contains("aaaa"), "{text}");
+        // Stopped at either of two barriers that end the list.
+        for done in [2, 3] {
+            let text = in_flight(&[MARK, DRAW, NEW, OLD], &marks(&[(0, "aaaa")]), done);
+            assert!(text.starts_with(", commands 0..4 between its barriers:"), "done={done}: {text}");
+            assert!(text.contains("aaaa"), "done={done}: {text}");
+        }
+        // Past the end, as a list that finished everything.
+        let text = in_flight(&[MARK, DRAW], &marks(&[(0, "aaaa")]), 2);
+        assert!(text.starts_with(", commands 0..2 between its barriers:"), "{text}");
+    }
+
+    #[test]
+    fn a_long_run_of_barriers_keeps_the_draws_around_it() {
+        let mut history = vec![MARK, DRAW];
+        history.extend(std::iter::repeat_n(NEW, 14)); // 2..16
+        history.extend([MARK, MESH, NEW]); // 16, 17, 18
+        let markers = marks(&[(0, "aaaa"), (16, "bbbb")]);
+        let text = in_flight(&history, &markers, 15);
+        assert!(text.starts_with(", commands 0..18 between its barriers:"), "{text}");
+        assert!(text.contains("aaaa") && text.contains("bbbb"), "{text}");
+        assert!(text.contains("command 15 (op 45): no marker"), "{text}");
+        // A draw right after the run: nothing from before the run.
+        let text = in_flight(&history, &markers, 17);
+        assert!(text.starts_with(", commands 16..18 between its barriers:"), "{text}");
+        assert!(!text.contains("aaaa"), "{text}");
+    }
 }
 
 pub(crate) fn transition(

@@ -11,9 +11,9 @@
 //! [`Look`] serves where that does not (menus, the weapon wheel). Keys push
 //! the right stick too, in either layout, for what the title wants held one
 //! way. The PC
-//! layout's on-foot and vehicle keys follow where the player sits, on a
-//! build `apps/larp` reads that of on the title's thread ([`seat_seen`]);
-//! its switch key changes them by hand.
+//! layout's on-foot, vehicle and aircraft keys follow where the player
+//! sits, on a build `apps/larp` reads that of on the title's thread
+//! ([`seat_seen`]); its switch key changes them by hand.
 //!
 //! Ported from our AMD VIctory fork (crates/victory-hle/src/modules/gameinput.rs:
 //! `PC_LAYOUT`, `KeyPad`, `Look` with its curve, `FrameClock`, `Steer`,
@@ -218,10 +218,16 @@ impl Layout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Foot,
+    /// At any vehicle's controls.
     Vehicle,
     Both,
     /// On foot with a key of the `aim` action held.
     Aiming,
+    /// At the controls of a vehicle that does not fly (a car, a bike, a
+    /// boat); of any vehicle where the seat is not read.
+    Driving,
+    /// At the controls of an aircraft (the seat read, [`Seat::Pilot`]).
+    Flying,
 }
 
 impl Mode {
@@ -233,15 +239,23 @@ impl Mode {
             Mode::Vehicle => "vehicle",
             Mode::Both => "both",
             Mode::Aiming => "aiming",
+            Mode::Driving => "driving",
+            Mode::Flying => "flying",
         }
     }
 
-    /// Whether a key held in both modes presses both actions.
+    /// Whether a key held in both modes presses both actions (driving and
+    /// flying never meet: one vehicle is one or the other).
     pub(crate) fn meets(self, other: Mode) -> bool {
         use Mode::*;
         matches!(
             (self, other),
-            (Both, _) | (_, Both) | (Foot, Foot | Aiming) | (Aiming, Foot | Aiming) | (Vehicle, Vehicle)
+            (Both, _)
+                | (_, Both)
+                | (Foot | Aiming, Foot | Aiming)
+                | (Vehicle, Vehicle | Driving | Flying)
+                | (Driving, Vehicle | Driving)
+                | (Flying, Vehicle | Flying)
         )
     }
 }
@@ -287,7 +301,13 @@ const ARROW_RIGHT: u8 = 0x27;
 /// both games, no first-party list was found. The vehicle keys are in use
 /// at a vehicle's controls and the on-foot keys elsewhere, by themselves
 /// where the seat is read ([`seat_seen`]); Caps Lock switches between
-/// them by hand (on another build, the only way). F only gets in and out
+/// them by hand (on another build, the only way). At an aircraft's
+/// controls W A S D are the left stick, the nose and the roll, as on foot
+/// and as the title's prompts picture that stick (they are drawn once, of
+/// the on-foot keys: with W and S the triggers there, as in a car, a
+/// player told to pull the stick back pressed S and braked, 2026-12-07),
+/// and Shift and Ctrl are the triggers, the throttle and the brake; the
+/// rest of the vehicle keys stay. F only gets in and out
 /// (it switched too, and a failed entry left the keys in a vehicle on foot:
 /// the user's call). The right stick has keys of its own (I J K L, the
 /// stand-in pad's): the title asks for it pushed one way and held (a
@@ -314,12 +334,12 @@ pub(crate) const ACTIONS: &[Action] = {
         pc("cover", Foot, "Cover", b"Q", Button(RIGHT_SHOULDER)),
         pc("camera", Foot, "Camera (hold)", b"V", Button(DOWN)),
         pc("swap_weapon", Aiming, "Swap weapon (while aiming)", &[WHEEL_UP, WHEEL_DOWN], Button(Y)),
-        pc("accelerate", Vehicle, "Accelerate", b"W", RightTrigger),
-        pc("brake", Vehicle, "Brake, reverse", b"S", LeftTrigger),
+        pc("accelerate", Driving, "Accelerate", b"W", RightTrigger),
+        pc("brake", Driving, "Brake, reverse", b"S", LeftTrigger),
         pc("steer_left", Vehicle, "Steer left", b"A", Left(-1, 0)),
         pc("steer_right", Vehicle, "Steer right", b"D", Left(1, 0)),
-        pc("lean_forward", Vehicle, "Lean forward", &[SHIFT], Left(0, 1)),
-        pc("lean_back", Vehicle, "Lean back", &[CTRL], Left(0, -1)),
+        pc("lean_forward", Driving, "Lean forward", &[SHIFT], Left(0, 1)),
+        pc("lean_back", Driving, "Lean back", &[CTRL], Left(0, -1)),
         pc("handbrake", Vehicle, "Handbrake", &[SPACE], Button(A)),
         pc("vehicle_shoot", Vehicle, "Shoot from the vehicle", &[LMB], Button(RIGHT_SHOULDER)),
         pc("sidearm", Vehicle, "Draw a sidearm", &[RMB], Button(LEFT_SHOULDER)),
@@ -328,6 +348,10 @@ pub(crate) const ACTIONS: &[Action] = {
         pc("headlights", Vehicle, "Headlights", b"H", Button(B)),
         pc("duck", Vehicle, "Duck", b"X", Button(B)),
         pc("vehicle_camera", Vehicle, "Camera (hold)", b"V", Button(LEFT)),
+        pc("fly_nose_down", Flying, "Aircraft: nose down", b"W", Left(0, 1)),
+        pc("fly_nose_up", Flying, "Aircraft: nose up", b"S", Left(0, -1)),
+        pc("fly_throttle", Flying, "Aircraft: throttle", &[SHIFT], RightTrigger),
+        pc("fly_brake", Flying, "Aircraft: brake", &[CTRL], LeftTrigger),
         pc("enter_exit", Both, "Get in, get out", b"F", Button(Y)),
         pc("switch_mode", Both, "Switch on-foot/vehicle keys", &[CAPS], Flip),
         pc("reload", Both, "Reload, melee", b"R", Button(X)),
@@ -440,8 +464,10 @@ static CONTROLS: LazyLock<Mutex<Controls>> = LazyLock::new(|| Mutex::new(Control
 static VERSION: AtomicU64 = AtomicU64::new(1);
 /// The poll asks this every time (the pointer is held while it is on).
 static MOUSE_LOOK: AtomicBool = AtomicBool::new(true);
-/// The PC layout's idea of whether the player is in a vehicle.
+/// The PC layout's idea of whether the player is in a vehicle, and
+/// whether at an aircraft's controls there (the aircraft keys).
 static VEHICLE: AtomicBool = AtomicBool::new(false);
+static FLYING: AtomicBool = AtomicBool::new(false);
 /// This build's seat is read ([`seat_placed`]).
 static SEAT_READ: AtomicBool = AtomicBool::new(false);
 /// Where the player sat at the last read ([`Seat`] + 1; 0 none yet), and
@@ -479,7 +505,9 @@ impl Seat {
 /// runs.
 pub fn seat_placed() {
     if !SEAT_READ.swap(true, Ordering::Relaxed) {
-        tracing::info!("keyboard: the PC layout's keys follow the seat (the vehicle keys at a vehicle's controls, the on-foot keys elsewhere)");
+        tracing::info!(
+            "keyboard: the PC layout's keys follow the seat (the vehicle keys at a vehicle's controls, the aircraft keys at an aircraft's, the on-foot keys elsewhere)"
+        );
     }
 }
 
@@ -526,14 +554,18 @@ pub(crate) fn status() -> String {
         return String::new();
     }
     let flip = ACTIONS.iter().position(|a| a.press == Press::Flip).map(|i| c.keys_of(i).to_vec()).unwrap_or_default();
-    let now = if VEHICLE.load(Ordering::Relaxed) { "vehicle" } else { "on-foot" };
+    let now = match (VEHICLE.load(Ordering::Relaxed), FLYING.load(Ordering::Relaxed)) {
+        (true, true) => "aircraft",
+        (true, false) => "vehicle",
+        (false, _) => "on-foot",
+    };
     match (SEAT_READ.load(Ordering::Relaxed), flip.first()) {
         (true, Some(&vk)) => format!(
-            "The {now} keys now. They follow the seat: the vehicle keys at the wheel, the on-foot keys on foot and as a passenger; {} switches by hand.",
+            "The {now} keys now. They follow the seat: the vehicle keys at the wheel, the aircraft keys when flying, the on-foot keys on foot and as a passenger; {} switches by hand.",
             key_shown(vk)
         ),
         (true, None) => {
-            format!("The {now} keys now. They follow the seat: the vehicle keys at the wheel, the on-foot keys on foot and as a passenger.")
+            format!("The {now} keys now. They follow the seat: the vehicle keys at the wheel, the aircraft keys when flying, the on-foot keys on foot and as a passenger.")
         }
         (false, Some(&vk)) => format!("The {now} keys now; {} switches.", key_shown(vk)),
         (false, None) => format!("The {now} keys now; no key switches them."),
@@ -766,6 +798,8 @@ enum When {
     Foot,
     Vehicle,
     Aiming,
+    Driving,
+    Flying,
 }
 
 type Binding = (u8, When, Press);
@@ -846,6 +880,8 @@ impl KeyPad {
                 Mode::Vehicle => &[When::Vehicle],
                 Mode::Both => &[When::Foot, When::Vehicle],
                 Mode::Aiming => &[When::Aiming],
+                Mode::Driving => &[When::Driving],
+                Mode::Flying => &[When::Flying],
             };
             for &vk in keys {
                 for &when in whens {
@@ -875,14 +911,27 @@ impl KeyPad {
 
     fn set_vehicle(&mut self, vehicle: bool) {
         self.vehicle = vehicle;
-        VEHICLE.store(vehicle, Ordering::Relaxed);
+        self.say();
+    }
+
+    /// The vehicle keys in use are the aircraft's: at an aircraft's
+    /// controls by the seat. (Switched by hand with no seat read, they are
+    /// the driving ones.)
+    fn flying(&self) -> bool {
+        self.vehicle && self.seat == Some(Seat::Pilot)
+    }
+
+    /// The keys in use, for [`status`].
+    fn say(&self) {
+        VEHICLE.store(self.vehicle, Ordering::Relaxed);
+        FLYING.store(self.flying(), Ordering::Relaxed);
     }
 
     /// The PC layout's keys follow where the player sits, `seat` at `now`
     /// (µs; none: not known now, the keys stay): when it changes and holds
     /// for [`KeyPad::SEAT_HOLD`], the vehicle keys at a vehicle's controls
-    /// and the on-foot keys elsewhere. The switch key changes them by hand
-    /// until the next change (an aircraft flown on the on-foot keys, say).
+    /// (an aircraft's: the aircraft keys among them) and the on-foot keys
+    /// elsewhere. The switch key changes them by hand until the next change.
     fn follow(&mut self, seat: Option<Seat>, now: u64) {
         let Some(seat) = seat.filter(|_| self.layout == Layout::Pc) else {
             self.seat_new = None;
@@ -903,11 +952,17 @@ impl KeyPad {
                 return;
             }
         }
+        let was = (self.vehicle, self.flying());
         (self.seat, self.seat_new) = (Some(seat), None);
-        let vehicle = seat.at_the_controls();
-        if vehicle != self.vehicle {
-            self.set_vehicle(vehicle);
-            tracing::info!(?seat, "keyboard: the {} keys, by the seat", if vehicle { "vehicle" } else { "on-foot" });
+        // (the seat is the new one: `set_vehicle` says which keys)
+        self.set_vehicle(seat.at_the_controls());
+        if (self.vehicle, self.flying()) != was {
+            let keys = match (self.vehicle, self.flying()) {
+                (true, true) => "aircraft",
+                (true, false) => "vehicle",
+                (false, _) => "on-foot",
+            };
+            tracing::info!(?seat, "keyboard: the {keys} keys, by the seat");
             // A notice of a switch by hand is out of date now.
             if self.notice_until.take().is_some() {
                 larp_gpu::overlay::hide_notice();
@@ -948,10 +1003,16 @@ impl KeyPad {
         if flip && self.flipped_at.is_none_or(|at| now >= at + Self::DOUBLE_TAP) {
             self.set_vehicle(!self.vehicle);
             self.flipped_at = Some(now);
-            tracing::info!(vehicle = self.vehicle, "keyboard: switched to the {} keys", if self.vehicle { "vehicle" } else { "on-foot" });
+            let keys = match (self.vehicle, self.flying()) {
+                (true, true) => "aircraft",
+                (true, false) => "vehicle",
+                (false, _) => "on-foot",
+            };
+            tracing::info!(vehicle = self.vehicle, "keyboard: switched to the {keys} keys");
             self.notice(now);
         }
         let aiming = !self.vehicle && self.aim.iter().any(|k| down.contains(k));
+        let flying = self.flying();
         let mut pad = PadState::default();
         let (mut left, mut right) = ((0i32, 0i32), (0i32, 0i32));
         for &(key, when, press) in &self.bindings {
@@ -959,6 +1020,8 @@ impl KeyPad {
                 When::Foot => !self.vehicle,
                 When::Vehicle => self.vehicle,
                 When::Aiming => aiming,
+                When::Driving => self.vehicle && !flying,
+                When::Flying => flying,
             };
             if !applies || !down.contains(&key) {
                 continue;
@@ -997,7 +1060,11 @@ impl KeyPad {
     /// in use now, and the key that switches them.
     fn notice(&mut self, now: u64) {
         use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
-        let now_text = if self.vehicle { "Vehicle keys" } else { "On-foot keys" };
+        let now_text = match (self.vehicle, self.flying()) {
+            (true, true) => "Aircraft keys",
+            (true, false) => "Vehicle keys",
+            (false, _) => "On-foot keys",
+        };
         let other = if self.vehicle { "on foot" } else { "in a vehicle" };
         let mut spans = vec![Span { column: 0, text: now_text.to_owned(), tone: Tone::Heading }];
         let mut columns = now_text.len() as u16;
@@ -1201,15 +1268,81 @@ mod tests {
         assert!(!p.vehicle);
         let s = press(&mut p, b"W", 1_210_000);
         assert_eq!((s.right_trigger, s.left_y), (0.0, 1.0));
-        // A pilot flies on the vehicle keys.
+        // A pilot flies on the aircraft keys (below).
         p.follow(Some(Seat::Pilot), 1_300_000);
         p.follow(Some(Seat::Pilot), 1_500_000);
-        assert!(p.vehicle);
+        assert!(p.vehicle && p.flying());
         // The pad layout has no on-foot or vehicle keys.
         let mut pad = pad_with(Controls { layout: Layout::Pad, mouse_look: false, ..Controls::default() });
         pad.follow(Some(Seat::Driver), 0);
         pad.follow(Some(Seat::Driver), 300_000);
         assert!(!pad.vehicle);
+    }
+
+    #[test]
+    fn at_an_aircrafts_controls_w_a_s_d_are_the_stick_and_shift_and_ctrl_the_triggers() {
+        let mut p = pc();
+        p.follow(Some(Seat::Pilot), 0);
+        p.follow(Some(Seat::Pilot), 200_000);
+        assert!(p.vehicle && p.flying());
+        // The nose and the roll on W A S D, as the title's prompts picture
+        // the left stick; S pulls the nose up and does not brake.
+        let s = press(&mut p, b"S", 210_000);
+        assert_eq!((s.left_y, s.left_trigger, s.right_trigger), (-1.0, 0.0, 0.0));
+        let s = press(&mut p, b"WD", 220_000);
+        assert_eq!((s.left_x, s.left_y, s.right_trigger), (1.0, 1.0, 0.0));
+        // The throttle with the nose up, and the brake.
+        let s = press(&mut p, &[SHIFT, b'S'], 230_000);
+        assert_eq!((s.right_trigger, s.left_y, s.buttons), (1.0, -1.0, 0));
+        let s = press(&mut p, &[CTRL], 240_000);
+        assert_eq!((s.left_trigger, s.left_y, s.buttons), (1.0, 0.0, 0));
+        // The rest are the vehicle keys.
+        let s = clicks(&mut p, 0b11, 250_000);
+        assert_eq!(s.buttons, RIGHT_SHOULDER | LEFT_SHOULDER);
+        assert_eq!(press(&mut p, &[SPACE, b'E'], 260_000).buttons, A | LEFT_STICK);
+        // By hand to the on-foot keys and back: the aircraft keys again.
+        press(&mut p, &[], 270_000);
+        press(&mut p, &[CAPS], 280_000);
+        assert!(!p.vehicle && !p.flying());
+        press(&mut p, &[], 290_000);
+        press(&mut p, &[CAPS], 1_000_000);
+        assert!(p.flying());
+        // Out and into a car: W and S are the triggers, Shift and Ctrl lean.
+        p.follow(Some(Seat::OnFoot), 1_100_000);
+        p.follow(Some(Seat::OnFoot), 1_300_000);
+        assert!(!p.vehicle && !p.flying());
+        p.follow(Some(Seat::Driver), 1_400_000);
+        p.follow(Some(Seat::Driver), 1_600_000);
+        assert!(p.vehicle && !p.flying());
+        let s = press(&mut p, &[b'W', CTRL], 1_610_000);
+        assert_eq!((s.right_trigger, s.left_y), (1.0, -1.0));
+        // Straight from a car's wheel to an aircraft's controls.
+        p.follow(Some(Seat::Pilot), 1_700_000);
+        p.follow(Some(Seat::Pilot), 1_900_000);
+        assert!(p.flying());
+        assert_eq!(press(&mut p, b"W", 1_910_000).right_trigger, 0.0);
+    }
+
+    #[test]
+    fn the_modes_that_meet() {
+        use Mode::*;
+        let all = [Foot, Vehicle, Both, Aiming, Driving, Flying];
+        for a in all {
+            for b in all {
+                assert_eq!(a.meets(b), b.meets(a), "{a:?} {b:?}");
+            }
+            assert!(a.meets(a) && a.meets(Both));
+        }
+        assert!(Foot.meets(Aiming) && !Foot.meets(Vehicle) && !Foot.meets(Driving) && !Aiming.meets(Flying));
+        assert!(Vehicle.meets(Driving) && Vehicle.meets(Flying) && !Driving.meets(Flying));
+        // No default key presses two actions at once.
+        for (i, a) in ACTIONS.iter().enumerate() {
+            for b in &ACTIONS[i + 1..] {
+                if a.layout == b.layout && a.mode.meets(b.mode) {
+                    assert!(!a.keys.iter().any(|k| b.keys.contains(k)), "{} and {}", a.id, b.id);
+                }
+            }
+        }
     }
 
     #[test]

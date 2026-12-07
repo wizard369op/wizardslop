@@ -23,8 +23,9 @@ namespace LarpSlop
 {
     static class GameControls
     {
-        // id|layout|mode|label|default keys. Modes: foot (on foot), vehicle (in a vehicle), both, aiming (on foot with
-        // the aim key held). The PC layout keeps its own idea of whether the player drives, switched by switch_mode.
+        // id|layout|mode|label|default keys. Modes: foot (on foot), vehicle (at any vehicle's controls), both, aiming (on
+        // foot with the aim key held), driving (at the controls of a vehicle that does not fly), flying (at an aircraft's
+        // controls). The PC layout's keys follow the player's seat; switch_mode switches on foot and vehicle by hand.
         public static readonly string[] Actions = {
             "forward|pc|foot|Move forward|W",
             "back|pc|foot|Move back|S",
@@ -39,12 +40,12 @@ namespace LarpSlop
             "cover|pc|foot|Cover|Q",
             "camera|pc|foot|Camera (hold)|V",
             "swap_weapon|pc|aiming|Swap weapon (while aiming)|WheelUp, WheelDown",
-            "accelerate|pc|vehicle|Accelerate|W",
-            "brake|pc|vehicle|Brake, reverse|S",
+            "accelerate|pc|driving|Accelerate|W",
+            "brake|pc|driving|Brake, reverse|S",
             "steer_left|pc|vehicle|Steer left|A",
             "steer_right|pc|vehicle|Steer right|D",
-            "lean_forward|pc|vehicle|Lean forward|Shift",
-            "lean_back|pc|vehicle|Lean back|Ctrl",
+            "lean_forward|pc|driving|Lean forward|Shift",
+            "lean_back|pc|driving|Lean back|Ctrl",
             "handbrake|pc|vehicle|Handbrake|Space",
             "vehicle_shoot|pc|vehicle|Shoot from the vehicle|LMB",
             "sidearm|pc|vehicle|Draw a sidearm|RMB",
@@ -53,6 +54,10 @@ namespace LarpSlop
             "headlights|pc|vehicle|Headlights|H",
             "duck|pc|vehicle|Duck|X",
             "vehicle_camera|pc|vehicle|Camera (hold)|V",
+            "fly_nose_down|pc|flying|Aircraft: nose down|W",
+            "fly_nose_up|pc|flying|Aircraft: nose up|S",
+            "fly_throttle|pc|flying|Aircraft: throttle|Shift",
+            "fly_brake|pc|flying|Aircraft: brake|Ctrl",
             "enter_exit|pc|both|Get in, get out|F",
             "switch_mode|pc|both|Switch on-foot/vehicle keys|CapsLock",
             "reload|pc|both|Reload, melee|R",
@@ -644,14 +649,14 @@ namespace LarpSlop
             {
                 string[] p = row.Split('|');
                 bool ok = p.Length == 5 && id.IsMatch(p[0]) && !ids.Contains(p[0]) && (p[1] == "pc" || p[1] == "pad") &&
-                          Array.IndexOf(new string[] { "foot", "vehicle", "both", "aiming" }, p[2]) >= 0 && (p[1] == "pc" || p[2] == "both") &&
+                          Array.IndexOf(new string[] { "foot", "vehicle", "both", "aiming", "driving", "flying" }, p[2]) >= 0 && (p[1] == "pc" || p[2] == "both") &&
                           p[3].Length > 0 && p[3] == p[3].Trim() && p[4] == p[4].Trim() && ParseKeys(p[4]) != null && ParseKeys(p[4]).Length > 0 &&
                           KeysText(ParseKeys(p[4])) == p[4];
                 if (!ok) bad.Add(row);
                 if (p.Length > 0) ids.Add(p[0]);
             }
             check("actions: every row well formed", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
-            check("actions: 48 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 48 &&
+            check("actions: 52 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 52 &&
                   All.FindAll(delegate (Act a) { return a.Layout == "pad"; }).Count == 24 && All.Count == Actions.Length, All.Count.ToString(CultureInfo.InvariantCulture));
             List<string> longer = All.FindAll(delegate (Act a) { return a.Label.Length > 30; }).ConvertAll(delegate (Act a) { return a.Label; });
             check("actions: no label over 30 characters (the F10 menu's column)", longer.Count == 0, string.Join(", ", longer.ToArray()));
@@ -673,7 +678,8 @@ namespace LarpSlop
             bad.Clear();
             foreach (Act a in All) foreach (string k in a.Default) if (!byName.ContainsKey(k)) bad.Add(a.Id + ": " + k);
             check("actions: every default key a known name", bad.Count == 0, string.Join(", ", bad.ToArray()));
-            // no default key pressed by two actions at once (one layout; on foot and aiming meet, and both meets every mode)
+            // no default key pressed by two actions at once (one layout; on foot and aiming meet, vehicle meets driving and
+            // flying, which never meet each other, and both meets every mode)
             bad.Clear();
             foreach (Act a in All)
                 foreach (Act b in All)
@@ -863,12 +869,15 @@ namespace LarpSlop
         }
 
         // Two actions pressed by one key at the same time: one layout, and modes that meet (both meets every mode; on
-        // foot and aiming meet, as aiming is on foot).
+        // foot and aiming meet, as aiming is on foot; vehicle, at any vehicle's controls, meets driving and flying, which
+        // never meet each other: one vehicle is one or the other).
         public static bool Meet(Act a, Act b)
         {
             if (a.Layout != b.Layout) return false;
             if (a.Mode == "both" || b.Mode == "both" || a.Mode == b.Mode) return true;
-            return a.Mode != "vehicle" && b.Mode != "vehicle";
+            bool af = a.Mode == "foot" || a.Mode == "aiming", bf = b.Mode == "foot" || b.Mode == "aiming";
+            if (af || bf) return af && bf;
+            return a.Mode == "vehicle" || b.Mode == "vehicle";
         }
     }
 }

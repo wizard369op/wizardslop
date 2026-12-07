@@ -7,8 +7,8 @@
 //! The keys come from the bindings ([`super::keys`], read only here): a
 //! control shows, first, the stand-in pad's key for it when that key still
 //! presses it (Enter for A, the arrows for the direction pad), then the keys
-//! of actions that press it in every mode, then on foot, while aiming, and
-//! in a vehicle, each group in the table's order. The picture of a control
+//! of actions that press it in every mode, then on foot, while aiming, in a
+//! vehicle, and at an aircraft's controls, each group in the table's order. The picture of a control
 //! with no key, or one only the wheel presses, stays the pad's. The right
 //! stick shows its keys while the mouse looks around too: where the title
 //! pictures that stick it wants it pushed or turned, and in the world the
@@ -79,7 +79,8 @@ fn keys_for(c: &Controls) -> Vec<(PadControl, Vec<u8>)> {
                     Mode::Both => 1,
                     Mode::Foot => 2,
                     Mode::Aiming => 3,
-                    Mode::Vehicle => 4,
+                    Mode::Vehicle | Mode::Driving => 4,
+                    Mode::Flying => 5,
                 };
                 for &vk in c.keys_of(i) {
                     found.push((if vk == fallback_key(control) { 0 } else { rank }, i, vk));
@@ -287,7 +288,9 @@ mod tests {
         assert_eq!(first(C::LeftTrigger), "RMB");
         assert_eq!(first(C::RightTrigger), "LMB");
         assert_eq!(first(C::LeftStick), "Shift");
-        assert_eq!(named(&c, C::RightTrigger), ["LMB", "W"]);
+        assert_eq!(named(&c, C::RightTrigger), ["LMB", "W", "Shift"]);
+        // The left stick's keys on foot are an aircraft's too.
+        assert_eq!(named(&c, C::LeftStickDown), ["S", "Ctrl"]);
         // The right stick's directions have keys, the mouse looking or not
         // (in the world the mouse is the camera's, not the stick's).
         assert!(c.mouse_look);
