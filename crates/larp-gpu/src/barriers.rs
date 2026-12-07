@@ -775,6 +775,7 @@ impl Read {
         for g in &mut self.kept {
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
+                self.orders_indirect |= g.orders_indirect();
                 self.any_access += 1;
             }
         }
@@ -2005,5 +2006,88 @@ mod tests {
                 "D3D12 Debug Layer reported {msg_count} messages: {msgs:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod orders_indirect_tests {
+    use super::*;
+
+    #[test]
+    fn recomputes_orders_indirect_after_common_rewrite() {
+        let plain = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+
+        // Access pairs refused by `global_takes()` do not satisfy `orders_indirect()`
+        // before `host_access()`, even when `sync[1]` covers `SYNC_EXECUTE_INDIRECT` or
+        // `SYNC_ALL`. Rewriting access to `ACCESS_COMMON` makes them conservatively order
+        // execute-indirect.
+        let promoted_indirect = Global {
+            sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!promoted_indirect.orders_indirect());
+
+        let mut exec = Read::default();
+        exec.take(plain);
+        exec.take(promoted_indirect);
+        assert!(!exec.orders_indirect);
+        exec.widen();
+        assert!(!exec.orders_indirect);
+        exec.host_access();
+        assert!(exec.orders_indirect);
+        assert_eq!(exec.any_access, 1);
+        assert_eq!(exec.kept.len(), 2);
+        assert_eq!(exec.kept[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        let promoted_all = Global {
+            sync: [SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!promoted_all.orders_indirect());
+
+        let mut all = Read::default();
+        all.take(promoted_all);
+        assert!(!all.orders_indirect);
+        all.widen();
+        assert!(!all.orders_indirect);
+        all.host_access();
+        assert!(all.orders_indirect);
+        assert_eq!(all.any_access, 1);
+        assert_eq!(all.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Incompatible accesses whose `sync[1]` covers neither `SYNC_ALL` nor
+        // `SYNC_EXECUTE_INDIRECT` still do not order indirect after promotion.
+        let promoted_non_indirect = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        let mut non_indirect = Read::default();
+        non_indirect.take(plain);
+        non_indirect.take(promoted_non_indirect);
+        non_indirect.widen();
+        non_indirect.host_access();
+        assert!(!non_indirect.orders_indirect);
+        assert_eq!(non_indirect.any_access, 1);
+        assert_eq!(non_indirect.kept[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Promoting a non-indirect entry never clears an existing indirect-ordering flag.
+        let already_indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        assert!(already_indirect.orders_indirect());
+
+        let mut preserved = Read::default();
+        preserved.take(already_indirect);
+        preserved.take(promoted_non_indirect);
+        assert!(preserved.orders_indirect);
+        preserved.widen();
+        preserved.host_access();
+        assert!(preserved.orders_indirect);
+        assert_eq!(preserved.any_access, 1);
+        assert_eq!(preserved.kept.len(), 2);
     }
 }
