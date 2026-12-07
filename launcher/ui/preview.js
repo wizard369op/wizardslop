@@ -24,6 +24,8 @@
 //   log      log (the last session) log-crash log-cap60 (a session at the 60 fps cap) log-filtered (warnings, a search) log-following (the running game's)
 //            log-compiling (the first start's count, live) log-empty
 //   dialogs  export export-wait export-done export-failed clear (= clear-shaders) clear-pipelines stop
+//   saves    saves-manage (the save manager: the player's saves and the backups) saves-backup-wait saves-backup-done
+//            saves-backup-failed saves-manage-empty (no saves, one backup)
 // ",focus=<key>" puts the keyboard on the control with that data-key.
 // Every number, name, time, path and log line below is made up, of the size a real PC shows, in larp.exe's own
 // formats; the tested PC's figures (state.compat.reference) are the real ones the host sends.
@@ -226,7 +228,8 @@
     game: { set: true, version: '1.0.2.1', dir: 'D:\\Games\\SeriesX\\Copy', offered: false },
     paths: { cache: '%LOCALAPPDATA%\\larp\\cache', cacheFree: 812e9, cacheCustom: false },
     caches: { pipelines: null, shaders: null, measuring: false, kept: true, error: '' },
-    save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves' },
+    save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves',
+            count: 4, latest: ago(3 * 3600), backups: 2, backingUp: false },
     lastSession: null,
     busy: null,
     settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', compileThreads: 'auto', compileThreadsOwn: 12, compileThreadsMost: 16,
@@ -263,6 +266,20 @@
       { name: 'Player', display: 'Player', when: '2026-12-05T18:56:22Z', bytes: 4417, encrypted: false, replaces: true, yours: 'Player', yoursWhen: '2026-12-05T19:56:22Z' },
       { name: 'SARC0001', display: 'Imported save', when: '2026-11-27T13:43:07Z', bytes: 1180934, encrypted: false, replaces: false, yours: null, yoursWhen: null },
     ] };
+  // the save manager: the player's saves, the backups the imports made
+  var MINE = [
+    { name: 'SARC0015', display: '(Autosave) Chapter 3', when: ago(3 * 3600), bytes: 602368, encrypted: false, version: 64 },
+    { name: 'SARC0003', display: 'Before the heist', when: ago(26 * 3600), bytes: 598016, encrypted: false, version: 2 },
+    { name: 'Player', display: 'Player', when: ago(26 * 3600 + 60), bytes: 4417, encrypted: false, version: 9 },
+    { name: 'SARC0001', display: 'Imported save', when: '2026-11-27T13:43:07Z', bytes: 1180934, encrypted: true, version: 1 },
+  ];
+  var BACKUPS = [
+    { id: '20261206-141203', when: '2026-12-06T13:12:03Z', saves: [
+      { name: 'SARC0015', display: '(Autosave) Chapter 2', when: '2026-12-05T19:58:33Z', bytes: 601088, encrypted: false, version: 58 },
+      { name: 'Player', display: 'Player', when: '2026-12-05T19:56:22Z', bytes: 4417, encrypted: false, version: 7 }] },
+    { id: '20261201-221540', when: '2026-12-01T21:15:40Z', saves: [
+      { name: 'SARC0001', display: 'First night', when: '2026-11-30T23:02:11Z', bytes: 1179648, encrypted: false, version: 3 }] },
+  ];
   var NONE = { type: 'saveScan', ok: false, kind: 'none', token: 'preview', zip: false, older: 0, looked: 37, cut: false, saves: [],
     from: '%USERPROFILE%\\Desktop\\save from the chat', broken: ['SARC0001~f3a9b5e1a0576e49: v1: its manifest file is missing'] };
   var SCAN_ERROR = { type: 'saveScan', ok: false, kind: 'error', zip: true, from: '%USERPROFILE%\\Downloads\\saves.zip',
@@ -342,7 +359,8 @@
   // no FSR beside larp.exe (nor DLSS): the Series S can't draw, so it can't be picked
   if (hash === 'settings-display-nos' || hash === 'pc-laptop-nos') state.settings.seriesSBlocked = 'the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)';
   // importing saves: the steps over Settings, Game
-  if (hash.indexOf('import') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
+  if (hash.indexOf('import') === 0 || hash.indexOf('saves-') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
+  if (hash === 'saves-manage-empty') { state.save.count = 0; state.save.latest = null; state.save.backups = 1; }
   if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
   if (hash === 'settings-advanced-note') {
     state.settings.extra = '# for a driver crash before the menu\nLARP_PIPELINE_WORKERS=1\nLARP_FRAME_RATE=120\nLARP_SHADER_OPT=3';
@@ -603,6 +621,13 @@
         var imp = { 'import-wait': { type: 'saveScan', state: 'looking' }, 'import-found': FOUND, 'import-none': NONE, 'import-error': SCAN_ERROR,
                     'import-done': { type: 'saveImport', ok: true, count: 3, replaced: 2, backup: BACKUP }, 'import-failed': IMPORT_ERROR }[hash];
         if (hash === 'import') setTimeout(function () { SB.importSaves(); }, 200);
+        var sv = { 'saves-backup-wait': { type: 'saveBackup', state: 'saving' },
+                   'saves-backup-done': { type: 'saveBackup', ok: true, count: 4, name: 'larpslop-saves-20261207-2215.zip', folder: '%USERPROFILE%\\Documents', bytes: 1893122 },
+                   'saves-backup-failed': { type: 'saveBackup', ok: false, kind: 'error', words: 'The drive is full. Free some space and try again.',
+                     details: 'LARPSLOP 0.3.9, backing up saves\nFrom: %USERPROFILE%\\Documents\\larpslop-saves-20261207-2215.zip\nStep: writing the .zip\n' +
+                              'Error: IOException 0x80070070: There is not enough space on the disk.\nResult: no .zip was left behind; your saves are as they were' } }[hash];
+        if (hash === 'saves-manage' || hash === 'saves-manage-empty') setTimeout(function () { document.querySelector('[data-act="savesManage"]').click(); }, 200);
+        if (sv) setTimeout(function () { SB.receive(JSON.parse(JSON.stringify(sv))); }, 200);
         if (imp) setTimeout(function () { SB.receive(JSON.parse(JSON.stringify(imp))); }, 200);
         break;
       case 'logWatch': post({ type: 'log', id: msg.id, reset: true, end: true, lines: fakeLog(msg.id) }); break;
@@ -692,6 +717,33 @@
         }, 800);
         break;
       case 'importCancel': break;
+      case 'savesList':
+        post({ type: 'savesList', state: 'reading' });
+        setTimeout(function () {
+          var empty = hash === 'saves-manage-empty';
+          post({ type: 'savesList', ok: true, saves: empty ? [] : MINE, backups: empty ? BACKUPS.slice(0, 1) : BACKUPS });
+        }, 300);
+        break;
+      case 'backupSaves':
+        state.save.backingUp = true; push();
+        post({ type: 'saveBackup', state: 'saving' });
+        setTimeout(function () {
+          state.save.backingUp = false; push();
+          post({ type: 'saveBackup', ok: true, count: MINE.length, name: 'larpslop-saves-20261207-2215.zip', folder: '%USERPROFILE%\\Documents', bytes: 1893122 });
+        }, 700);
+        break;
+      case 'restoreBackup':
+        post({ type: 'saveScan', state: 'looking', zip: false });
+        setTimeout(function () {
+          var b = BACKUPS.filter(function (x) { return x.id === msg.id; })[0];
+          post({ type: 'saveScan', ok: true, kind: 'found', token: 'preview', zip: false, older: 0, looked: 4, cut: false, broken: [],
+                 from: '%LOCALAPPDATA%\\larpslop\\save-backups\\' + msg.id, saves: (b ? b.saves : []).map(function (v) {
+                   var mine = MINE.filter(function (x) { return x.name === v.name; })[0];
+                   return { name: v.name, display: v.display, when: v.when, bytes: v.bytes, encrypted: v.encrypted, replaces: !!mine,
+                            yours: mine ? mine.display : null, yoursWhen: mine ? mine.when : null };
+                 }) });
+        }, 500);
+        break;
       case 'export':
         if (hash === 'export-failed') { post({ type: 'exported', ok: false, error: 'Access to the path is denied.' }); break; }
         post({ type: 'exporting' });

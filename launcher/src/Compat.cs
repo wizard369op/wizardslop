@@ -595,6 +595,7 @@ namespace LarpSlop
         [StructLayout(LayoutKind.Sequential)]
         class MemoryStatus { public uint Length = 64, Load; public ulong TotalPhys, AvailPhys, TotalPageFile, AvailPageFile, TotalVirtual, AvailVirtual, AvailExtended; }
         [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatus s);
+        [DllImport("kernel32.dll")] static extern bool GetPhysicallyInstalledSystemMemory(out ulong kilobytes);
 
         static void ProbeMemory(Facts f)
         {
@@ -604,6 +605,24 @@ namespace LarpSlop
                 f.RamGb = Math.Ceiling(m.TotalPhys / 1073741824.0);                 // (Windows reports a little under what is fitted)
                 f.CommitGb = Math.Round(m.TotalPageFile / 1073741824.0, 1);         // the commit limit: memory plus the page files
             }
+            // What is fitted, from the firmware's table: a processor's own graphics can take gigabytes of it before
+            // Windows counts (32 GB fitted, 30 seen), which read as "a little under the tested PC's 32 GB"
+            ulong kb;
+            try { if (GetPhysicallyInstalledSystemMemory(out kb) && kb > 0) f.RamGb = InstalledGb(kb, f.RamGb); }
+            catch (EntryPointNotFoundException) { }
+            ProbePageFile(f);
+        }
+
+        // The fitted memory in GB from the firmware's kilobytes; Windows' own count when the firmware's is not larger
+        // (some firmware tables say less than Windows sees) or is no whole GB near it.
+        public static double InstalledGb(ulong kb, double seen)
+        {
+            double gb = Math.Round(kb / 1048576.0);
+            return seen < 0 || (gb > seen && gb - seen <= 8) ? gb : seen;
+        }
+
+        static void ProbePageFile(Facts f)
+        {
             try
             {
                 using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"))
@@ -858,8 +877,9 @@ namespace LarpSlop
                     else if (g.LanesMin == 32 && g.LanesMax == 64) gpu.Add("ok", "rdna-untested");
                     else if (g.LanesMax == 32) gpu.Add("ok", "wave32");          // wave64 programs that cross 32-lane halves get no pipeline
                     else gpu.Add("warn", "wave-other");                          // no code path for this wave width
-                    if (g.Vendor == 0x1002 && (g.Device & 0xff00) == 0x7300) gpu.Add("warn", "rdna2-hang");
-                    if (g.Vendor == 0x1002 && (g.Device & 0xff00) == 0x7500) gpu.Add("warn", "rdna4-crash");
+                    // (larp's own table of the generations, Switches.AmdGen: the RX 6400 and 6500 XT are RX 6000 cards, the RX 5000 not)
+                    if (Switches.AmdGen(g.Vendor, g.Device) == "rdna2") gpu.Add("warn", "rdna2-hang");
+                    if (Switches.AmdGen(g.Vendor, g.Device) == "rdna4") gpu.Add("warn", "rdna4-crash");
                     if (g.RtTier >= 0 && g.RtTier < 11) gpu.Add("warn", "no-rt11");
                     if (smCapped) gpu.Note("sm-unknown");
                     if (g.Barriers < 0) gpu.Note("barriers-unknown");
@@ -1542,6 +1562,14 @@ namespace LarpSlop
                 return PageFileManaged(new string[] { @"D:\pagefile.sys 0 0", @"C:\pagefile.sys 49152 49152" }) &&
                        PageFileManaged(new string[] { @"?:\pagefile.sys" }) && !PageFileManaged(new string[] { @"C:\pagefile.sys 16384 16384" }) &&
                        !PageFileManaged(new string[0]) ? null : "an entry read wrong";
+            });
+            test("memory: the fitted amount over what Windows sees", delegate
+            {
+                // 32 GB fitted, 2 GB of it the processor's graphics (Windows: 30); 16 fitted, 16 seen; a firmware table
+                // that says less, or far more, than Windows sees; no count from Windows
+                double a = InstalledGb(32UL * 1048576, 30), b = InstalledGb(16UL * 1048576, 16), c = InstalledGb(8UL * 1048576, 16),
+                       d = InstalledGb(64UL * 1048576, 16), e = InstalledGb(24UL * 1048576, -1);
+                return a == 32 && b == 16 && c == 16 && d == 16 && e == 24 ? null : a + " " + b + " " + c + " " + d + " " + e;
             });
             test("an RVA maps to the file as larp maps it", delegate
             {

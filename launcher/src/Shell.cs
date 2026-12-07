@@ -135,7 +135,8 @@ namespace LarpSlop
         public static void DarkTitleBar(IntPtr hwnd, Color caption, Color text)
         {
             int on = 1;
-            DwmSetWindowAttribute(hwnd, 20, ref on, 4);                          // DWMWA_USE_IMMERSIVE_DARK_MODE
+            // DWMWA_USE_IMMERSIVE_DARK_MODE: 20 from Windows 10 2004 on, 19 before it (1909, the oldest the game takes)
+            if (DwmSetWindowAttribute(hwnd, 20, ref on, 4) != 0) DwmSetWindowAttribute(hwnd, 19, ref on, 4);
             int c = caption.R | caption.G << 8 | caption.B << 16;
             DwmSetWindowAttribute(hwnd, 35, ref c, 4);                           // DWMWA_CAPTION_COLOR
             int t = text.R | text.G << 8 | text.B << 16;

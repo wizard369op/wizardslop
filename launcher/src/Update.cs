@@ -251,6 +251,89 @@ namespace LarpSlop
 
         public static string Releases() { return Fetch(Api, "application/vnd.github+json", MaxList); }
 
+        // ---------------------------------------------------------------- the releases' notes
+
+        // The most of a release's notes kept and shown (its body on the releases page; Markdown).
+        public const int NotesMost = 16384;
+        const int NotesKept = 24;
+
+        // Every listed release's notes by version (drafts left out): its body, at most NotesMost characters, "\n" lines.
+        // Text only: the page shows it through its own small Markdown reader, which makes no links and no HTML.
+        public static Dictionary<string, string> NotesOf(string json)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            object[] list;
+            try { list = Arr(new JavaScriptSerializer { MaxJsonLength = MaxList, RecursionLimit = 16 }.DeserializeObject(json)); }
+            catch (ArgumentException) { return d; }
+            catch (InvalidOperationException) { return d; }
+            if (list == null) return d;
+            foreach (object item in list)
+            {
+                Dictionary<string, object> r = item as Dictionary<string, object>;
+                if (r == null || Flag(r, "draft")) continue;
+                string tag = Text(r, "tag_name");
+                if (!tag.StartsWith(TagPrefix, StringComparison.Ordinal)) continue;
+                string v = tag.Substring(TagPrefix.Length), body = Text(r, "body").Replace("\r\n", "\n").Trim();
+                if (Parse(v) == null || body.Length == 0) continue;
+                if (body.Length > NotesMost) body = body.Substring(0, NotesMost).TrimEnd() + "\n\n…";
+                d[v] = body;
+            }
+            return d;
+        }
+
+        // The notes kept from the last look at the releases (Places.Home\release-notes.json, outside the updates folder
+        // so a tidy keeps them): the newest NotesKept versions'.
+        static Dictionary<string, string> notes;
+        static readonly object notesGate = new object();
+        static string NotesFile { get { return Path.Combine(Places.Home, "release-notes.json"); } }
+
+        public static void KeepNotes(Dictionary<string, string> found)
+        {
+            if (found == null || found.Count == 0) return;
+            lock (notesGate)
+            {
+                Dictionary<string, string> all = new Dictionary<string, string>(LoadNotes());
+                foreach (KeyValuePair<string, string> p in found) all[p.Key] = p.Value;
+                List<string> versions = new List<string>(all.Keys);
+                versions.Sort(delegate (string a, string b) { return Newer(a, b) ? -1 : Newer(b, a) ? 1 : 0; });
+                Dictionary<string, string> kept = new Dictionary<string, string>();
+                Dictionary<string, object> json = new Dictionary<string, object>();
+                for (int i = 0; i < versions.Count && i < NotesKept; i++) { kept[versions[i]] = all[versions[i]]; json[versions[i]] = all[versions[i]]; }
+                notes = kept;
+                try { Directory.CreateDirectory(Places.Home); WriteFlushed(NotesFile, Json.Write(json)); }
+                catch (Exception e) { LauncherLog.Write("update: the releases' notes could not be kept: " + e.Message); }
+            }
+        }
+
+        // A version's notes as kept, or null.
+        public static string NotesFor(string version)
+        {
+            if (version == null) return null;
+            lock (notesGate)
+            {
+                foreach (KeyValuePair<string, string> p in LoadNotes()) if (Same(p.Key, version)) return p.Value;
+                return null;
+            }
+        }
+
+        static Dictionary<string, string> LoadNotes()
+        {
+            if (notes != null) return notes;
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            try
+            {
+                if (File.Exists(NotesFile))
+                    foreach (KeyValuePair<string, object> p in Json.Read(File.ReadAllText(NotesFile, Encoding.UTF8)))
+                    {
+                        string s = p.Value as string;
+                        if (Parse(p.Key) != null && s != null) d[p.Key] = s.Length > NotesMost + 4 ? s.Substring(0, NotesMost) : s;
+                    }
+            }
+            catch (Exception) { }
+            notes = d;
+            return d;
+        }
+
         // The zip to `file` (its .part first, then renamed), and its SHA-256 in lowercase hex; progress(got, of) four
         // times a second at most.
         public static string Download(Offer o, string file, Action<long, long> progress)
@@ -819,6 +902,13 @@ namespace LarpSlop
             check("the newest signed release", o != null && o.Version == "0.2.1" && o.Zip == Downloads + "larpslop-0.2.1/LARPSLOP-0.2.1.zip" && o.Size == 15263259 && o.Page == PageOf("0.2.1"));
             check("a newer one without its .sig is said", unsigned == "0.2.2");
             check("none newer than 0.2.2", Pick(Json.Write(page), "0.2.2", out unsigned) == null && unsigned == null);
+            // the releases' notes: every listed one's body but a draft's, cut at NotesMost, and none from what is no list
+            ((Dictionary<string, object>)page[0])["body"] = "a draft's";
+            ((Dictionary<string, object>)page[2])["body"] = "## Fixed\r\n- **one** thing\r\n";
+            ((Dictionary<string, object>)page[1])["body"] = new string('x', NotesMost + 50);
+            Dictionary<string, string> found = NotesOf(Json.Write(page));
+            check("the releases' notes", !found.ContainsKey("0.3.0") && found["0.2.2"] == "## Fixed\n- **one** thing" &&
+                  found["0.2.5"].Length == NotesMost + 3 && found["0.2.5"].EndsWith("\n\n…", StringComparison.Ordinal) && NotesOf("<html>").Count == 0);
             Dictionary<string, object> moved = rel("0.2.3", false, false, true, true);
             ((Dictionary<string, object>)((List<object>)moved["assets"])[0])["browser_download_url"] = "https://example.com/LARPSLOP-0.2.3.zip";
             Dictionary<string, object> half = rel("0.2.4", false, false, true, true);
@@ -1059,7 +1149,10 @@ namespace LarpSlop
                 List<string> refusedNow = new List<string>();
                 try
                 {
-                    List<Offer> offers = Updates.Offers(Updates.Releases(), Build.Version, out unsignedV);
+                    string releases = Updates.Releases();
+                    // (the releases' notes kept for Settings' "What's new" and the update's dialog; a failure there is no fault)
+                    try { Updates.KeepNotes(Updates.NotesOf(releases)); } catch (Exception e) { LauncherLog.Write("update: the releases' notes not read: " + e.Message); }
+                    List<Offer> offers = Updates.Offers(releases, Build.Version, out unsignedV);
                     if (cant != null) o = offers.Count > 0 ? offers[0] : null;       // (only said here, so not checked)
                     else
                     {
@@ -1196,6 +1289,8 @@ namespace LarpSlop
             d["error"] = error ?? (stage == "ready" ? startError : null) ?? "";
             d["unsigned"] = unsigned;
             d["updatedFrom"] = updatedFrom;
+            d["notes"] = Updates.NotesFor(version);              // (the version found's, as the releases page has them)
+            d["currentNotes"] = Updates.NotesFor(Build.Version); // (this one's: Settings, About, "What's new")
             return d;
         }
 

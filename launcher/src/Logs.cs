@@ -203,6 +203,7 @@ namespace LarpSlop
         {
             if (string.IsNullOrEmpty(id)) return null;
             if (Regex.IsMatch(id, @"^larpslop-\d{8}-\d{6}\.log$")) return Path.Combine(Places.Logs, id);
+            if (id == LauncherLogId) return LauncherLog.PathOf;
             return null;
         }
 
@@ -224,7 +225,7 @@ namespace LarpSlop
                 string[] files = Directory.GetFiles(Places.Logs, Prefix + "*.log");
                 Array.Sort(files, StringComparer.Ordinal);
                 Array.Reverse(files);
-                for (int i = 0; i < files.Length && list.Count < 8; i++)
+                for (int i = 0; i < files.Length && list.Count < Kept; i++)
                 {
                     string id = Path.GetFileName(files[i]);
                     DateTime? start = StartOf(id);
@@ -235,6 +236,7 @@ namespace LarpSlop
                     d["start"] = start.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
                     FileInfo fi = new FileInfo(files[i]);
                     d["bytes"] = fi.Length;
+                    d["dred"] = HeadDred(files[i]);
                     // stats: SessionFigures.ToJson() or null; cause: SessionCause.ToJson() or null
                     SessionFigures figures = null;
                     SessionCause cause = null;
@@ -267,7 +269,27 @@ namespace LarpSlop
             return list;
         }
 
-        static string TailText(string path, int bytes)
+        // The sessions the list shows, and the logs the launcher keeps (StartGame deletes the older ones).
+        public const int Kept = 16;
+        // The launcher's own log, as the page asks for it.
+        public const string LauncherLogId = "launcher.log";
+
+        // Whether a session ran with the crash data on (its first line lists the switches it ran with).
+        static bool HeadDred(string path)
+        {
+            try
+            {
+                using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader r = new StreamReader(f, Encoding.UTF8))
+                {
+                    string head = r.ReadLine() ?? "";
+                    return head.StartsWith("# LARPSLOP", StringComparison.Ordinal) && head.Contains(" LARP_D3D12_DRED=");
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        public static string TailText(string path, int bytes)
         {
             try
             {
@@ -452,10 +474,14 @@ namespace LarpSlop
     }
 
     // One .zip for a bug report: the session's log, larp's crash log for the game and its stall reports (when there
-    // are), the launcher's settings, a summary of the PC.
+    // are), the launcher's settings, the game's settings file, the launcher's own log, the PC check, a summary of the
+    // PC, and summary.md (Summary: the few lines a bug report or the chat needs first).
     static class Export
     {
-        public static void Zip(string target, string logPath, string logName, GameInfo game, bool hide)
+        // The most of the launcher's own log put in the .zip (its newest part).
+        const int LauncherLogBytes = 256 * 1024;
+
+        public static void Zip(string target, string logPath, string logName, GameInfo game, bool hide, Dictionary<string, object> pcCheck)
         {
             Redact.Who who = Redact.Who.Here(game != null ? game.Dir : null);
             Func<string, string> clean = delegate (string t) { return hide ? Redact.Text(t, who) : t; };
@@ -481,14 +507,27 @@ namespace LarpSlop
                 // (apps\larp\src\run.rs), and what its threads wait for when the title makes no frame for 20 s to
                 // <data dir>\stalls.log (crates\larp-gpu\src\stall.rs); the data dir is the one Switches.ForRun passes as
                 // LARP_DATA_DIR
-                bool crashes = titleId != null && CopyLines(zip, "crashes.log", Path.Combine(Places.Data, titleId, "crashes.log"), clean);
+                // (a session that ended before larp said the title's id: the one LARPSLOP runs)
+                bool crashes = CopyLines(zip, "crashes.log", Path.Combine(Places.Data, titleId ?? Places.TitleId, "crashes.log"), clean);
                 bool stalls = CopyLines(zip, "stalls.log", Path.Combine(Places.Data, "stalls.log"), clean);
                 Text(zip, "settings.json", clean(Settings()));
-                Text(zip, "pc.txt", clean(PcSummary(game)));
+                bool ini = CopyLines(zip, "settings.ini", GameControls.FilePath, clean);
+                // (the launcher's log exported: it is the log above, whole)
+                bool session = logName != "launcher.log";
+                string launcherLog = session ? Sessions.TailText(LauncherLog.PathOf, LauncherLogBytes) : "";
+                if (launcherLog.Length > 0) Text(zip, "launcher.log", clean(launcherLog));
+                if (pcCheck != null) Text(zip, "pc-check.json", clean(Compat.Indent(Json.Write(pcCheck)) + "\n"));
+                string pc = PcSummary(game);
+                Text(zip, "pc.txt", clean(pc));
+                if (session) Text(zip, "summary.md", Summary(logPath, game != null ? game.Version : "", pc, GameControls.FilePath, clean));
                 Text(zip, "README.txt",
                     "Made by LARPSLOP " + Build.Version + " on " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + ".\r\n" +
+                    (session ? "summary.md: the session in a few lines (the same text the launcher's \"Copy summary\" gives), to read first.\r\n" : "") +
                     (crashes ? "crashes.log is larp's own crash log for this game: the crash reports of every session, oldest first.\r\n" : "") +
                     (stalls ? "stalls.log is larp's report of each time the game made no frame for 20 s: what its threads waited for, oldest first.\r\n" : "") +
+                    (ini ? "settings.ini is the game's settings file (the F10 menu's and Settings' Controls and Display).\r\n" : "") +
+                    (launcherLog.Length > 0 ? "launcher.log is LARPSLOP's own log (its newest part): updates, the PC check, every Play.\r\n" : "") +
+                    (pcCheck != null ? "pc-check.json is the PC check's facts and verdict, as Settings' PC check shows them.\r\n" : "") +
                     (hide ? "The Windows user name, the computer name and folders outside the game's folder are replaced with <user>, <pc> and <folder>.\r\n"
                           : "Nothing was hidden: user name, computer name and folders are as they were.\r\n"));
             }
@@ -547,6 +586,235 @@ namespace LarpSlop
             s.AppendLine("Monitor:   " + (pc != null && pc.Width > 0 ? pc.Width + " x " + pc.Height + (pc.Hz > 1 ? ", " + pc.Hz + " Hz" : "") : "unknown"));
             s.AppendLine("Windows:   " + WindowsBuild());
             return s.ToString();
+        }
+
+        // ---------------------------------------------------------------- the summary
+
+        // The most a summary takes: one message in the chat (2000 characters), with room to spare.
+        public const int SummaryMost = 1900;
+        // The tail of the log looked through for its telling lines.
+        const int SummaryTailBytes = 192 * 1024;
+
+        // How a session ended, the cause in a few words (app.js CAUSE_SHORT says the same on the page).
+        static readonly Dictionary<string, string> CauseWords = new Dictionary<string, string> {
+            { "cpu", "processor lacks instructions" }, { "vcrt", "Visual C++ runtime missing" }, { "os", "Windows too old" },
+            { "gpu-removed", "graphics card stopped" }, { "commit", "Windows ran out of memory" }, { "version", "a different game version" },
+            { "files", "shader-replace unreadable" }, { "driver", "graphics driver crashed" }, { "title", "the game's code crashed" },
+            { "self", "a bug in larp.exe" }, { "panic", "a bug in larp.exe" }, { "abort", "an internal error" }, { "error", "stopped on an error" },
+            { "oldgpu", "no enhanced barriers" }, { "nodevice", "no DirectX 12 device" }, { "nomesh", "no mesh shaders" },
+        };
+        // The launcher's switches every run has: left out of the summary's list (the log's first line has them all).
+        static readonly string[] Always = { "LARP_LOG=info", "LARP_PIPELINE_PROGRESS=1", "LARP_PLAIN_SAVES=1" };
+        static readonly Regex HeadSwitches = new Regex(@"; switches: ([^;\r\n]*)", RegexOptions.CultureInvariant);
+        static readonly Regex HeadConsole = new Regex(@"; console (\S+);", RegexOptions.CultureInvariant);
+        static readonly Regex Stamp = new Regex(@"^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)(?:\.\d+)?Z\s+", RegexOptions.CultureInvariant);
+        static readonly Regex Telling = new Regex(@"\b(WARN|ERROR|FATAL)\b|panicked at|\blarp: (?:unhandled exception|host GPU failure|Windows commit limit)|^\s*Error: |device removed|0x887A00",
+                                                  RegexOptions.CultureInvariant);
+
+        // The session in a few lines of Markdown, for a bug report or the chat: LARPSLOP's and the game's versions, how
+        // the session ended and why, its figures, the PC (`pc`: PcSummary's lines), the switches it ran with, what the
+        // game's settings file (`iniPath`) sets, then the log's last telling lines (warnings, errors, the end) in a code
+        // block, as many as fit in SummaryMost. Every part goes through `clean` (the redaction, when it is on).
+        public static string Summary(string logPath, string gameVersion, string pc, string iniPath, Func<string, string> clean)
+        {
+            string head = HeadLine(logPath), id = Path.GetFileName(logPath);
+            Sessions.End end = Sessions.ReadEnd(Sessions.TailText(logPath, 4096));
+            Match sw = HeadSwitches.Match(head), con = HeadConsole.Match(head);
+            List<string> switches = new List<string>();
+            if (sw.Success) foreach (string s in sw.Groups[1].Value.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)) if (Array.IndexOf(Always, s) < 0) switches.Add(s);
+            bool dred = switches.Exists(delegate (string s) { return s.StartsWith("LARP_D3D12_DRED=", StringComparison.OrdinalIgnoreCase); });
+
+            StringBuilder b = new StringBuilder();
+            b.Append("**LARPSLOP ").Append(Build.Version).Append("**");
+            if (!string.IsNullOrEmpty(gameVersion)) b.Append(", game ").Append(gameVersion);
+            if (con.Success) b.Append(", as ").Append(con.Groups[1].Value == "series-s" ? "Series S" : "Series X");
+            b.Append('\n');
+            DateTime? start = Sessions.StartOf(id);
+            string when = start.HasValue ? start.Value.ToString("d MMM HH:mm", CultureInfo.InvariantCulture) : id;
+            if (end == null) b.Append("- Session: ").Append(when).Append(", running or its end not recorded\n");
+            else
+            {
+                b.Append("- Session: ").Append(when).Append(", ").Append(Minutes(end.Seconds)).Append(", ").Append(end.How);
+                if (end.How != "closed" && end.How != "stopped") b.Append(" (code ").Append(end.Code).Append(')');
+                SessionCause c = end.Cause;
+                if (c != null)
+                {
+                    string w;
+                    b.Append(": ").Append(CauseWords.TryGetValue(c.Id, out w) ? w : c.Id);
+                    if (c.Reason != null) b.Append(", ").Append(c.Reason);
+                    if (c.Module != null && c.Id != "title") b.Append(", in ").Append(c.Module);
+                }
+                b.Append('\n');
+                SessionFigures f = end.Figures;
+                if (f != null)
+                {
+                    b.Append("- Figures: ").Append(f.FpsAvg.ToString("0.#", Inv)).Append(" fps average, ").Append(f.AtCapPct.ToString("0", Inv))
+                     .Append(" % at the ").Append(f.Cap.ToString(Inv)).Append(" fps cap");
+                    if (f.Median.HasValue) b.Append(", frame times median ").Append(f.Median.Value.ToString("0.#", Inv)).Append(" ms");
+                    if (f.P99.HasValue) b.Append(", p99 ").Append(f.P99.Value.ToString("0.#", Inv)).Append(" ms");
+                    if (f.Longest.HasValue) b.Append(", longest ").Append(f.Longest.Value.ToString("0", Inv)).Append(" ms");
+                    if (f.CardMbPeak.HasValue) b.Append(", card memory up to ").Append(f.CardMbPeak.Value.ToString(Inv)).Append(" MB");
+                    b.Append('\n');
+                }
+            }
+            foreach (string line in (pc ?? "").Split('\n'))
+            {
+                string t = line.Trim();
+                int colon = t.IndexOf(':');
+                if (colon < 0 || t.StartsWith("Launcher:", StringComparison.Ordinal) || t.StartsWith("Game:", StringComparison.Ordinal)) continue;
+                b.Append("- ").Append(t.Substring(0, colon + 1)).Append(' ').Append(t.Substring(colon + 1).Trim()).Append('\n');
+            }
+            b.Append("- Crash data (DRED): ").Append(dred ? "on" : "off").Append('\n');
+            if (switches.Count > 0) b.Append("- Switches: ").Append(string.Join(" ", switches.ToArray())).Append('\n');
+            string ini = IniChanges(iniPath);
+            if (ini.Length > 0) b.Append("- Game settings: ").Append(ini).Append('\n');
+            string top = clean(b.ToString());
+
+            // the log's telling lines, newest kept first, each once (a run of the same line counted)
+            string tail = Sessions.TailText(logPath, SummaryTailBytes);
+            List<string> all = new List<string>(tail.Split('\n'));
+            if (tail.Length >= SummaryTailBytes && all.Count > 0) all.RemoveAt(0);        // (cut mid-line)
+            List<string> picked = new List<string>();
+            int last = all.Count;
+            for (int i = all.Count - 1; i >= 0; i--)
+            {
+                string t = all[i].TrimEnd('\r');
+                if (t.Length == 0 || t.StartsWith("# LARPSLOP: ended", StringComparison.Ordinal)) continue;
+                bool recent = last - i <= 6;
+                if (!recent && !Telling.IsMatch(t)) continue;
+                picked.Add(Short(t));
+            }
+            List<string> lines = new List<string>();
+            string code = "Last lines of the log:\n```text\n", close = "```\n";
+            int room = SummaryMost - top.Length - code.Length - close.Length;
+            string prev = null;
+            int same = 0;
+            foreach (string raw in picked)
+            {
+                string t = clean(raw), key = TimeOfDay.Replace(t, "");     // (the same line at another time: the same)
+                if (key == prev) { same++; continue; }
+                if (same > 0 && lines.Count > 0) lines[lines.Count - 1] += " (x" + (same + 1) + ")";
+                same = 0;
+                prev = key;
+                if (t.Length + 1 + 8 > room) break;      // (8: room for its " (x999)")
+                room -= t.Length + 1 + 8;
+                lines.Add(t);
+            }
+            if (same > 0 && lines.Count > 0) lines[lines.Count - 1] += " (x" + (same + 1) + ")";
+            if (lines.Count == 0) return top;
+            lines.Reverse();
+            return top + code + string.Join("\n", lines.ToArray()) + "\n" + close;
+        }
+
+        static readonly Regex TimeOfDay = new Regex(@"^\d\d:\d\d:\d\d ", RegexOptions.CultureInvariant);
+
+        // A log line made short: the time of day only, one space for a run of them, at most 200 characters.
+        static string Short(string line)
+        {
+            string t = SessionStats.Plain(line);
+            Match m = Stamp.Match(t);
+            if (m.Success) t = m.Groups[1].Value + " " + t.Substring(m.Length);
+            t = Regex.Replace(t, @"\s{2,}", " ").Trim();
+            return t.Length > 200 ? t.Substring(0, 199) + "…" : t;
+        }
+
+        static string Minutes(double s)
+        {
+            if (s < 60) return Math.Round(s).ToString(Inv) + " s";
+            double m = Math.Round(s / 60);
+            return m < 60 ? m.ToString(Inv) + " min" : Math.Floor(m / 60).ToString(Inv) + " h " + (m % 60).ToString(Inv) + " min";
+        }
+
+        // A log's first line (the launcher's: its version, the console, the switches).
+        static string HeadLine(string path)
+        {
+            try
+            {
+                using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader r = new StreamReader(f, Encoding.UTF8)) return r.ReadLine() ?? "";
+            }
+            catch (Exception) { return ""; }
+        }
+
+        // What the game's settings file sets, in one line: its values that are not `default` (the keys counted, not
+        // listed); "" when it sets nothing or is not there.
+        public static string IniChanges(string path)
+        {
+            try
+            {
+                if (path == null || !File.Exists(path)) return "";
+                bool crlf;
+                Dictionary<string, string> set = new Dictionary<string, string>(StringComparer.Ordinal);
+                List<string> order = new List<string>();
+                foreach (string l in GameControls.Lines(File.ReadAllText(path, Encoding.UTF8), out crlf))
+                {
+                    string k, v;
+                    if (!GameControls.Entry(l, out k, out v)) continue;
+                    if (!set.ContainsKey(k)) order.Add(k);
+                    set[k] = v;
+                }
+                List<string> said = new List<string>();
+                int keys = 0;
+                foreach (string k in order)
+                {
+                    string v = set[k];
+                    if (v.Equals("default", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (k.StartsWith("key_", StringComparison.Ordinal)) { keys++; continue; }
+                    said.Add(k + " = " + v);
+                }
+                if (keys > 0) said.Add(keys == 1 ? "1 key changed" : keys + " keys changed");
+                return string.Join("; ", said.ToArray());
+            }
+            catch (Exception) { return ""; }
+        }
+
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        // The tests (--selftest): a made-up session's summary (a made-up player's folders in it, redacted).
+        public static int SelfTest(List<string> failures, out int total)
+        {
+            int passed = 0, count = 0;
+            Action<string, bool, string> check = delegate (string name, bool ok, string seen)
+            {
+                count++;
+                if (ok) passed++; else failures.Add("summary " + name + (seen != null ? ": got " + seen : ""));
+            };
+            string root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(root);
+                string log = Path.Combine(root, "larpslop-20261207-210400.log"), ini = Path.Combine(root, "settings.ini");
+                StringBuilder l = new StringBuilder();
+                l.Append("# LARPSLOP launcher 0.3.9; console series-x; switches: LARP_D3D12_DRED=1 LARP_FRAME_RATE=30 LARP_LOG=info LARP_PLAIN_SAVES=1\n");
+                l.Append("> larp.exe run \"D:\\Games\\Copy One\\game.exe\" --execute --console series-x   (2026-12-07 21:04:00)\n");
+                for (int i = 0; i < 3000; i++) l.Append("2026-12-07T21:05:00.123456Z  INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame, 4000 draws/frame\n");
+                l.Append("2026-12-07T21:16:58.5Z  WARN larp_gpu::host: card memory over budget, C:\\Users\\avery\\AppData\\Local\\Temp\\x.txt\n");
+                l.Append("2026-12-07T21:16:59.5Z  WARN larp_gpu::host: card memory over budget, C:\\Users\\avery\\AppData\\Local\\Temp\\x.txt\n");
+                l.Append("larp: host GPU failure: device removed 0x887A0006 on DESKTOP-K7Q2\n");
+                l.Append("# LARPSLOP: ended 2026-12-07T21:17:00.0000000Z after 780 s, code 0x887A0006, crashed; play 700; fps 29.5; cap 30; at-cap 71.2; " +
+                         "median 33.3; p99 49.5; longest 120.4; frames 21000; cause gpu-removed; reason 0x887A0006; line larp: host GPU failure\n");
+                File.WriteAllText(log, l.ToString(), new UTF8Encoding(false));
+                File.WriteAllText(ini, "[picture]\ntexture_detail = 1 level down\nupscaler = default\n[keys]\nkey_jump = X\nkey_crouch = default\n", new UTF8Encoding(false));
+                Redact.Who who = new Redact.Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"D:\Games\Copy One" };
+                string s = Summary(log, "1.0.2.0", "Launcher:  LARPSLOP 0.3.9\r\nGame:      version 1.0.2.0\r\nCard:      AMD Radeon RX 6600, 8 GB\r\nMemory:    32 GB\r\n",
+                                   ini, delegate (string t) { return Redact.Text(t, who); });
+                check("fits one chat message", s.Length <= SummaryMost, s.Length.ToString(Inv));
+                check("the head", s.StartsWith("**LARPSLOP " + Build.Version + "**, game 1.0.2.0, as Series X\n", StringComparison.Ordinal), s.Substring(0, Math.Min(80, s.Length)));
+                check("the end and its cause", s.Contains("- Session: 7 Dec 21:04, 13 min, crashed (code 0x887A0006): graphics card stopped, 0x887A0006\n"), s);
+                check("the figures", s.Contains("- Figures: 29.5 fps average, 71 % at the 30 fps cap, frame times median 33.3 ms, p99 49.5 ms, longest 120 ms\n"), s);
+                check("the PC, not the versions again", s.Contains("- Card: AMD Radeon RX 6600, 8 GB\n") && !s.Contains("- Launcher:") && !s.Contains("- Game:"), s);
+                check("crash data and the switches, not the launcher's own", s.Contains("- Crash data (DRED): on\n") &&
+                      s.Contains("- Switches: LARP_D3D12_DRED=1 LARP_FRAME_RATE=30\n"), s);
+                check("the game's settings", s.Contains("- Game settings: texture_detail = 1 level down; 1 key changed\n"), s);
+                check("the telling lines, a run counted, the fps lines left out", s.Contains("```text\n") && s.Contains("21:16:59 WARN larp_gpu::host: card memory over budget, <folder> (x2)\n") &&
+                      s.Contains("larp: host GPU failure: device removed 0x887A0006 on <pc>\n") && s.EndsWith("```\n", StringComparison.Ordinal), s);
+                check("no name or folder of the player's", !s.Contains("avery") && !s.Contains("DESKTOP-K7Q2"), s);
+                check("settings.ini changes, none", IniChanges(Path.Combine(root, "none.ini")) == "", null);
+            }
+            catch (Exception e) { check("made", false, e.Message); }
+            finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+            total = count;
+            return passed;
         }
 
         static string Driver(string gpu)

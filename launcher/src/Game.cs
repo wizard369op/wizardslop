@@ -47,6 +47,17 @@ namespace LarpSlop
             return path;
         }
 
+        // A path's drive as "C:", or "" (a network path, or none).
+        public static string DriveOf(string path)
+        {
+            try
+            {
+                string root = Path.GetPathRoot(Path.GetFullPath(path)) ?? "";
+                return root.Length >= 2 && root[1] == ':' ? root.Substring(0, 2).ToUpperInvariant() : "";
+            }
+            catch (Exception) { return ""; }
+        }
+
         public static long FreeBytes(string path)
         {
             try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))).AvailableFreeSpace; }
@@ -357,6 +368,26 @@ namespace LarpSlop
         public static string SeriesSBlocked(string extra, Func<string, string> environment, Func<string, bool> exists,
                                             string larpDir, string gameDir, bool rtx)
         {
+            bool fsr, dlss;
+            string fsrAt;
+            Dictionary<string, string> sw = Upscalers(extra, environment, exists, larpDir, gameDir, rtx, out fsr, out dlss, out fsrAt);
+            string asked;
+            if (!sw.TryGetValue("LARP_UPSCALER", out asked)) asked = "";
+            asked = asked.Trim().ToLowerInvariant();
+            string noFsr = fsrAt != null ? "no " + FsrLoader + " in the folder LARP_FSR_PATH names (" + fsrAt + ")"
+                         : "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
+            string noDlss = rtx ? "no DLSS model (" + DlssModel + ") was found" : "DLSS needs an NVIDIA RTX card";
+            if (asked == "off") return "the Extra switches turn the upscaler off (LARP_UPSCALER=off)";
+            if (asked == "dlss") return dlss ? null : "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and " + noDlss;
+            if (asked == "fsr") return fsr ? null : "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and " + noFsr;
+            return fsr || dlss ? null : noFsr;
+        }
+
+        // Whether larp finds FSR and DLSS here (as SeriesSBlocked says above); the Extra switches as passed on. `fsrAt`: the
+        // folder LARP_FSR_PATH names, or null.
+        public static Dictionary<string, string> Upscalers(string extra, Func<string, string> environment, Func<string, bool> exists,
+                                                           string larpDir, string gameDir, bool rtx, out bool fsr, out bool dlss, out string fsrAt)
+        {
             Dictionary<string, string> sw = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, string> p in Further(extra, null, null)) sw[p.Key] = p.Value;
             Func<string, string> named = delegate (string name)
@@ -371,21 +402,13 @@ namespace LarpSlop
                 foreach (string f in folders) if (f != null && exists(Path.Combine(f, file))) return true;
                 return false;
             };
-            string fsrAt = named("LARP_FSR_PATH"), dlssAt = named("LARP_DLSS_PATH");
-            bool fsr = fsrAt != null ? exists(Path.Combine(fsrAt, FsrLoader))
-                     : holds(FsrLoader, new string[] { larpDir != null ? Path.Combine(larpDir, "fsr") : null, larpDir, gameDir });
-            bool dlss = rtx && (holds(DlssModel, new string[] { larpDir }) || (dlssAt != null ? exists(Path.Combine(dlssAt, DlssModel))
-                     : holds(DlssModel, new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })));
-            string asked;
-            if (!sw.TryGetValue("LARP_UPSCALER", out asked)) asked = "";
-            asked = asked.Trim().ToLowerInvariant();
-            string noFsr = fsrAt != null ? "no " + FsrLoader + " in the folder LARP_FSR_PATH names (" + fsrAt + ")"
-                         : "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
-            string noDlss = rtx ? "no DLSS model (" + DlssModel + ") was found" : "DLSS needs an NVIDIA RTX card";
-            if (asked == "off") return "the Extra switches turn the upscaler off (LARP_UPSCALER=off)";
-            if (asked == "dlss") return dlss ? null : "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and " + noDlss;
-            if (asked == "fsr") return fsr ? null : "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and " + noFsr;
-            return fsr || dlss ? null : noFsr;
+            fsrAt = named("LARP_FSR_PATH");
+            string dlssAt = named("LARP_DLSS_PATH");
+            fsr = fsrAt != null ? exists(Path.Combine(fsrAt, FsrLoader))
+                : holds(FsrLoader, new string[] { larpDir != null ? Path.Combine(larpDir, "fsr") : null, larpDir, gameDir });
+            dlss = rtx && (holds(DlssModel, new string[] { larpDir }) || (dlssAt != null ? exists(Path.Combine(dlssAt, DlssModel))
+                 : holds(DlssModel, new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })));
+            return sw;
         }
 
         // An NVIDIA RTX card (DLSS runs on RTX cards only): the PC check's first card, by its vendor and name.
@@ -413,6 +436,25 @@ namespace LarpSlop
             return rate;
         }
 
+        // The most larp's store of what the game streams keeps in <cache>\dstorage (crates\larp-hle\src\modules\dstorage\
+        // store.rs: it stops taking entries there, 256 GB by default; it never shrinks, Clear does). Settings, Caches
+        // picks one of these; 256 is passed as no switch.
+        public const string DstorageGb = "LARP_DSTORAGE_CACHE_GB";
+        public static readonly string[] DstorageCaps = { "32", "64", "128", "256" };
+        public const string DstorageDefault = "256";
+        public static string Dstorage(Store store)
+        {
+            string v = store.Text("dstorage_gb", DstorageDefault);
+            return Array.IndexOf(DstorageCaps, v) >= 0 ? v : DstorageDefault;
+        }
+        // The limit the Extra switches set, which wins over Settings' (the last one passed on), or null.
+        public static string ExtraDstorage(string extra)
+        {
+            string gb = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == DstorageGb) gb = p.Value;
+            return gb;
+        }
+
         // The threads larp makes pipelines on (crates\larp-gpu\src\pipeline\make.rs, worker_count). With no switch
         // larp takes three quarters of the processor threads, 2 to 24, whatever the PC's memory (as every LARPSLOP
         // up to 0.3.3; 0.3.4 capped them by the memory, which made a 16 GB PC three times as slow). Settings, Caches
@@ -422,6 +464,36 @@ namespace LarpSlop
         //           24, 12 up to 32, 16 up to 64, 24 above), each driver compile holding about 0.5 GB while it runs
         // A LARP_PIPELINE_WORKERS line in the Extra switches wins over all three (larp reads the count first).
         public const string Workers = "LARP_PIPELINE_WORKERS", MemoryCap = "LARP_PIPELINE_MEMORY_CAP";
+        public const string Dred = "LARP_D3D12_DRED";
+
+        // The pipeline larp leaves out on an RX 7000 or RX 9000 card by default (catalog.rs, SKIP_PIPELINES).
+        public const string CrashSkip = "06a8af4c912176a2";
+        // The phone and TV sound effect's loudness Settings, Advanced offers besides larp's own 1 (catalog.rs, DSP_GAIN).
+        public static readonly string[] DspGains = { "0.5", "0.75", "1.5" };
+
+        // Settings, Advanced's "Add a switch": lines the Extra switches box is given, with what each does in a few words
+        // (each a switch catalog.rs lists: Catalog.SelfTest checks).
+        public static readonly string[][] Insertable = {
+            new string[] { "LARP_PIPELINE_WORKERS=2", "Fewer threads compile the pipelines: slower, far less memory" },
+            new string[] { "LARP_PIPELINE_LET_GO_S=60", "Stop holding the game for a pipeline the driver takes over a minute on" },
+            new string[] { "LARP_UPSCALER_SCALE=0.75", "The upscaler draws at three quarters of the size" },
+            new string[] { "LARP_SKIP_BINK=1", "The logos and intro movies are skipped" },
+            new string[] { "LARP_BORDERLESS_EXACT=1", "The borderless window is the screen’s whole height" },
+            new string[] { "LARP_REFLEX=boost", "NVIDIA Reflex with boost (NVIDIA cards)" },
+            new string[] { "LARP_CARD_TIMES=1", "The log says the card’s time per frame, for a performance report" },
+        };
+
+        // An AMD card's generation by its PCI device id, as larp's table has it (crates\larp-gpu\src\amdgen.rs):
+        // "rdna1" (RX 5000), "rdna2" (RX 6000), "rdna3" (RX 7000), "rdna4" (RX 9000), or null (not AMD, or not known).
+        public static string AmdGen(uint vendor, uint device)
+        {
+            if (vendor != 0x1002) return null;
+            if (device >= 0x7310 && device <= 0x737f) return "rdna1";
+            if (device >= 0x73a0 && device <= 0x73ff || device >= 0x7420 && device <= 0x743f) return "rdna2";
+            if (device >= 0x7440 && device <= 0x749f) return "rdna3";
+            if (device >= 0x7500 && device <= 0x75ff) return "rdna4";
+            return null;
+        }
         public const string CompileAuto = "auto", CompileMax = "max", CompileMemory = "memory";
 
         // What Settings picked: CompileMax, CompileMemory, or CompileAuto (none picked, or anything else in the store).
@@ -452,11 +524,30 @@ namespace LarpSlop
         //   keep_game_taa  the game's own TAA stays on while FSR or DLSS upscales; off, larp turns it off then, unless
         //                  the settings file sets taa itself (crates\larp-hle\src\settings.rs, effective_block_value)
         // A line for one of them in the Extra switches wins, as for every switch.
+        public const string Borderless = "LARP_BORDERLESS";
+
         public static readonly string[][] Toggles = {
             new string[] { "skip_intro", "LARP_SKIP_INTRO" },
             new string[] { "stretch", "LARP_STRETCH" },
             new string[] { "keep_game_taa", "LARP_KEEP_GAME_TAA" },
+            // (a swap chain without tearing and a composed borderless window: for displays that lose the signal at Alt+Enter)
+            new string[] { "no_tearing", "LARP_NO_TEARING" },
         };
+
+        // The Extra switches that win over a picture setting of the game's settings file for their run (crates\larp-game\
+        // src\settings.rs, each setting's env), as the file's key -> the switch's value (the last line of it passed on).
+        public static readonly string[][] PictureSwitches = {
+            new string[] { "upscaler", "LARP_UPSCALER" }, new string[] { "upscaler_mode", "LARP_UPSCALER_SCALE" },
+            new string[] { "upscaler_sharpening", "LARP_SHARPENING" }, new string[] { "frame_generation", "LARP_FRAME_GENERATION" },
+            new string[] { "frame_generator", "LARP_FRAME_GENERATOR" }, new string[] { "texture_detail", "LARP_TEXTURE_DETAIL" },
+        };
+        public static Dictionary<string, object> ExtraPicture(string extra)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null))
+                foreach (string[] w in PictureSwitches) if (w[1] == p.Key) d[w[0]] = p.Key + "=" + p.Value;
+            return d;
+        }
 
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
@@ -467,12 +558,33 @@ namespace LarpSlop
 
         // What the Extra switches box says under it: the lines not passed on, and the switches that change the shader
         // cache (CacheKeyNote's verb, "changes", is "change" after more than one).
-        public static string Note(string extra)
+        public static string Note(string extra) { return Note(extra, null); }
+
+        // `gen`: the card's AMD generation (AmdGen), for the switches larp sets by the card. Besides the lines not
+        // passed on and the cache's: the switches this larp.exe does not read (Catalog: no effect), those read as on
+        // whenever set given an off value, values in quotes (passed on with them), and on an RX 7000 or RX 9000 a
+        // LARP_SKIP_PIPELINES without the pipeline larp leaves out on those cards by default.
+        public static string Note(string extra, string gen)
         {
             List<string> refused = new List<string>(), warned = new List<string>();
-            Further(extra, refused, warned);
-            List<string> say = new List<string>();
+            List<KeyValuePair<string, string>> passed = Further(extra, refused, warned);
+            List<string> say = new List<string>(), unknown = new List<string>(), setOff = new List<string>(), quoted = new List<string>();
+            string skip = null;
+            foreach (KeyValuePair<string, string> p in passed)
+            {
+                if (Catalog.Find(p.Key) == null) { if (!unknown.Contains(p.Key)) unknown.Add(p.Key); }
+                else if (Catalog.SetOnly(p.Key) && Catalog.SaysOff(p.Value)) { if (!setOff.Contains(p.Key)) setOff.Add(p.Key); }
+                string v = p.Value.Trim();
+                if (v.Length >= 2 && (v[0] == '"' || v[0] == '\'') && v[v.Length - 1] == v[0] && !quoted.Contains(p.Key)) quoted.Add(p.Key);
+                if (p.Key == "LARP_SKIP_PIPELINES") skip = v;
+            }
             if (refused.Count > 0) say.Add("Not passed on: " + string.Join("; ", refused.ToArray()) + ".");
+            if (unknown.Count > 0) say.Add("This larp.exe doesn’t read " + string.Join(", ", unknown.ToArray()) + ": no effect.");
+            foreach (string n in setOff) say.Add(n + " is on whenever it is set, =0 too: take the line out to turn it off.");
+            if (quoted.Count > 0) say.Add(string.Join(", ", quoted.ToArray()) + ": the quotes are passed on as part of the value; write it without them.");
+            if (skip != null && (gen == "rdna3" || gen == "rdna4") && skip.IndexOf(CrashSkip, StringComparison.OrdinalIgnoreCase) < 0)
+                say.Add("LARP_SKIP_PIPELINES replaces larp’s own list for this card, " + CrashSkip + ": the pipeline AMD’s driver hangs or crashes on in a zoom-in in " +
+                        "story missions is drawn again. Add it to the list unless you are testing it.");
             if (warned.Count > 0)
                 say.Add(string.Join(", ", warned.ToArray()) + " " + (warned.Count == 1 ? CacheKeyNote : "change" + CacheKeyNote.Substring("changes".Length)) + ".");
             return string.Join(" ", say.ToArray());
@@ -480,7 +592,11 @@ namespace LarpSlop
 
         // The run's switches: the launcher's own, then the Extra switches. `refused`: Extra lines not passed on, and
         // why; `warned`: the switches passed on that change the shader cache (CacheKey).
-        public static Dictionary<string, string> ForRun(Store store, Dictionary<string, bool> knows, string cacheDir, List<string> refused, List<string> warned)
+        // `dred`: this one run with the crash data on (the stage's "Play with crash data"), as Settings' Crash data does for
+        // every run: LARP_D3D12_DRED=1 (larp reads it as on whenever it is set, crates\larp-gpu\src\host.rs; it leaves
+        // the shader cache as it is).
+        public static Dictionary<string, string> ForRun(Store store, Dictionary<string, bool> knows, string cacheDir, List<string> refused, List<string> warned,
+                                                        bool dred = false)
         {
             Dictionary<string, string> e = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             e["LARP_LOG"] = "info";
@@ -498,6 +614,19 @@ namespace LarpSlop
             string size = store.Text("resolution", "");
             if (Array.IndexOf(Resolutions, size) >= 0) e["LARP_RESOLUTION"] = size;
             foreach (string[] t in Toggles) if (store.Flag(t[0], false)) e[t[1]] = "1";
+            // Settings, Display, Borderless full screen (on unless turned off): the game's window starts borderless over
+            // its monitor (crates\larp-gpu\src\host.rs); Alt+Enter still switches it
+            if (store.Flag("borderless", true)) e[Borderless] = "1";
+            if (dred || store.Flag("dred", false)) e[Dred] = "1";
+            string ds = Dstorage(store);
+            if (ds != DstorageDefault) e[DstorageGb] = ds;
+            // Settings, Advanced, Troubleshooting (catalog.rs): the audio heap held in memory, the phone and TV sound
+            // effect left silent or its loudness, Windows' own Direct3D 12 in place of the one beside larp.exe
+            if (store.Flag("audio_lock", false)) e["LARP_AUDIO_LOCK"] = "1";
+            if (store.Flag("dsp_convolve_off", false)) e["LARP_DSP_CONVOLVE"] = "0";
+            string gain = store.Text("dsp_gain", "");
+            if (Array.IndexOf(DspGains, gain) >= 0) e["LARP_DSP_GAIN"] = gain;
+            if (store.Flag("agility_system", false)) e["LARP_AGILITY"] = "system";
             foreach (KeyValuePair<string, string> p in Further(store.Text("extra", ""), refused, warned)) e[p.Key] = p.Value;
             return e;
         }
@@ -518,6 +647,9 @@ namespace LarpSlop
                 int eq = line.IndexOf('=');
                 string name = eq > 0 ? line.Substring(0, eq).Trim().ToUpperInvariant() : line.ToUpperInvariant();
                 string value = eq > 0 ? line.Substring(eq + 1).Trim() : "";
+                // (PowerShell's form, as a bug report or a guide may give it: $env:LARP_X = '1')
+                Match ps = Regex.Match(line, @"^\$env:(LARP_[A-Za-z0-9_]+)\s*=\s*(['""]?)(.*?)\2\s*;?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                if (ps.Success) { Add(refused, line + ": PowerShell’s form; write " + ps.Groups[1].Value.ToUpperInvariant() + "=" + ps.Groups[3].Value + " here"); continue; }
                 if (eq <= 0 || !Regex.IsMatch(name, "^LARP_[A-Z0-9_]+$")) { Add(refused, line + ": not a NAME=value line for a LARP_ switch"); continue; }
                 if (name == "LARP_DATA_DIR" || name == "LARP_CACHE_DIR" || name == "LARP_GAME_DIR" || name == "LARP_PLAIN_SAVES" ||
                     name == "LARP_LOG" || name == "LARP_PIPELINE_PROGRESS") { Add(refused, name + ": set by the launcher"); continue; }
@@ -621,6 +753,51 @@ namespace LarpSlop
             check("toggles: one off, the Extra switches win", Get(run, "LARP_SKIP_INTRO") == "0" && !run.ContainsKey("LARP_STRETCH") &&
                   Get(run, "LARP_KEEP_GAME_TAA") == "1", Json.Write(run));
             s.Set("skip_intro", false);
+            run = ForRun(s, knows, null, null, null);
+            check("troubleshooting: none by default", !run.ContainsKey("LARP_AUDIO_LOCK") && !run.ContainsKey("LARP_DSP_CONVOLVE") && !run.ContainsKey("LARP_DSP_GAIN") &&
+                  !run.ContainsKey("LARP_AGILITY"), Json.Write(run));
+            s.Set("audio_lock", true); s.Set("dsp_convolve_off", true); s.Set("dsp_gain", "0.75"); s.Set("agility_system", true);
+            run = ForRun(s, knows, null, null, null);
+            check("troubleshooting: on", Get(run, "LARP_AUDIO_LOCK") == "1" && Get(run, "LARP_DSP_CONVOLVE") == "0" && Get(run, "LARP_DSP_GAIN") == "0.75" &&
+                  Get(run, "LARP_AGILITY") == "system", Json.Write(run));
+            s.Set("extra", "LARP_AUDIO_LOCK=0\nLARP_DSP_GAIN=2");
+            run = ForRun(s, knows, null, null, null);
+            check("troubleshooting: the Extra switches win", Get(run, "LARP_AUDIO_LOCK") == "0" && Get(run, "LARP_DSP_GAIN") == "2", Json.Write(run));
+            s.Set("extra", null); s.Set("audio_lock", null); s.Set("dsp_convolve_off", null); s.Set("dsp_gain", "3"); s.Set("agility_system", null);
+            check("troubleshooting: a loudness not offered", !ForRun(s, knows, null, null, null).ContainsKey("LARP_DSP_GAIN"), null);
+            s.Set("dsp_gain", null);
+            check("stream cache: none by default", !ForRun(s, knows, null, null, null).ContainsKey(DstorageGb), null);
+            s.Set("dstorage_gb", "64");
+            check("stream cache: picked", Get(ForRun(s, knows, null, null, null), DstorageGb) == "64", null);
+            s.Set("dstorage_gb", "500");
+            check("stream cache: not one of the choices", !ForRun(s, knows, null, null, null).ContainsKey(DstorageGb) && Dstorage(s) == "256", null);
+            s.Set("dstorage_gb", null);
+            check("stream cache: the Extra switches'", ExtraDstorage("LARP_DSTORAGE_CACHE_GB=16\nLARP_FRAME_RATE=30") == "16" && ExtraDstorage("") == null, null);
+            check("crash data: off", !ForRun(s, knows, null, null, null).ContainsKey(Dred), null);
+            // Borderless full screen: on unless turned off, and larp reads it (catalog.rs)
+            check("borderless: on by default", Get(ForRun(s, knows, null, null, null), Borderless) == "1" && Catalog.Find(Borderless) != null, null);
+            s.Set("borderless", false);
+            check("borderless: off", !ForRun(s, knows, null, null, null).ContainsKey(Borderless), null);
+            s.Set("borderless", null);
+            // the Extra switches' notes (Catalog)
+            note = Note("$env:LARP_HDR = '1'");
+            check("note: PowerShell's form", note == "Not passed on: $env:LARP_HDR = '1': PowerShell’s form; write LARP_HDR=1 here.", note);
+            note = Note("LARP_RELAY=2\nLARP_HDR=1");
+            check("note: not read", note == "This larp.exe doesn’t read LARP_RELAY, LARP_HDR: no effect.", note);
+            note = Note("LARP_D3D12_DRED=0");
+            check("note: on whenever set", note == "LARP_D3D12_DRED is on whenever it is set, =0 too: take the line out to turn it off.", note);
+            note = Note("LARP_FRAME_RATE=\"40\"");
+            check("note: quoted", note.Contains("Not passed on: LARP_FRAME_RATE") || note.Contains("the quotes are passed on"), note);
+            note = Note("LARP_SKIP_PIPELINES=none", "rdna4");
+            check("note: the crash skip replaced, RX 9000", note.StartsWith("LARP_SKIP_PIPELINES replaces larp’s own list for this card, 06a8af4c912176a2", StringComparison.Ordinal), note);
+            check("note: the crash skip kept, or another card", Note("LARP_SKIP_PIPELINES=06a8af4c912176a2,0123456789abcdef", "rdna3") == "" &&
+                  Note("LARP_SKIP_PIPELINES=none", "rdna2") == "" && Note("LARP_SKIP_PIPELINES=none", null) == "", null);
+            check("AMD generations", AmdGen(0x1002, 0x73ff) == "rdna2" && AmdGen(0x1002, 0x743f) == "rdna2" && AmdGen(0x1002, 0x731f) == "rdna1" &&
+                  AmdGen(0x1002, 0x744c) == "rdna3" && AmdGen(0x1002, 0x7550) == "rdna4" && AmdGen(0x10de, 0x7550) == null && AmdGen(0x1002, 0x1638) == null, null);
+            check("crash data: this run", Get(ForRun(s, knows, null, null, null, true), Dred) == "1", null);
+            s.Set("dred", true);
+            check("crash data: every run", Get(ForRun(s, knows, null, null, null), Dred) == "1", null);
+            s.Set("dred", false);
             s.Set("keep_game_taa", false);
 
             // the frame-rate cap: Settings' pick (one of the title's), the Extra switches' over it
@@ -785,7 +962,22 @@ namespace LarpSlop
     // make.rs, progress), the end of a batch, the title getting its input, and a relaunch (lifecycle.rs).
     static class EngineLines
     {
-        public enum Kind { None, Count, BatchDone, Input, NotHeld, Relaunch }
+        public enum Kind { None, Count, BatchDone, Input, NotHeld, Relaunch, Slow, LetGo }
+
+        // A pipeline the driver takes long to make (crates\larp-gpu\src\pipeline\make.rs, said once it has taken a
+        // while), and one larp stops holding the title for (LARP_PIPELINE_LET_GO_S): its draws are dropped until it is made.
+        const string SlowText = "pipeline: still being made", LetGoText = "pipeline: let go (LARP_PIPELINE_LET_GO_S)";
+
+        // Pipelines a second for the bar's time left: over the last samples (`recentSpan` s, `recentMade` made), and from
+        // 15 s into the batch 60 % of that and 40 % of the batch's own (`batchSpan` s, `batchMade`), so one slow shader
+        // does not throw the time left about. Null under 5 s of samples.
+        public static double? Rate(double recentSpan, long recentMade, double batchSpan, long batchMade)
+        {
+            if (recentSpan < 5) return null;
+            double r = recentMade / recentSpan;
+            if (batchSpan >= 15 && batchMade > 0) r = 0.6 * r + 0.4 * (batchMade / batchSpan);
+            return Math.Round(Math.Max(0, r), 1);
+        }
 
         // "pipelines: 41200 of 58003 made" (+ ", the title held at its menu" while it is); "pipelines: 58003 of 58003
         // made, the batch is done"
@@ -803,6 +995,8 @@ namespace LarpSlop
             held = false;
             if (string.IsNullOrEmpty(line)) return Kind.None;
             string s = line.IndexOf('\x1B') >= 0 ? SessionStats.Plain(line) : line;
+            if (s.IndexOf(SlowText, StringComparison.Ordinal) >= 0) return Kind.Slow;
+            if (s.IndexOf(LetGoText, StringComparison.Ordinal) >= 0) return Kind.LetGo;
             int at = s.IndexOf("pipelines: ", StringComparison.Ordinal);
             if (at >= 0)
             {
@@ -847,6 +1041,8 @@ namespace LarpSlop
                 new object[] { "2026-12-05T14:31:40.6Z  INFO larp_gpu::pipeline::make: pipelines: the title's render phases are built, it was held until every queued pipeline was made queued_at_its_start=23512 ms=88000", Kind.None, -1L, -1L, false },
                 new object[] { "2026-12-05T15:00:00.5Z  WARN larp_hle::modules::lifecycle: relaunch: failed, the title just ends e=access denied", Kind.None, -1L, -1L, false },
                 new object[] { "pipelines: 5 of 9 made in a sentence of other words", Kind.None, -1L, -1L, false },
+                new object[] { "2026-12-07T14:10:05.1Z  WARN larp_gpu::pipeline::make: pipeline: still being made (a driver's compile that may not end) s=62.0 compute=false key=0123abcd shaders=vs_1,ps_2 still_queued=3", Kind.Slow, -1L, -1L, false },
+                new object[] { "2026-12-07T14:12:05.1Z  WARN larp_gpu::pipeline::make: pipeline: let go (LARP_PIPELINE_LET_GO_S): the title is not held for it, and its draws or dispatches are dropped while it is not made (LARP_SKIP_PIPELINES with one of its shaders' hashes leaves it out) s=180.0 compute=true key=0123abcd shaders=cs_9", Kind.LetGo, -1L, -1L, false },
             };
             int passed = 0;
             foreach (object[] c in cases)
@@ -858,7 +1054,10 @@ namespace LarpSlop
             }
             int pid = RelaunchPid((string)cases[6][0]), none = RelaunchPid((string)cases[10][0]) + RelaunchPid((string)cases[0][0]) + RelaunchPid(null);
             if (pid == 4242 && none == 0) passed++; else failures.Add("relaunch pid: " + pid + ", from lines without one " + none);
-            total = cases.Length + 1;
+            // the rate: none under 5 s; the last samples' alone at first; steadied by the batch's own after 15 s
+            double? r0 = Rate(4, 100, 4, 100), r1 = Rate(10, 100, 10, 100), r2 = Rate(30, 30, 300, 6000);
+            if (r0 == null && r1 == 10 && r2 == 8.6) passed++; else failures.Add("compile rate: " + r0 + ", " + r1 + ", " + r2);
+            total = cases.Length + 2;
             return passed;
         }
     }

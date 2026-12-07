@@ -120,12 +120,16 @@ namespace LarpSlop
         bool savesHere;                          // the data folder holds saves (so none is placed at the next Play)
         SaveScan importScan;                     // the last look for saves to import: what the page may ask for, by name
         bool importing;                          // a look for saves or an import is on (Play waits)
+        int saveCount = -1, backupCount;         // the player's saves (-1: not counted yet) and the backups with saves in them
+        DateTime saveLatest;                     // the newest save's time (UTC; MinValue: none)
+        bool backingUp;                          // a backup .zip is being written
         List<DateTime> remade = new List<DateTime>();   // when the page's view was made again (a dead controller)
         WebView web;
 
         // what is going on
         Run gameRun;
         bool quitAfterGame;                      // the window was closed while the game ran: hidden, quits when it ends
+        NotifyIcon tray;                         // while the window is hidden so: a click brings it back (made the first time)
         Dictionary<string, object> busy;
         Dictionary<string, object> lastSession;
         string lastLog;
@@ -202,7 +206,7 @@ namespace LarpSlop
                 }
                 else if (selftest == null) LauncherLog.Write("larp.exe: not beside the launcher, nor in ..\\release");
                 List<object> list = Sessions.List(null);
-                Ui(delegate { sessions = list; bundledSave = bundled; earlierSaves = earlier; savesHere = here; pipelinesKept = kept; Push(); });
+                Ui(delegate { sessions = list; bundledSave = bundled; earlierSaves = earlier; savesHere = here; pipelinesKept = kept; Push(); CountSaves(); });
             });
         }
 
@@ -312,9 +316,7 @@ namespace LarpSlop
                 }
                 if (m.Msg == Program.ShowMe && selftest == null)
                 {
-                    if (!Visible) { quitAfterGame = false; Show(); LauncherLog.Write("the window is back (it was closed while the game ran)"); }
-                    if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                    Activate();
+                    ComeBack();
                     return;
                 }
             }
@@ -347,11 +349,54 @@ namespace LarpSlop
                 e.Cancel = true;
                 quitAfterGame = true;
                 Hide();
-                LauncherLog.Write("the window was closed while the game runs: hidden until the game ends");
+                TrayShow();
+                LauncherLog.Write("the window was closed while the game runs: hidden until the game ends (an icon in the notification area brings it back)");
                 return;
             }
+            TrayGone();
             if (web != null) web.Close();
             base.OnFormClosing(e);
+        }
+
+        // ---------------------------------------------------------------- the notification area's icon
+
+        public const string TrayText = "LARPSLOP: the game is running (click to show)";     // (Windows takes 63 characters at most)
+
+        // The window closed while the game runs: an icon in the notification area, its click (or Show) brings the window
+        // back, its Stop the game asks first, in the window, as the page's Stop does.
+        void TrayShow()
+        {
+            if (tray == null)
+            {
+                tray = new NotifyIcon();
+                tray.Icon = Icon ?? SystemIcons.Application;
+                tray.Text = TrayText;
+                ContextMenuStrip menu = new ContextMenuStrip();
+                menu.Items.Add("Show LARPSLOP", null, delegate { ComeBack(); });
+                menu.Items.Add("Stop the game…", null, delegate { ComeBack(); PostPage("ask", "what", "stopGame"); });
+                tray.ContextMenuStrip = menu;
+                tray.MouseClick += delegate (object o, MouseEventArgs a) { if (a.Button == MouseButtons.Left) ComeBack(); };
+            }
+            tray.Visible = true;
+        }
+
+        // The icon taken away for good (the launcher quits).
+        void TrayGone()
+        {
+            if (tray == null) return;
+            tray.Visible = false;
+            if (tray.ContextMenuStrip != null) tray.ContextMenuStrip.Dispose();
+            tray.Dispose();
+            tray = null;
+        }
+
+        // The window back: from the icon, or from a second start of the launcher (ShowMe).
+        void ComeBack()
+        {
+            if (tray != null) tray.Visible = false;
+            if (!Visible) { quitAfterGame = false; Show(); LauncherLog.Write("the window is back (it was closed while the game ran)"); }
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
         }
 
         void RestoreBounds_()
@@ -416,6 +461,7 @@ namespace LarpSlop
             long free = Places.FreeBytes(CacheDir());
             paths["cacheFree"] = free < 0 ? null : (object)free;
             paths["cacheCustom"] = store.Text("cache_dir", "").Length > 0;
+            paths["cacheDrive"] = Places.DriveOf(CacheDir());          // ("C:": the shown path may start %LOCALAPPDATA%)
             s["paths"] = paths;
             // the caches: sizes once measured (Settings), whether pipelines are kept from an earlier start
             Dictionary<string, object> c = new Dictionary<string, object>();
@@ -431,6 +477,10 @@ namespace LarpSlop
             save["here"] = savesHere;
             save["dir"] = Places.Short(Places.Saves);
             save["importing"] = importing;
+            save["count"] = saveCount;
+            save["latest"] = saveLatest != DateTime.MinValue ? Utc(saveLatest) : null;
+            save["backups"] = backupCount;
+            save["backingUp"] = backingUp;
             s["save"] = save;
             s["lastSession"] = lastSession;
             s["busy"] = busy;
@@ -449,6 +499,22 @@ namespace LarpSlop
             set["skipIntro"] = store.Flag("skip_intro", false);
             set["stretch"] = store.Flag("stretch", false);
             set["keepGameTaa"] = store.Flag("keep_game_taa", false);
+            set["dred"] = store.Flag("dred", false);
+            set["noTearing"] = store.Flag("no_tearing", false);
+            set["borderless"] = store.Flag("borderless", true);
+            set["minimizeOnPlay"] = store.Flag("minimize_on_play", true);
+            set["audioLock"] = store.Flag("audio_lock", false);
+            set["dspConvolveOff"] = store.Flag("dsp_convolve_off", false);
+            set["dspGain"] = store.Text("dsp_gain", "1");
+            set["agilitySystem"] = store.Flag("agility_system", false);
+            List<object> ins = new List<object>();
+            foreach (string[] i in Switches.Insertable) ins.Add(new Dictionary<string, object> { { "line", i[0] }, { "say", i[1] } });
+            set["insertable"] = ins;
+            set["cardGen"] = CardGen();                                                                 // (Settings, Advanced: what larp sets for it)
+            set["dstorageGb"] = Switches.Dstorage(store);
+            set["dstorageGbExtra"] = Switches.ExtraDstorage(store.Text("extra", "")) ?? "";        // (it wins over dstorageGb)
+            set["upscalers"] = UpscalersFound();                                                       // ({fsr, dlss})
+            set["pictureExtra"] = Switches.ExtraPicture(store.Text("extra", ""));                     // (they win over the file's)
             set["extra"] = store.Text("extra", "");
             set["lastTab"] = store.Text("last_tab", "play");
             s["settings"] = set;
@@ -457,7 +523,7 @@ namespace LarpSlop
             s["shortcut"] = sc;
             s["compat"] = PcState();
             s["controls"] = ControlsState();
-            s["extraNote"] = Switches.Note(store.Text("extra", ""));
+            s["extraNote"] = Switches.Note(store.Text("extra", ""), CardGen());
             s["setupError"] = setupError ?? "";
             s["release"] = release != null;
             s["missing"] = missing;
@@ -516,7 +582,9 @@ namespace LarpSlop
                         Push();
                         break;
                     case "checkPc": PcProbe(); break;
-                    case "play": Play(); break;
+                    case "play": Play(false); break;
+                    // (the stage after a crash: the same run once more with the crash data on)
+                    case "playDred": Play(true); break;
                     case "stopGame": if (gameRun != null) gameRun.Stop(); break;
                     case "sizes": MeasureCaches(); break;
                     // Settings, Controls shown: the game's settings file read again (it may have been changed by hand)
@@ -525,6 +593,7 @@ namespace LarpSlop
                     // dialog's yes and from nowhere else).
                     case "clearPipelines": ClearCache("pipelines", Str(m, "confirmed") == "True"); break;
                     case "clearShaders": ClearCache("shaders", Str(m, "confirmed") == "True"); break;
+                    case "clearDstorage": ClearCache("dstorage", Str(m, "confirmed") == "True"); break;
                     case "set": Set(Str(m, "key"), m.ContainsKey("value") ? m["value"] : null); break;
                     case "open": Open(Str(m, "what")); break;
                     case "shortcut":
@@ -538,6 +607,7 @@ namespace LarpSlop
                         if (text.Length > 0) Clipboard.SetDataObject(text, true, 5, 100);
                         break;
                     case "export": ExportLog(Str(m, "id"), Str(m, "hide") != "False"); break;
+                    case "copySummary": CopySummary(Str(m, "id")); break;
                     case "updateCheck": updater.Check(true); break;
                     // (from its dialog's yes)
                     case "updateApply": UpdateNow(); break;
@@ -545,6 +615,10 @@ namespace LarpSlop
                     case "importSaves": ImportPick(Str(m, "from")); break;
                     case "importSavesGo": ImportGo(Str(m, "token"), Names(m.ContainsKey("names") ? m["names"] : null)); break;
                     case "importCancel": ImportDrop(); break;
+                    // the save manager: the player's saves and the backups, a .zip of the saves, a backup brought back in
+                    case "savesList": SavesList(); break;
+                    case "backupSaves": BackupSaves(); break;
+                    case "restoreBackup": RestoreBackup(Str(m, "id")); break;
                 }
             }
             catch (Exception e)
@@ -571,6 +645,8 @@ namespace LarpSlop
             int t8, p8 = Updates.SelfTest(failures, out t8); add(p8, t8);      // versions, the releases page, signatures, a folder updated
             int t9, p9 = SaveImport.SelfTest(failures, out t9); add(p9, t9);   // saves found, brought in, a failure put back
             int t10, p10 = GameControls.SelfTest(failures, out t10); add(p10, t10); // the keys' tables, larp's ini edit, key lists
+            int t11, p11 = Export.SelfTest(failures, out t11); add(p11, t11);  // a made-up session's summary
+            int t12, p12 = Catalog.SelfTest(failures, out t12); add(p12, t12); // larp's switches, read from catalog.rs
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 600 };
             t.Tick += delegate
             {
@@ -619,6 +695,20 @@ namespace LarpSlop
             must("Close() twice", delegate { none.Close(); none.Close(); });
             total += 1;
             must("our error dialog", delegate { using (ErrorBox b = new ErrorBox(new InvalidOperationException("self-test"), false)) { } });
+            // the notification area's icon made and let go (never shown here), its text within Windows' 63 characters
+            total += 1;
+            must("the notification area's icon", delegate
+            {
+                if (TrayText.Length > 63) throw new Exception("its text has " + TrayText.Length + " characters");
+                using (NotifyIcon t = new NotifyIcon())
+                {
+                    t.Icon = SystemIcons.Application;
+                    t.Text = TrayText;
+                    t.ContextMenuStrip = new ContextMenuStrip();
+                    t.ContextMenuStrip.Items.Add("Show LARPSLOP");
+                    t.ContextMenuStrip.Dispose();
+                }
+            });
             return passed;
         }
 
@@ -631,6 +721,23 @@ namespace LarpSlop
                 case "skipIntro": store.Set("skip_intro", value is bool && (bool)value); break;
                 case "stretch": store.Set("stretch", value is bool && (bool)value); break;
                 case "keepGameTaa": store.Set("keep_game_taa", value is bool && (bool)value); break;
+                case "dred": store.Set("dred", value is bool && (bool)value); break;
+                case "noTearing": store.Set("no_tearing", value is bool && (bool)value); break;
+                case "borderless": store.Set("borderless", value is bool && (bool)value); break;
+                case "minimizeOnPlay": store.Set("minimize_on_play", value is bool && (bool)value); break;
+                // Settings, Advanced, Troubleshooting (Switches.ForRun)
+                case "audioLock": store.Set("audio_lock", value is bool && (bool)value); break;
+                case "dspConvolveOff": store.Set("dsp_convolve_off", value is bool && (bool)value); break;
+                case "agilitySystem": store.Set("agility_system", value is bool && (bool)value); break;
+                case "dspGain":
+                    string g = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    store.Set("dsp_gain", Array.IndexOf(Switches.DspGains, g) >= 0 ? g : null);
+                    break;
+                case "dstorageGb":
+                    // (one of the limits; the default one, or anything else, is kept as none picked)
+                    string gb = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    store.Set("dstorage_gb", Array.IndexOf(Switches.DstorageCaps, gb) >= 0 && gb != Switches.DstorageDefault ? gb : null);
+                    break;
                 case "resolution":
                     // (one of the sizes larp takes; anything else is the title's own)
                     string size = Convert.ToString(value, CultureInfo.InvariantCulture);
@@ -738,7 +845,7 @@ namespace LarpSlop
             // empty folder, keeps the first Play from placing the earlier launcher's saves)
             if (what == "saves") { OpenFolder(Deepest(SaveImport.Root, Places.Saves, Places.Data, Places.Home)); return; }
             if (what == "backups") { OpenFolder(Deepest(lastBackup, SaveImport.Backups, Places.Home)); return; }
-            string path = what == "cache" ? CacheDir() : what == "logs" ? Places.Logs : what == "export" ? lastExport : lastLog;
+            string path = what == "cache" ? CacheDir() : what == "logs" ? Places.Logs : what == "export" ? lastExport : what == "saveZip" ? lastSaveZip : lastLog;
             if (string.IsNullOrEmpty(path)) return;
             try
             {
@@ -815,6 +922,27 @@ namespace LarpSlop
             bool rtx = f != null && f.Gpu != null && Switches.Rtx(f.Gpu.Vendor, f.Gpu.Name);
             return Switches.SeriesSBlocked(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists,
                                            release != null ? release.Root : null, game != null ? game.Dir : null, rtx);
+        }
+
+        // The PC check's card's AMD generation (Switches.AmdGen), or null.
+        string CardGen()
+        {
+            Compat.Facts f = pcFacts;
+            return f != null && f.Gpu != null ? Switches.AmdGen(f.Gpu.Vendor, f.Gpu.Device) : null;
+        }
+
+        // Which upscalers larp finds here (Switches.Upscalers): {fsr, dlss}; DLSS needs the PC check's RTX card.
+        Dictionary<string, object> UpscalersFound()
+        {
+            Compat.Facts f = pcFacts;
+            bool rtx = f != null && f.Gpu != null && Switches.Rtx(f.Gpu.Vendor, f.Gpu.Name), fsr, dlss;
+            string fsrAt;
+            Switches.Upscalers(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists,
+                               release != null ? release.Root : null, game != null ? game.Dir : null, rtx, out fsr, out dlss, out fsrAt);
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["fsr"] = fsr;
+            d["dlss"] = dlss;
+            return d;
         }
 
         // state.compat: {state: "checking" | "done", at, verdict, untested[], rows[], facts{}, reference{}}; while the
@@ -894,6 +1022,9 @@ namespace LarpSlop
             c["movingShadows"] = v.MovingShadows;       // (shown in Settings, Display)
             c["firstPerson"] = v.FirstPerson;           // (shown in Settings, Display)
             c["vehicleCamera"] = v.VehicleCamera;
+            Dictionary<string, object> pic = new Dictionary<string, object>();
+            foreach (KeyValuePair<string, string> p in v.PictureValues) pic[p.Key] = p.Value;
+            c["picture"] = pic;                         // (Settings, Display: each key's value, or "default")
             List<object> actions = new List<object>();
             foreach (GameControls.Act a in GameControls.All)
             {
@@ -975,7 +1106,8 @@ namespace LarpSlop
 
         // Play: larp.exe with the game, straight away. Its first start compiles the game's pipelines at the game's menu;
         // the launcher shows that count until the title gets its input, and then steps aside.
-        void Play()
+        // `dred`: this run with the crash data on (Switches.ForRun).
+        void Play(bool dred)
         {
             if (busy != null) { LauncherLog.Write("Play: refused, " + Str(busy, "stage") + " is on"); return; }
             if (updater.Applying) { LauncherLog.Write("Play: refused, the update is being put in place"); return; }
@@ -992,7 +1124,7 @@ namespace LarpSlop
             // the saves an earlier launcher kept are looked for until a Play has found them all placed (PlaceSaves)
             bool lookEarlier = !store.Flag("saves_looked", false);
             List<string> refused = new List<string>(), warned = new List<string>();
-            Dictionary<string, string> env = Switches.ForRun(store, knows, store.Text("cache_dir", "").Length > 0 ? cache : null, refused, warned);
+            Dictionary<string, string> env = Switches.ForRun(store, knows, store.Text("cache_dir", "").Length > 0 ? cache : null, refused, warned, dred);
             string console = Switches.ConsoleOf(store), seriesSBlocked = SeriesSBlocked();
             if (console == Switches.SeriesS && seriesSBlocked != null)
             {
@@ -1048,7 +1180,7 @@ namespace LarpSlop
             Directory.CreateDirectory(Places.Logs);
             string[] old = Directory.GetFiles(Places.Logs, Sessions.Prefix + "*.log");
             Array.Sort(old, StringComparer.Ordinal);
-            for (int i = 0; i < old.Length - 7; i++) try { File.Delete(old[i]); } catch (IOException) { }
+            for (int i = 0; i < old.Length - (Sessions.Kept - 1); i++) try { File.Delete(old[i]); } catch (IOException) { }
             string id = Sessions.Prefix + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".log";
             string log = Path.Combine(Places.Logs, id);
             List<string> parts = new List<string>();
@@ -1106,6 +1238,7 @@ namespace LarpSlop
                 if (menuMade.HasValue) LauncherLog.Write("the pipelines the game's menu waited on: " + (menuMade.Value ? "all made" : "not all made, the next start compiles the rest"));
                 pipelinesKept = Kept(dir, Partial());
                 savesHere = Places.HasAny(Places.Saves);
+                CountSaves();
                 sizes = null;
                 lastSession = new Dictionary<string, object>();
                 lastSession["ok"] = how == "closed" || how == "stopped";
@@ -1113,13 +1246,14 @@ namespace LarpSlop
                 lastSession["code"] = codeText;
                 lastSession["seconds"] = seconds;
                 lastSession["log"] = id;
+                lastSession["dred"] = env.ContainsKey(Switches.Dred);
                 lastSession["at"] = Now();
                 lastSession["stats"] = figures != null ? figures.ToJson() : null;      // SessionFigures: null under 30 s of play
                 lastSession["cause"] = cause != null ? cause.ToJson() : null;          // SessionCause: {id, line, reason, module}
                 LauncherLog.Write("the game " + how + " after " + Math.Round(seconds) + " s, code " + codeText +
                                   (figures != null ? string.Format(CultureInfo.InvariantCulture, ", {0:0.##} fps over {1} s", figures.FpsAvg, figures.PlaySeconds) : "") +
                                   (cause != null ? ", cause " + cause.Id : "") + "; back to ready, nothing started");
-                if (quitAfterGame) { LauncherLog.Write("the window was closed during the game: the launcher quits"); Close(); return; }
+                if (quitAfterGame) { LauncherLog.Write("the window was closed during the game: the launcher quits"); TrayGone(); Close(); return; }
                 if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                 Activate();
                 Push();
@@ -1130,10 +1264,15 @@ namespace LarpSlop
             });
         }
 
-        // The window out of the way once the title has its input (a player who brings it back keeps it).
+        // The window out of the way once the title has its input (a player who brings it back keeps it), unless Settings,
+        // Game says to leave it (minimize_on_play off).
         void StepAside()
         {
-            Ui(delegate { if (busy != null && Str(busy, "stage") == "running" && WindowState != FormWindowState.Minimized) WindowState = FormWindowState.Minimized; });
+            Ui(delegate
+            {
+                if (!store.Flag("minimize_on_play", true)) return;
+                if (busy != null && Str(busy, "stage") == "running" && WindowState != FormWindowState.Minimized) WindowState = FormWindowState.Minimized;
+            });
         }
 
         // The stage on show while larp.exe runs, from its lines (EngineLines): "starting" until the first count of
@@ -1151,7 +1290,8 @@ namespace LarpSlop
             // the batch the game's menu waits on (the counts before the title gets its input): one was counted, and it
             // was left unfinished
             bool menuCounted, menuUnfinished;
-            long lastMade = -1;
+            long lastMade = -1, firstMade;
+            int slow, letGo;                         // pipelines the driver takes long over, and those let go (EngineLines)
             DateTime began, start = DateTime.UtcNow;
             readonly List<KeyValuePair<DateTime, long>> recent = new List<KeyValuePair<DateTime, long>>();
             System.Threading.Timer fallback;
@@ -1192,18 +1332,29 @@ namespace LarpSlop
                         case EngineLines.Kind.Input: menuCounted = true; menuUnfinished = false; Input(); break;
                         case EngineLines.Kind.NotHeld: Input(); break;
                         case EngineLines.Kind.Relaunch: LauncherLog.Write("larp.exe said it started itself again (process " + made + ")"); break;
+                        case EngineLines.Kind.Slow: case EngineLines.Kind.LetGo:
+                            if (k == EngineLines.Kind.Slow) slow++; else letGo++;
+                            if (d.ContainsKey("compile"))
+                            {
+                                Dictionary<string, object> c = new Dictionary<string, object>((Dictionary<string, object>)d["compile"]);
+                                c["slow"] = slow;
+                                c["letGo"] = letGo;
+                                Put("compile", c);
+                            }
+                            break;
                     }
                 }
             }
 
-            // A count: the batch's own (a smaller count than the last is a new batch), and its rate over the last 12 s.
+            // A count: the batch's own (a smaller count than the last is a new batch), and its rate (EngineLines.Rate: the
+            // last 30 s, steadied by the batch's own).
             void Count(long made, long of, bool held)
             {
                 DateTime now = DateTime.UtcNow;
-                if (lastMade < 0 || made < lastMade) { recent.Clear(); began = now; }
+                if (lastMade < 0 || made < lastMade) { recent.Clear(); began = now; firstMade = made; }
                 lastMade = made;
                 recent.Add(new KeyValuePair<DateTime, long>(now, made));
-                while (recent.Count > 2 && (now - recent[0].Key).TotalSeconds > 12) recent.RemoveAt(0);
+                while (recent.Count > 2 && (now - recent[0].Key).TotalSeconds > 30) recent.RemoveAt(0);
                 double span = (now - recent[0].Key).TotalSeconds;
                 Dictionary<string, object> c = new Dictionary<string, object>();
                 c["made"] = made;
@@ -1212,7 +1363,10 @@ namespace LarpSlop
                 c["began"] = Iso(began);
                 c["at"] = Iso(now);
                 // pipelines a second, once the samples span 5 s
-                c["rate"] = span >= 5 ? (object)Math.Round((made - recent[0].Value) / span, 1) : null;
+                double? rate = EngineLines.Rate(span, made - recent[0].Value, (now - began).TotalSeconds, made - firstMade);
+                c["rate"] = rate.HasValue ? (object)rate.Value : null;
+                c["slow"] = slow;
+                c["letGo"] = letGo;
                 if (input) Put("compile", c);
                 else Put("stage", "compiling", "compile", c);
             }
@@ -1312,6 +1466,38 @@ namespace LarpSlop
             if (web != null && web.Ready) web.Post(Json.Write(m));
         }
 
+        // "Copy summary": a session's few lines for a report or the chat (Export.Summary), always with the player's names
+        // and folders taken out, made off the window's thread and put on the clipboard on it.
+        void CopySummary(string id)
+        {
+            string path = Sessions.PathOf(id);
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            m["type"] = "summaryCopied";
+            if (path == null || id == Sessions.LauncherLogId || !File.Exists(path)) { m["ok"] = false; m["error"] = "That log is gone from the logs folder."; web.Post(Json.Write(m)); return; }
+            GameInfo g = game;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string text = null, error = null;
+                try
+                {
+                    Redact.Who who = Redact.Who.Here(g != null ? g.Dir : null);
+                    text = Export.Summary(path, g != null ? g.Version : "", Export.PcSummary(g), GameControls.FilePath, delegate (string t) { return Redact.Text(t, who); });
+                }
+                catch (Exception e) { error = e.Message; }
+                Ui(delegate
+                {
+                    if (text != null)
+                    {
+                        try { Clipboard.SetDataObject(text, true, 5, 100); }
+                        catch (Exception e) { error = e.Message; text = null; }
+                    }
+                    m["ok"] = text != null;
+                    if (text != null) m["chars"] = text.Length; else m["error"] = error;
+                    web.Post(Json.Write(m));
+                });
+            });
+        }
+
         // Export: the player picks where (the Desktop at first), the .zip is written off the window's thread.
         void ExportLog(string id, bool hide)
         {
@@ -1339,10 +1525,11 @@ namespace LarpSlop
             started["type"] = "exporting";
             web.Post(Json.Write(started));
             GameInfo g = game;
+            Dictionary<string, object> pc = pcCheck;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string error = null;
-                try { Export.Zip(name, path, "session.log", g, hide); }
+                try { Export.Zip(name, path, id == Sessions.LauncherLogId ? "launcher.log" : "session.log", g, hide, pc); }
                 catch (Exception e) { error = e.Message; }
                 Ui(delegate
                 {
@@ -1532,6 +1719,7 @@ namespace LarpSlop
                     if (scan.Unzipped != null) Delete(scan.Unzipped);
                     savesHere = Places.HasAny(Places.Saves);
                     Push();
+                    CountSaves();
                     Imported(scan, chosen, replaced, backup, staging, error);
                 });
             });
@@ -1563,16 +1751,167 @@ namespace LarpSlop
 
         // A failed step's details as one block to copy (for a bug report or the chat): what was asked, the step, .NET's
         // error, what came of it; the player's folders and name taken out.
-        static string ImportDetails(string step, string from, Exception error, string result)
+        static string ImportDetails(string step, string from, Exception error, string result, string doing = "importing saves")
         {
             Exception x = error is SaveImportFailed && error.InnerException != null ? error.InnerException : error;
             StringBuilder b = new StringBuilder();
-            b.Append("LARPSLOP ").Append(Build.Version).Append(", importing saves\n");
+            b.Append("LARPSLOP ").Append(Build.Version).Append(", ").Append(doing).Append('\n');
             b.Append("From: ").Append(from).Append('\n');
             b.Append("Step: ").Append(step).Append('\n');
             b.Append("Error: ").Append(x.GetType().Name).Append(" 0x").Append(x.HResult.ToString("X8", CultureInfo.InvariantCulture)).Append(": ").Append(x.Message).Append('\n');
             b.Append("Result: ").Append(result);
             return SaveImport.Hide(b.ToString());
+        }
+
+        // ---------------------------------------------------------------- the save manager
+
+        string lastSaveZip;                      // the last backup .zip written (Show in folder)
+
+        // The player's saves and the backups counted, off the window's thread (at the start, after a game, an import).
+        void CountSaves()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int count = 0, backups = 0;
+                DateTime latest = DateTime.MinValue;
+                try
+                {
+                    List<SaveFound> mine = SaveImport.ListInstalled(SaveImport.Root);
+                    count = mine.Count;
+                    if (count > 0) latest = mine[0].When;
+                    backups = SaveImport.ListBackups(SaveImport.Backups).Count;
+                }
+                catch (Exception e) { LauncherLog.Write("saves: counting them failed: " + SaveImport.Hide(e.Message)); }
+                Ui(delegate { saveCount = count; saveLatest = latest; backupCount = backups; Push(); });
+            });
+        }
+
+        // A save as the page shows it.
+        static Dictionary<string, object> SaveOut(SaveFound f)
+        {
+            Dictionary<string, object> s = new Dictionary<string, object>();
+            s["name"] = f.Name;
+            s["display"] = f.Display;
+            s["when"] = Utc(f.When);
+            s["bytes"] = f.Bytes;
+            s["encrypted"] = f.Encrypted;
+            s["version"] = f.Number;
+            return s;
+        }
+
+        // "Manage" in Settings, Game, Saves: the player's saves and the backups (savesList), read off the window's thread.
+        void SavesList()
+        {
+            PostPage("savesList", "state", "reading");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<object> saves = new List<object>(), backups = new List<object>();
+                string error = null;
+                int count = 0;
+                DateTime latest = DateTime.MinValue;
+                try
+                {
+                    List<SaveFound> mine = SaveImport.ListInstalled(SaveImport.Root);
+                    count = mine.Count;
+                    if (count > 0) latest = mine[0].When;
+                    foreach (SaveFound f in mine) saves.Add(SaveOut(f));
+                    foreach (SaveImport.Backup b in SaveImport.ListBackups(SaveImport.Backups))
+                    {
+                        Dictionary<string, object> d = new Dictionary<string, object>();
+                        d["id"] = b.Id;
+                        d["when"] = Utc(b.When.ToUniversalTime());
+                        d["saves"] = b.Saves.ConvertAll<object>(delegate (SaveFound f) { return SaveOut(f); });
+                        backups.Add(d);
+                    }
+                }
+                catch (Exception e) { error = SaveImport.Words(e); LauncherLog.Write("saves: listing them failed: " + SaveImport.Hide(e.Message)); }
+                Ui(delegate
+                {
+                    if (error == null) { saveCount = count; saveLatest = latest; backupCount = backups.Count; Push(); }
+                    PostPage("savesList", "ok", error == null, "saves", saves, "backups", backups, "words", error);
+                });
+            });
+        }
+
+        // "Back up": the player picks where (Documents at first), the saves are packed off the window's thread (saveBackup).
+        // Not while the game runs (it writes them) or saves are being imported.
+        void BackupSaves()
+        {
+            if (backingUp || importing) return;
+            if (gameRun != null) { PostPage("saveBackup", "ok", false, "kind", "busy"); return; }
+            string name;
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Title = "Back up your saves";
+                d.Filter = "Zip archive (*.zip)|*.zip";
+                d.DefaultExt = "zip";
+                d.AddExtension = true;
+                d.OverwritePrompt = true;
+                string dir = store.Text("save_zip_dir", "");
+                d.InitialDirectory = dir.Length > 0 && Directory.Exists(dir) ? dir : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                d.FileName = "larpslop-saves-" + DateTime.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + ".zip";
+                if (d.ShowDialog(this) != DialogResult.OK) { PostPage("saveBackup", "cancelled", true); return; }
+                name = d.FileName;
+            }
+            store.Set("save_zip_dir", Path.GetDirectoryName(name));
+            store.Save();
+            backingUp = true;
+            Push();
+            PostPage("saveBackup", "state", "saving");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int count = 0;
+                Exception error = null;
+                try { count = SaveImport.BackupZip(SaveImport.Root, name); }
+                catch (Exception e) { error = e; }
+                Ui(delegate
+                {
+                    backingUp = false;
+                    Push();
+                    if (error == null)
+                    {
+                        lastSaveZip = name;
+                        long bytes = 0;
+                        try { bytes = new FileInfo(name).Length; } catch (Exception) { }
+                        LauncherLog.Write("saves: " + count + " backed up to " + SaveImport.Hide(name));
+                        PostPage("saveBackup", "ok", true, "count", count, "name", Path.GetFileName(name), "folder", Places.Short(Path.GetDirectoryName(name)), "bytes", bytes);
+                        return;
+                    }
+                    LauncherLog.Write("saves: backing them up to " + SaveImport.Hide(name) + " failed: " + SaveImport.Hide(error.Message));
+                    bool none = error is InvalidOperationException;
+                    PostPage("saveBackup", "ok", false, "kind", none ? "none" : "error", "words", none ? "" : SaveImport.Words(error),
+                             "details", none ? "" : ImportDetails("writing the .zip", name, error, "no .zip was left behind; your saves are as they were", "backing up saves"));
+                });
+            });
+        }
+
+        // "Restore" on a backup in the save manager: that backup folder (named strictly, Backups\<yyyyMMdd-HHmmss[-N]>) is
+        // looked through like a folder picked for Import, and the page gets saveScan: the same list, the same yes, the
+        // same import (which moves the saves it replaces to a new backup first).
+        void RestoreBackup(string id)
+        {
+            if (importing) return;
+            if (gameRun != null || busy != null) { PostPage("saveScan", "ok", false, "kind", "busy"); return; }
+            string dir = SaveImport.BackupDir(SaveImport.Backups, id);
+            if (dir == null) { LauncherLog.Write("saves: a restore was asked for a backup that is not there; nothing done"); PostPage("saveScan", "ok", false, "kind", "gone"); return; }
+            ImportDrop();
+            importing = true;
+            Push();
+            PostPage("saveScan", "state", "looking", "zip", false);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                SaveScan scan = null;
+                Exception error = null;
+                Stopwatch took = Stopwatch.StartNew();
+                try
+                {
+                    scan = SaveImport.Find(dir);
+                    SaveImport.Compare(scan, SaveImport.Root);
+                }
+                catch (Exception e) { error = e; }
+                long ms = took.ElapsedMilliseconds;
+                Ui(delegate { importing = false; Push(); Scanned(dir, false, scan, error, ms); });
+            });
         }
 
         // The last look's unpacked .zip deleted (Cancel, or a new look); not while an import is on.
@@ -1636,7 +1975,8 @@ namespace LarpSlop
             string partial = Partial();
             ThreadPool.QueueUserWorkItem(delegate
             {
-                long pipelines = Places.Size(Path.Combine(dir, "pipelines")), shaders = Places.Size(Path.Combine(dir, "shaders"));
+                long pipelines = Places.Size(Path.Combine(dir, "pipelines")), shaders = Places.Size(Path.Combine(dir, "shaders")),
+                     dstorage = Places.Size(Path.Combine(dir, "dstorage"));
                 bool kept = Kept(dir, partial);
                 Ui(delegate
                 {
@@ -1646,6 +1986,7 @@ namespace LarpSlop
                         sizes = new Dictionary<string, object>();
                         sizes["pipelines"] = pipelines;
                         sizes["shaders"] = shaders;
+                        sizes["dstorage"] = dstorage;
                         pipelinesKept = kept;
                     }
                     Push();
@@ -1671,7 +2012,7 @@ namespace LarpSlop
                 catch (Exception e)
                 {
                     LauncherLog.Write("clearing the " + what + " failed: " + e.Message);
-                    error = "Not all the " + what + " could be deleted. Is the game still running?";
+                    error = "Not all the " + (what == "dstorage" ? "stream cache" : what) + " could be deleted. Is the game still running?";
                 }
                 LauncherLog.Write("cleared the " + what + (error != null ? ", not all of them" : "") + ": " + Places.Short(dir));
                 Ui(delegate

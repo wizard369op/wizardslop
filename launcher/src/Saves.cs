@@ -390,6 +390,118 @@ namespace LarpSlop
             return at;
         }
 
+        // ---------------------------------------------------------------- the player's saves, and backups of them
+
+        // The saves in `root` (each a folder right under it, as larp keeps them), newest first. A folder that is no whole
+        // save is passed over; nothing is written.
+        public static List<SaveFound> ListInstalled(string root)
+        {
+            List<SaveFound> list = new List<SaveFound>();
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return list;
+            foreach (DirectoryInfo d in new DirectoryInfo(root).EnumerateDirectories())
+            {
+                if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                try
+                {
+                    string why;
+                    SaveFound f = Read(d.FullName, new List<DirectoryInfo>(d.EnumerateDirectories()), out why);
+                    if (f != null) list.Add(f);
+                }
+                catch (Exception) { }                  // (a folder Windows won't list: passed over)
+            }
+            list.Sort(delegate (SaveFound a, SaveFound b) { int c = b.When.CompareTo(a.When); return c != 0 ? c : string.CompareOrdinal(a.Name, b.Name); });
+            return list;
+        }
+
+        // Every save in `root` packed into `targetZip` as <its folder>\v<N>\manifest, 0, 1 … (its newest whole version):
+        // the layout Import finds, so the .zip goes back in through Import. Written to <target>.tmp, then moved over the
+        // target, so a failure leaves no half .zip. Returns how many saves went in.
+        public static int BackupZip(string root, string targetZip)
+        {
+            List<SaveFound> saves = ListInstalled(root);
+            if (saves.Count == 0) throw new InvalidOperationException("There are no saves to back up.");
+            string tmp = targetZip + ".tmp";
+            try
+            {
+                using (FileStream f = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (ZipArchive a = new ZipArchive(f, ZipArchiveMode.Create))
+                {
+                    foreach (SaveFound s in saves)
+                    {
+                        string at = FolderName(s.Name) + "/v" + s.Number.ToString(CultureInfo.InvariantCulture) + "/";
+                        List<string> files = new List<string> { "manifest" };
+                        for (int i = 0; i < s.Blobs; i++) files.Add(i.ToString(CultureInfo.InvariantCulture));
+                        foreach (string n in files)
+                        {
+                            string from = Path.Combine(s.Version, n);
+                            ZipArchiveEntry e = a.CreateEntry(at + n, CompressionLevel.Optimal);
+                            try { e.LastWriteTime = new DateTimeOffset(File.GetLastWriteTime(from)); } catch (ArgumentOutOfRangeException) { }
+                            using (FileStream i = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                            using (Stream o = e.Open()) i.CopyTo(o);
+                        }
+                    }
+                }
+                if (File.Exists(targetZip)) File.Delete(targetZip);
+                File.Move(tmp, targetZip);
+            }
+            catch (Exception)
+            {
+                try { File.Delete(tmp); } catch (Exception) { }
+                throw;
+            }
+            return saves.Count;
+        }
+
+        // One folder of saves an import moved aside (Backups\<when>): its name (the id Restore asks for), its time, and
+        // the saves in it.
+        public class Backup
+        {
+            public string Id, Dir;
+            public DateTime When;                   // local time, from the folder's name
+            public List<SaveFound> Saves;
+        }
+
+        public const int BackupsShown = 20;
+        static readonly Regex BackupName = new Regex(@"^\d{8}-\d{6}(-\d{1,4})?\z", RegexOptions.CultureInvariant);
+
+        // A backup folder's name as NewBackup makes it (yyyyMMdd-HHmmss, and -N when two fall in one second); anything
+        // else (a path, "..", another folder put there) is no backup's.
+        public static bool IsBackupId(string id) { return id != null && BackupName.IsMatch(id); }
+
+        // The backups in `dir` with saves in them, the 20 newest first.
+        public static List<Backup> ListBackups(string dir)
+        {
+            List<Backup> list = new List<Backup>();
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return list;
+            List<DirectoryInfo> all = new List<DirectoryInfo>();
+            foreach (DirectoryInfo d in new DirectoryInfo(dir).EnumerateDirectories())
+                if (IsBackupId(d.Name) && (d.Attributes & FileAttributes.ReparsePoint) == 0) all.Add(d);
+            all.Sort(delegate (DirectoryInfo a, DirectoryInfo b) { return string.CompareOrdinal(b.Name, a.Name); });   // (the names sort by time)
+            foreach (DirectoryInfo d in all)
+            {
+                if (list.Count >= BackupsShown) break;
+                List<SaveFound> saves = ListInstalled(d.FullName);
+                if (saves.Count == 0) continue;
+                Backup b = new Backup();
+                b.Id = d.Name;
+                b.Dir = d.FullName;
+                DateTime t;
+                b.When = DateTime.TryParseExact(d.Name.Substring(0, 15), "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out t) ? t : d.CreationTime;
+                b.Saves = saves;
+                list.Add(b);
+            }
+            return list;
+        }
+
+        // The backup folder `id` names in `dir`, or null when `id` is no backup's name or the folder is gone.
+        public static string BackupDir(string dir, string id)
+        {
+            if (!IsBackupId(id)) return null;
+            string at = Path.Combine(dir, id);
+            if (!Inside(Full(at), Full(dir)) || !Directory.Exists(at)) return null;
+            return at;
+        }
+
         // ---------------------------------------------------------------- words
 
         // A save as the import's steps name it: SARC0015 "(Autosave) Chapter 3"
@@ -544,6 +656,39 @@ namespace LarpSlop
                 File.WriteAllText(Path.Combine(root, "not.zip"), "not a zip");
                 try { Unzip(Path.Combine(root, "not.zip"), un); } catch (InvalidDataException) { bad = true; }
                 check("not a zip", bad, null);
+                // the player's saves listed, packed into a .zip that Import takes back whole
+                List<SaveFound> here = ListInstalled(mine);
+                string listed = string.Join(",", here.ConvertAll(delegate (SaveFound f) { return f.Name + "@v" + f.Number; }).ToArray());
+                check("listed", listed == "SARC0015@v58,SARC0001@v1" && ListInstalled(Path.Combine(root, "none")).Count == 0, listed);
+                string pack = Path.Combine(root, "backup.zip"), back2 = Path.Combine(root, "back2");
+                File.WriteAllText(pack, "an older file in the way");
+                int packed = BackupZip(mine, pack);
+                Unzip(pack, back2);
+                SaveScan round = Find(back2);
+                string rounded = string.Join(",", round.Found.ConvertAll(delegate (SaveFound f) { return f.Name + "@v" + f.Number + ":" + f.Bytes; }).ToArray());
+                check("backed up and found again", packed == 2 && !File.Exists(pack + ".tmp") && round.Broken.Count == 0 &&
+                      rounded == "SARC0015@v58:" + here[0].Bytes + ",SARC0001@v1:" + here[1].Bytes &&
+                      Directory.Exists(Path.Combine(back2, FolderName("SARC0015") + @"\v58")), packed + " " + rounded);
+                bool none = false;
+                try { BackupZip(Path.Combine(root, "none"), Path.Combine(root, "empty.zip")); } catch (InvalidOperationException) { none = true; }
+                check("nothing to back up", none && !File.Exists(Path.Combine(root, "empty.zip")) && !File.Exists(Path.Combine(root, "empty.zip.tmp")), null);
+
+                // the backups: by their names' times, newest first, empty ones and other folders left out; only a
+                // backup's own name leads to one
+                string bdir = Path.Combine(root, "bk");
+                Fake(Path.Combine(bdir, @"20261201-101500\" + FolderName("SARC0001") + @"\v1"), "SARC0001", "One", 1, false, old);
+                Fake(Path.Combine(bdir, @"20261205-090000-2\" + FolderName("SARC0002") + @"\v4"), "SARC0002", "Two", 1, false, newer);
+                Directory.CreateDirectory(Path.Combine(bdir, "20261206-000000"));
+                Fake(Path.Combine(bdir, @"not-a-backup\" + FolderName("SARC0003") + @"\v1"), "SARC0003", "Three", 1, false, newer);
+                List<Backup> bl = ListBackups(bdir);
+                string bs = string.Join(",", bl.ConvertAll(delegate (Backup b) { return b.Id + ":" + b.Saves.Count + ":" + b.When.ToString("MMdd-HHmm", CultureInfo.InvariantCulture); }).ToArray());
+                check("backups listed", bs == "20261205-090000-2:1:1205-0900,20261201-101500:1:1201-1015" && ListBackups(Path.Combine(root, "none")).Count == 0, bs);
+                check("backup names", BackupDir(bdir, "20261201-101500") != null && BackupDir(bdir, "20261209-101500") == null && BackupDir(bdir, "..") == null &&
+                      BackupDir(bdir, @"..\bk\20261201-101500") == null && BackupDir(bdir, "not-a-backup") == null && BackupDir(bdir, "20261201-101500/..") == null &&
+                      BackupDir(bdir, null) == null && IsBackupId(Path.GetFileName(NewBackup())), null);
+                SaveScan fromBackup = Find(BackupDir(bdir, "20261205-090000-2"));
+                check("a backup found to restore", fromBackup.Found.Count == 1 && fromBackup.Found[0].Name == "SARC0002" && !fromBackup.Own, fromBackup.Found.Count.ToString(CultureInfo.InvariantCulture));
+
                 check("words", Words(new SaveImportFailed("x", true, new IOException("in use", unchecked((int)0x80070020)))).StartsWith("A file is in use", StringComparison.Ordinal) &&
                       Hide(Places.LocalAppData + @"\larpslop") == @"%LOCALAPPDATA%\larpslop", Hide(Places.LocalAppData + @"\larpslop"));
             }

@@ -316,6 +316,56 @@ namespace LarpSlop
         // (crates\larp-game\src\settings.rs, first_person; crates\larp-hle\src\firstperson.rs), F7 in the game. Off
         // unless the file says on.
         public const string FirstPerson = "first_person", PictureSection = "picture";
+        // larp's picture settings Settings, Display writes (crates\larp-game\src\settings.rs, Page::Picture, the file's
+        // [picture] section): each key with its choices as the file writes them and the number larp also takes for one
+        // (crates\larp-hle\src\settings.rs, parse: a choice's text in any case, or its number). `default` is larp's own
+        // (Target::layer_default: DLSS where the card has it, else FSR; quality; sharpening off; frame generation off;
+        // full texture detail) or the title's (motion blur, gamma 15). An Extra switch (LARP_UPSCALER ...) wins over the
+        // file for its run; these are never passed as switches, so the F10 menu keeps them.
+        public sealed class Pic
+        {
+            public readonly string Key;
+            public readonly string[] Texts;
+            public readonly double[] Nums;
+            public Pic(string key, string[] texts, double[] nums) { Key = key; Texts = texts; Nums = nums; }
+            public string Of(string raw)
+            {
+                string t = (raw ?? "").Trim().ToLowerInvariant();
+                int i = Array.IndexOf(Texts, t);
+                if (i >= 0) return Texts[i];
+                double n;
+                if (!double.TryParse(t, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out n)) return null;
+                for (i = 0; i < Nums.Length; i++) if (Math.Abs(Nums[i] - n) < 1e-4) return Texts[i];
+                return null;
+            }
+        }
+        static Pic P(string key, string[] texts, double[] nums) { return new Pic(key, texts, nums); }
+        static string[] Steps(int least, int most, double by, out double[] nums)
+        {
+            List<string> t = new List<string>();
+            List<double> n = new List<double>();
+            for (int i = least; i <= most; i++) { n.Add(i * by); t.Add((i * by).ToString("0.#", CultureInfo.InvariantCulture)); }
+            nums = n.ToArray();
+            return t.ToArray();
+        }
+        public static readonly Pic[] Picture = MakePicture();
+        static Pic[] MakePicture()
+        {
+            double[] sharpNums, gammaNums;
+            string[] sharp = Steps(0, 10, 0.1, out sharpNums), gamma = Steps(0, 30, 1, out gammaNums);
+            sharp[0] = "off";
+            return new Pic[] {
+                P("upscaler", new[] { "off", "dlss", "fsr" }, new[] { 0.0, 1, 2 }),
+                P("upscaler_mode", new[] { "quality", "balanced", "performance", "ultra performance" }, new[] { 2.0 / 3, 0.58, 0.5, 1.0 / 3 }),
+                P("upscaler_sharpening", sharp, sharpNums),
+                P("frame_generation", new[] { "off", "2x", "3x", "4x" }, new[] { 0.0, 1, 2, 3 }),
+                P("frame_generator", new[] { "dlss", "fsr" }, new[] { 1.0, 2 }),
+                P("texture_detail", new[] { "full", "1 level down", "2 levels down" }, new[] { 0.0, 1, 2 }),
+                P("motion_blur", new[] { "off", "on" }, new[] { 0.0, 1 }),
+                P("gamma", gamma, gammaNums),
+            };
+        }
+        public static Pic PictureOf(string key) { foreach (Pic p in Picture) if (p.Key == key) return p; return null; }
         public static readonly string[] Eases = { "off", "100", "150", "200", "250", "300" };
         // The button pictures the game shows (crates\larp-game\src\prompts.rs, Choice), read once as the game starts: auto
         // (PlayStation symbols with a PlayStation pad connected, the keys' caps with no pad, else Xbox), xbox, playstation, keys.
@@ -337,6 +387,8 @@ namespace LarpSlop
             public bool MovingShadows = true;           // (`default`: the title's own, on)
             public bool FirstPerson;                    // (`default`: off)
             public string VehicleCamera = "auto";
+            // the picture settings (Picture): each key's value as the file writes it, or "default"
+            public readonly Dictionary<string, string> PictureValues = new Dictionary<string, string>(StringComparer.Ordinal);
             public readonly Dictionary<string, string[]> KeysOf = new Dictionary<string, string[]>(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Raw = new Dictionary<string, string>(StringComparer.Ordinal);   // the key's last line's value
             public readonly List<string> NotTaken = new List<string>();                                                 // "key = value", for the log
@@ -382,6 +434,8 @@ namespace LarpSlop
             if (v.Raw.TryGetValue(MovingShadows, out raw)) v.MovingShadows = Take(v, MovingShadows, raw, OneOf(raw, "on", "off"), "on") == "on";
             if (v.Raw.TryGetValue(FirstPerson, out raw)) v.FirstPerson = Take(v, FirstPerson, raw, OneOf(raw, "on", "off"), "off") == "on";
             if (v.Raw.TryGetValue(VehicleCamera, out raw)) v.VehicleCamera = Take(v, VehicleCamera, raw, OneOf(raw, VehicleCameraChoices), "auto");
+            foreach (Pic p in Picture)
+                v.PictureValues[p.Key] = v.Raw.TryGetValue(p.Key, out raw) ? Take(v, p.Key, raw, p.Of(raw), "default") : "default";
             if (v.Raw.TryGetValue(Sensitivity, out raw))
             {
                 double s = SensitivityOf(raw);
@@ -495,7 +549,9 @@ namespace LarpSlop
             value = (value ?? "").Trim();
             if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
                 return name == Layout || name == MouseLook || name == RawMouse || name == Invert || name == Ease || name == Sensitivity || name == Prompts ||
-                       name == MovingShadows || name == FirstPerson || name == VehicleCamera || IsKeyLine(name) ? "default" : null;
+                       name == MovingShadows || name == FirstPerson || name == VehicleCamera || PictureOf(name) != null || IsKeyLine(name) ? "default" : null;
+            Pic pic = PictureOf(name);
+            if (pic != null) return pic.Of(value);
             switch (name)
             {
                 case Layout: return OneOf(value, "pc", "pad");
@@ -508,9 +564,13 @@ namespace LarpSlop
                     return double.IsNaN(s) ? null : SensitivityText(s);
             }
             if (!IsKeyLine(name)) return null;
+            // (one to KeysMost keys, as the file writes them, or none: Settings, Controls' list of an action's keys)
             string[] keys = ParseKeys(value);
-            return keys != null && keys.Length == 1 ? keys[0] : null;
+            return keys != null && keys.Length <= KeysMost ? KeysText(keys) : null;
         }
+
+        // The most keys Settings, Controls gives one action (larp takes any number; three fit its box).
+        public const int KeysMost = 3;
 
         static bool IsKeyLine(string name) { return name != null && name.StartsWith("key_", StringComparison.Ordinal) && Find(name.Substring(4)) != null; }
 
@@ -525,7 +585,7 @@ namespace LarpSlop
         public static string SectionOf(string name)
         {
             return name.StartsWith("key_", StringComparison.Ordinal) ? KeysSection : name == MovingShadows ? UntestedSection
-                 : name == FirstPerson ? PictureSection : Section;
+                 : name == FirstPerson || PictureOf(name) != null ? PictureSection : Section;
         }
 
         // "Reset all keys": `default` for each of the layout's actions whose line says anything else.
@@ -790,9 +850,27 @@ namespace LarpSlop
                   Checked(Ease, "250") == "250" && Checked(Ease, "120") == null && Checked(Sensitivity, "1.3333") == "1.35" && Checked(Sensitivity, "0.1") == null &&
                   Checked(Sensitivity, "1") == "1" && Checked(Layout, "default") == "default" && Checked("frame_rate", "60") == null &&
                   Checked(Prompts, "keys") == "keys" && Checked(Prompts, "AUTO") == "auto" && Checked(Prompts, "ps") == null && Checked(Prompts, "default") == "default", null);
-            check("set: keys", Checked("key_jump", "space") == "Space" && Checked("key_jump", "F10") == null && Checked("key_jump", "Ctrl, X") == null &&
+            check("set: keys", Checked("key_jump", "space") == "Space" && Checked("key_jump", "F10") == null && Checked("key_jump", "Ctrl, X") == "Ctrl, X" &&
+                  Checked("key_jump", "x  ctrl x") == "X, Ctrl" && Checked("key_jump", "A, B, C, D") == null && Checked("key_jump", "Space, F9") == null &&
                   Checked("key_jump", "default") == "default" && Checked("key_nope", "W") == null && Checked("key_shoot", "LMB") == "LMB" &&
-                  Checked("key_jump", "none") == null && Checked("upscaler", "default") == null, null);
+                  Checked("key_jump", "none") == "none" && Checked("key_jump", "NONE") == "none" && Checked("reflex", "default") == null, null);
+
+            // the picture settings: a choice's text in any case, or its number; `default`; nothing else; in [picture]
+            check("picture: set", Checked("upscaler", "FSR") == "fsr" && Checked("upscaler", "2") == "fsr" && Checked("upscaler", "default") == "default" &&
+                  Checked("upscaler", "xess") == null && Checked("upscaler_mode", "Ultra Performance") == "ultra performance" && Checked("upscaler_mode", "0.5") == "performance" &&
+                  Checked("upscaler_sharpening", "0.30") == "0.3" && Checked("upscaler_sharpening", "0") == "off" && Checked("upscaler_sharpening", "1.5") == null &&
+                  Checked("frame_generation", "3X") == "3x" && Checked("frame_generator", "dlss") == "dlss" && Checked("frame_generator", "0") == null &&
+                  Checked("texture_detail", "1") == "1 level down" && Checked("texture_detail", "3") == null && Checked("motion_blur", "on") == "on" &&
+                  Checked("gamma", "15") == "15" && Checked("gamma", "31") == null && Checked("gamma", "7.5") == null &&
+                  SectionOf("upscaler") == PictureSection && SectionOf("gamma") == PictureSection, null);
+            Values pv = FromLines(new List<string> { "[picture]", "upscaler = FSR", "texture_detail = 2", "gamma = 40", "upscaler_mode = default" });
+            check("picture: read", pv.PictureValues["upscaler"] == "fsr" && pv.PictureValues["texture_detail"] == "2 levels down" && pv.PictureValues["gamma"] == "default" &&
+                  pv.PictureValues["upscaler_mode"] == "default" && pv.PictureValues["motion_blur"] == "default" && pv.NotTaken.Count == 1 && pv.NotTaken[0] == "gamma = 40",
+                  string.Join(" | ", pv.NotTaken.ToArray()));
+            List<string> picLines = new List<string> { "[picture]", "resolution = default", "", "[controls]", "mouse_look = on" };
+            Set(picLines, "texture_detail", "1 level down", SectionOf("texture_detail"));
+            check("picture: in its section", string.Join("|", picLines.ToArray()) == "[picture]|resolution = default|texture_detail = 1 level down||[controls]|mouse_look = on",
+                  string.Join("|", picLines.ToArray()));
 
             // larp's lines
             string ek, ev;
@@ -860,7 +938,7 @@ namespace LarpSlop
             List<string> odd = new List<string>();
             foreach (string k in run.Keys)
                 if (Array.IndexOf(new string[] { "LARP_LOG", "LARP_PIPELINE_PROGRESS", "LARP_DATA_DIR", "LARP_PLAIN_SAVES", "LARP_FRAME_RATE", "LARP_CACHE_DIR",
-                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION" }, k.ToUpperInvariant()) < 0 ||
+                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION", "LARP_BORDERLESS" }, k.ToUpperInvariant()) < 0 ||
                     Regex.IsMatch(k, "MOUSE|KEY|LAYOUT|STEER|SENS|INVERT|CONTROL", RegexOptions.IgnoreCase)) odd.Add(k);
             check("no control in the run's environment", odd.Count == 0, string.Join(", ", odd.ToArray()));
 

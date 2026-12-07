@@ -94,6 +94,7 @@ const SWITCHES: &[(&str, About)] = &[
     off("ASK_WHY", One, "Diagnostics builds: every refresh of a host copy is classified by who asked for it, its declared bytes and the title's events over them."),
     off("AUDIO_LOCK", NotZero, "The APU heap (the title's XMA input and rings) is held in the working set, up to 1 GiB, so audio does not wait on paged-out memory in long sessions (crackle on a burst of new voices; upstream larp 69d088d)."),
     off("BCPACK_OLD_BC7", One, "BC7 blocks built from a BCPack dictionary are read as before upstream larp 7aecddd (every index one pixel early), for A/B. Part of the DirectStorage store's identity."),
+    off("BORDERLESS", One, "The window the picture is shown in starts as a borderless window over its monitor, as after Alt+Enter, which still switches it back and forth."),
     off("BORDERLESS_COMPOSED", One, "The borderless window is one pixel short of the monitor, so Windows composes it instead of flipping it directly (as it is by itself when the swap chain is larger than the monitor)."),
     off("BORDERLESS_EXACT", One, "The borderless window is the monitor's whole height even when the swap chain is larger than the monitor or LARP_NO_TEARING is set."),
     on("BYTE_OFFSET_VIEWS", Zero, "Buffer views are placed by byte offset where the driver offers it (ID3D12Device15). LARP_BYTE_OFFSET_VIEWS=0: by element, as on a driver without it (RX 6000 cards)."),

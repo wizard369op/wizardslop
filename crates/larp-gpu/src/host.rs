@@ -13743,6 +13743,16 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // LARP_BORDERLESS=1: the window starts borderless over its monitor, once per run (a swap chain made again
+            // leaves the window as the player has it). The switch is made on the window's own thread, by its procedure
+            // ([`alt_enter`]) at the next message it gets; WM_NULL is posted so there is one.
+            let borderless = std::env::var("LARP_BORDERLESS")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            if borderless && !BORDERLESS_STARTED.swap(true, Ordering::AcqRel) {
+                BORDERLESS_AT_START.store(true, Ordering::Release);
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -14564,6 +14574,11 @@ pub fn unseen_cursor(message: u32, lparam: isize) -> bool {
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // LARP_BORDERLESS: the first message after the swap chain was made switches the window to borderless, once.
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && BORDERLESS_AT_START.swap(false, Ordering::AcqRel) {
+        tracing::info!("window: borderless over its monitor from the start (LARP_BORDERLESS; Alt+Enter switches back)");
+        switch_borderless(HWND(hwnd));
+    }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED
             .lock()
@@ -14622,6 +14637,11 @@ struct Windowed {
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// LARP_BORDERLESS: the switch to borderless is still to be made by the window's procedure.
+static BORDERLESS_AT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LARP_BORDERLESS: it was asked for in this run already (a swap chain made again does not ask again).
+static BORDERLESS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.

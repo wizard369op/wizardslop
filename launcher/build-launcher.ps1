@@ -123,9 +123,35 @@ foreach ($p in $pngs) { $w.Write($p) }
 $w.Flush()
 [IO.File]::WriteAllBytes((Join-Path $obj 'LarpSlop.ico'), $ico.ToArray())
 
+# ---- 3b. larp's switches, from crates\larp-gpu\src\catalog.rs (every LARP_ variable larp reads, with how it reads it
+#      and its default): the Extra switches' notes say which a line names. Read only; written to obj\Catalog.cs. ----
+$catalogRs = Join-Path $repo 'crates\larp-gpu\src\catalog.rs'
+if (-not (Test-Path $catalogRs)) { throw "No $catalogRs (larp's switch catalog): the launcher is built from larp's source tree." }
+$rs = [IO.File]::ReadAllText($catalogRs, $utf8)
+$at = $rs.IndexOf('const SWITCHES: &[(&str, About)] = &[')
+if ($at -lt 0) { throw 'catalog.rs: no SWITCHES table.' }
+$rs = $rs.Substring($at, $rs.IndexOf("`n];", $at) - $at)
+$str = 'r?"((?:[^"\\]|\\.)*)"'
+$entries = New-Object System.Collections.Generic.List[string]
+$cs = { param($t, $raw) if (-not $raw) { $t = $t.Replace('\"', '"').Replace('\\', '\') }; '@"' + $t.Replace('"', '""') + '"' }
+foreach ($line in $rs -split "`n") {
+    $l = $line.Trim()
+    if ($l -match ('^(off|on)\("([A-Z0-9_]+)",\s*(\w+),\s*(r?)' + $str.Substring(2) + '\),?$')) {
+        $entries.Add(('new Entry("LARP_{0}", "{1}", "{2}", {3})' -f $Matches[2], $Matches[3], $Matches[1], (& $cs $Matches[5] ($Matches[4] -eq 'r'))))
+    } elseif ($l -match ('^value\("([A-Z0-9_]+)",\s*(r?)' + $str.Substring(2) + ',\s*(r?)' + $str.Substring(2) + '\),?$')) {
+        $entries.Add(('new Entry("LARP_{0}", "Value", {1}, {2})' -f $Matches[1], (& $cs $Matches[3] ($Matches[2] -eq 'r')), (& $cs $Matches[5] ($Matches[4] -eq 'r'))))
+    } elseif ($l -match '^(off|on|value)\(') { throw "catalog.rs: a switch line not read: $l" }
+}
+# (a change of catalog.rs's form must not ship an empty table)
+if ($entries.Count -lt 100) { throw "catalog.rs: only $($entries.Count) switches read (over 100 expected)." }
+[IO.File]::WriteAllText((Join-Path $obj 'Catalog.cs'),
+    "// Made by build-launcher.ps1 from crates\larp-gpu\src\catalog.rs; not edited by hand.`nnamespace LarpSlop {`n" +
+    "    static partial class Catalog {`n        public static readonly Entry[] All = {`n            " +
+    ($entries -join ",`n            ") + "`n        };`n    }`n}`n", $utf8)
+
 # ---- 4. The program ----
 $exe = Join-Path $out 'larpslop.exe'
-$sources = @(Get-ChildItem (Join-Path $here 'src') -Filter *.cs | ForEach-Object FullName) + (Join-Path $obj 'Version.cs')
+$sources = @(Get-ChildItem (Join-Path $here 'src') -Filter *.cs | ForEach-Object FullName) + (Join-Path $obj 'Version.cs') + (Join-Path $obj 'Catalog.cs')
 $args_ = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/debug-', '/utf8output', '/warn:4',
     "/out:$exe", "/win32icon:$(Join-Path $obj 'LarpSlop.ico')", "/win32manifest:$(Join-Path $here 'app.manifest')",
     "/resource:$(Join-Path $obj 'page.html'),LarpSlop.page.html",

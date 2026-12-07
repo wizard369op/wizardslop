@@ -29,7 +29,8 @@ of the game.
 - Play starts larp.exe with the game. The first start translates the shaders
   and compiles the pipelines for your card and driver (about 15 minutes on the
   tested PC), and the launcher shows how many are made, out of how many, and
-  the time left. Both are kept for the next starts.
+  the time so far (from 0.3.9 it guesses no time left: compiling is slow at
+  first, then speeds up). Both are kept for the next starts.
 - It checks the PC against what larp needs: a DirectX 12 card with shader
   model 6.6, mesh shaders and wave operations, a processor with AVX2, 64-bit
   Windows 10 1909 or newer, and 12 GB of memory or more. On Windows 10, whose
@@ -78,6 +79,27 @@ of the game.
     closes while compiling.
   A `LARP_PIPELINE_WORKERS` line in the Extra switches overrides all three,
   and the setting says so.
+- Settings, Display, Borderless full screen (from 0.4, on from the start):
+  the game covers the whole screen without a frame as it starts
+  (`LARP_BORDERLESS=1`). Off, it opens in a window. Alt+Enter still switches
+  between the two.
+- From 0.4 the launcher also has:
+  - Settings, Display: the game's picture settings (upscaler and its mode and
+    sharpening, frame generation, texture detail, motion blur, brightness),
+    the same as F10's.
+  - Settings, Game, Saves: how many saves there are and the newest; Manage
+    lists them and the backups imports made, with Restore; Back up writes
+    them all to one zip that Import takes back.
+  - Settings, Controls: up to three keys for an action, No key, and a search.
+  - Settings, Caches: a size cap for the stream cache, and Clear.
+  - Settings, Advanced: what larp turns on by itself for your card, switches
+    to add with one click, and a note on any line in the Extra switches larp
+    does not read or reads differently.
+  - After a crash: a short summary to copy into a chat or a bug report, and
+    one more start with the card's crash data on (`LARP_D3D12_DRED=1`).
+  - The release notes in the update dialog; an icon in the notification area
+    when the window is closed while the game runs; Ctrl+, Ctrl+L and Ctrl+I
+    open Settings, the log and the PC check.
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it. SDL starts in the background (from 0.3.0): when it takes
