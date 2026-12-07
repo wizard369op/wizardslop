@@ -88,7 +88,10 @@ of the game.
   camera, the wheel swaps weapons; from 0.3.3 the vehicle keys take over by
   themselves at the wheel of a car, bike or boat or the controls of an
   aircraft, and the on-foot keys elsewhere, from upstream larp's seat reader,
-  Darner's; Caps Lock still switches them by hand), or `pad`, larp's older
+  Darner's; Caps Lock still switches them by hand; from 0.3.6 I, J, K and L
+  push the right stick up, left, down and right, for the prompts that want
+  it pushed one way or turned, which the mouse cannot do: in the world it
+  turns the camera, not the stick), or `pad`, larp's older
   keys that stand in for pad buttons. Settings, Controls in the launcher and F10, Controls and
   Keys in the game change the same settings (the layout, mouse look, its
   speed and inversion, how fast the keys steer, and each action's key), kept
@@ -98,8 +101,10 @@ of the game.
   controls. Settings, Controls, Button prompts (and F10, Controls in the
   game): Automatic shows PlayStation symbols when a PlayStation pad is
   connected as the game starts, the keys you press when no pad is (a key cap
-  of each key bound in Controls, LMB and RMB for the mouse buttons; a control
-  the mouse drives keeps its pad picture), and the game's own Xbox pictures
+  of each key bound in Controls, LMB and RMB for the mouse buttons; from
+  0.3.6 the right stick shows its keys too, where it kept its pad picture
+  before; a control with no key keeps its pad picture), and the game's own
+  Xbox pictures
   otherwise. Xbox, PlayStation and Keyboard pick one. It is picked as the
   game starts, so a pad connected or a key changed later shows at the next
   start. `LARP_PROMPTS` (auto, xbox, playstation, keys) in the Extra switches

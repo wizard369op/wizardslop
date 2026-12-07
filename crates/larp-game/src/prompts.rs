@@ -336,8 +336,10 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// (bound to the mouse wheel, or not at all) keeps its gamepad picture. The
+/// right stick shows its keys like any control, never the mouse: what the
+/// title pictures it for is pushed or turned by the keys, and in the world
+/// the mouse turns the camera and no stick.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
@@ -1233,10 +1235,36 @@ mod tests {
             labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
             Some(vec!["Space", "5"])
         );
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
+        // Not bound: the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+    }
+
+    #[test]
+    fn the_right_stick_shows_its_keys_whole_or_one_direction() {
+        use super::labels_for;
+        use PadControl as C;
+        let bound = vec![
+            (C::RightStickUp, vec![b'I']),
+            (C::RightStickDown, vec![b'K']),
+            (C::RightStickLeft, vec![b'J']),
+            (C::RightStickRight, vec![b'L']),
+            (C::LeftStickRight, vec![b'D']),
+        ];
+        // The whole stick (icons 26, 29 and 59): its four keys, in two rows.
+        for number in [26, 29, 59] {
+            assert_eq!(
+                labels_for(Some(&bound), controls(number).unwrap()),
+                Some(vec!["I", "J", "K", "L"]),
+                "icon {number}"
+            );
+        }
+        // Both sticks pushed together: a key each.
+        assert_eq!(labels_for(Some(&bound), controls(15).unwrap()), Some(vec!["D"]));
+        assert_eq!(labels_for(Some(&bound), controls(23).unwrap()), Some(vec!["J"]));
+        // One direction without a key: the whole stick keeps the pad's picture.
+        assert_eq!(labels_for(Some(&bound[1..]), controls(26).unwrap()), None);
     }
 
     fn line(x: i32, y: i32) -> Edge {

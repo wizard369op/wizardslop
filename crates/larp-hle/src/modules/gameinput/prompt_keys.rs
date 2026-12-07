@@ -8,9 +8,12 @@
 //! control shows, first, the stand-in pad's key for it when that key still
 //! presses it (Enter for A, the arrows for the direction pad), then the keys
 //! of actions that press it in every mode, then on foot, while aiming, and
-//! in a vehicle, each group in the table's order. While the mouse looks
-//! around, the right stick's directions have no key, so their pictures stay
-//! the pad's; so do those of a control only the wheel presses.
+//! in a vehicle, each group in the table's order. The picture of a control
+//! with no key, or one only the wheel presses, stays the pad's. The right
+//! stick shows its keys while the mouse looks around too: where the title
+//! pictures that stick it wants it pushed or turned, and in the world the
+//! mouse turns the camera, not the stick (played 2026-12-07: a cap that
+//! said the mouse could not be done with it).
 
 use larp_core::pad::{PadControl, fallback_key};
 
@@ -55,14 +58,6 @@ fn control_of(press: Press) -> Option<PadControl> {
     })
 }
 
-/// The right stick's directions, which the mouse drives while it looks.
-const LOOK: [PadControl; 4] = [
-    PadControl::RightStickUp,
-    PadControl::RightStickDown,
-    PadControl::RightStickLeft,
-    PadControl::RightStickRight,
-];
-
 /// Each pad control's keys in force, first choice first (the module's
 /// order), for `larp_game::prompts::use_bound_keys`. Call after the
 /// settings are read.
@@ -74,9 +69,6 @@ fn keys_for(c: &Controls) -> Vec<(PadControl, Vec<u8>)> {
     PadControl::ALL
         .iter()
         .map(|&control| {
-            if c.mouse_look && LOOK.contains(&control) {
-                return (control, Vec::new());
-            }
             // (rank, action, key): the stand-in pad's key first, then by mode.
             let mut found: Vec<(u8, usize, u8)> = Vec::new();
             for (i, action) in ACTIONS.iter().enumerate() {
@@ -296,22 +288,36 @@ mod tests {
         assert_eq!(first(C::RightTrigger), "LMB");
         assert_eq!(first(C::LeftStick), "Shift");
         assert_eq!(named(&c, C::RightTrigger), ["LMB", "W"]);
-        // The mouse looks: the right stick's directions have no key.
-        for control in LOOK {
-            assert!(named(&c, control).is_empty(), "{control:?}");
-        }
+        // The right stick's directions have keys, the mouse looking or not
+        // (in the world the mouse is the camera's, not the stick's).
+        assert!(c.mouse_look);
+        assert_eq!(named(&c, C::RightStickUp), ["I"]);
+        assert_eq!(named(&c, C::RightStickDown), ["K"]);
+        assert_eq!(named(&c, C::RightStickLeft), ["J"]);
+        assert_eq!(named(&c, C::RightStickRight), ["L"]);
     }
 
     #[test]
     fn the_pad_layout_is_the_stand_in_pad() {
-        let c = Controls {
-            layout: keys::Layout::Pad,
-            mouse_look: false,
-            ..Controls::default()
-        };
-        for (control, vks) in keys_for(&c) {
-            assert_eq!(vks, [fallback_key(control)], "{control:?}");
+        for mouse_look in [false, true] {
+            let c = Controls {
+                layout: keys::Layout::Pad,
+                mouse_look,
+                ..Controls::default()
+            };
+            for (control, vks) in keys_for(&c) {
+                assert_eq!(vks, [fallback_key(control)], "{control:?}");
+            }
         }
+    }
+
+    #[test]
+    fn a_right_stick_direction_without_a_key_has_none() {
+        let mut c = Controls::default();
+        let left = ACTIONS.iter().position(|a| a.id == "rs_left").unwrap();
+        c.binds[left] = Some(Vec::new());
+        assert!(named(&c, PadControl::RightStickLeft).is_empty());
+        assert_eq!(named(&c, PadControl::RightStickRight), ["L"]);
     }
 
     #[test]

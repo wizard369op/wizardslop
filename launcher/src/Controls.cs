@@ -70,6 +70,10 @@ namespace LarpSlop
             "phone_down|pc|both|Phone, D-pad down|Down",
             "phone_left|pc|both|Phone, D-pad left|Left",
             "phone_right|pc|both|Phone, D-pad right|Right",
+            "rs_up|pc|both|Right stick up|I",
+            "rs_down|pc|both|Right stick down|K",
+            "rs_left|pc|both|Right stick left|J",
+            "rs_right|pc|both|Right stick right|L",
             "pad_a|pad|both|A|Enter",
             "pad_b|pad|both|B|Backspace",
             "pad_x|pad|both|X|X",
@@ -647,7 +651,7 @@ namespace LarpSlop
                 if (p.Length > 0) ids.Add(p[0]);
             }
             check("actions: every row well formed", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
-            check("actions: 44 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 44 &&
+            check("actions: 48 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 48 &&
                   All.FindAll(delegate (Act a) { return a.Layout == "pad"; }).Count == 24 && All.Count == Actions.Length, All.Count.ToString(CultureInfo.InvariantCulture));
             List<string> longer = All.FindAll(delegate (Act a) { return a.Label.Length > 30; }).ConvertAll(delegate (Act a) { return a.Label; });
             check("actions: no label over 30 characters (the F10 menu's column)", longer.Count == 0, string.Join(", ", longer.ToArray()));

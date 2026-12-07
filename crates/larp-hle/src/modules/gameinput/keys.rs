@@ -8,7 +8,9 @@
 //! launcher (`crate::settings`), which hands them here ([`update`]); the
 //! poll thread takes a change at its next poll. With raw look on, in the
 //! world the mouse turns the camera directly instead (`super::camera`), and
-//! [`Look`] serves where that does not (menus, the weapon wheel). The PC
+//! [`Look`] serves where that does not (menus, the weapon wheel). Keys push
+//! the right stick too, in either layout, for what the title wants held one
+//! way. The PC
 //! layout's on-foot and vehicle keys follow where the player sits, on a
 //! build `apps/larp` reads that of on the title's thread ([`seat_seen`]);
 //! its switch key changes them by hand.
@@ -287,7 +289,11 @@ const ARROW_RIGHT: u8 = 0x27;
 /// where the seat is read ([`seat_seen`]); Caps Lock switches between
 /// them by hand (on another build, the only way). F only gets in and out
 /// (it switched too, and a failed entry left the keys in a vehicle on foot:
-/// the user's call).
+/// the user's call). The right stick has keys of its own (I J K L, the
+/// stand-in pad's): the title asks for it pushed one way and held (a
+/// prompt of both sticks pushed together), which the mouse cannot do; a
+/// mouse at rest is a stick at rest, and with raw look the mouse is no
+/// stick at all in the world (players could not get past such a prompt).
 ///
 /// `pad`: the stand-in pad larp had before (Enter A, W A S D the left
 /// stick, I J K L the right, Z and C the triggers).
@@ -339,6 +345,10 @@ pub(crate) const ACTIONS: &[Action] = {
         pc("phone_down", Both, "Phone, D-pad down", &[ARROW_DOWN], Button(DOWN)),
         pc("phone_left", Both, "Phone, D-pad left", &[ARROW_LEFT], Button(LEFT)),
         pc("phone_right", Both, "Phone, D-pad right", &[ARROW_RIGHT], Button(RIGHT)),
+        pc("rs_up", Both, "Right stick up", b"I", Right(0, 1)),
+        pc("rs_down", Both, "Right stick down", b"K", Right(0, -1)),
+        pc("rs_left", Both, "Right stick left", b"J", Right(-1, 0)),
+        pc("rs_right", Both, "Right stick right", b"L", Right(1, 0)),
         pad("pad_a", "A", &[ENTER], Button(A)),
         pad("pad_b", "B", &[BACKSPACE], Button(B)),
         pad("pad_x", "X", b"X", Button(X)),
@@ -1136,6 +1146,28 @@ mod tests {
         // Opposite keys cancel.
         let s = press(&mut p, b"AD", 3);
         assert_eq!(s.left_x, 0.0);
+    }
+
+    #[test]
+    fn the_pc_layout_pushes_the_right_stick_by_keys_on_foot_and_in_a_vehicle() {
+        let mut p = pc();
+        // Both sticks pushed together, as the title asks for some things.
+        let s = press(&mut p, b"DJ", 0);
+        assert_eq!((s.left_x, s.right_x, s.right_y), (1.0, -1.0, 0.0));
+        let s = press(&mut p, b"IL", 1);
+        assert_eq!((s.right_x, s.right_y), (1.0, 1.0));
+        assert_eq!(press(&mut p, b"K", 2).right_y, -1.0);
+        // At a vehicle's wheel the same keys.
+        press(&mut p, &[CAPS], 10_000);
+        assert!(p.vehicle);
+        let s = press(&mut p, b"DJ", 20_000);
+        assert_eq!((s.left_x, s.right_x), (1.0, -1.0));
+        // With the mouse looking, a key held is a stick held: the mouse at
+        // rest adds nothing, and the stick stays out as long as the key.
+        let mut p = pad_with(Controls { steer_ms: 0, ..Controls::default() });
+        for now in [0, 100_000, 2_000_000] {
+            assert_eq!(p.step(b"J", &Mouse::default(), now, 0).right_x, -1.0);
+        }
     }
 
     #[test]
