@@ -613,8 +613,8 @@
     return '<p>' + ver + (t ? SEP + t : '') + '</p>';
   }
 
-  // the first start's note, measured on the tested PC
-  const FIRST_NOTE = 'The first start compiles the game’s pipelines: about 15 minutes on the tested PC (Ryzen 7 7800X3D, Radeon RX 7900 XTX). Later starts take seconds.';
+  // under the bar while pipelines compile (no time left: the early pace says nothing about the rest)
+  const COMPILE_NOTE = 'Compiling can be slow at first, then speeds up. The pipelines are kept, so later starts take seconds.';
 
   // the first start's one choice, kept until the folder is accepted
   let wantShortcut = true;
@@ -666,7 +666,7 @@
       if (b.compile) {
         figure = '<p class="figure">' + compileLine(b) + '</p>';
         actions = prepActions();
-        below = b.first ? '<p>' + esc(FIRST_NOTE) + '</p>' : copy;
+        below = '<p>' + esc(COMPILE_NOTE) + '</p>';
       } else {
         figure = '<p class="figure">The game runs in its own window.</p>';
         actions = '<div class="play is-on" role="status"><span class="live-dot" aria-hidden="true"></span>Playing' + SEP + '<span class="clock" data-clock="run">' +
@@ -676,7 +676,7 @@
     } else if (prep) {
       figure = '<p class="figure">' + compileLine(b) + '</p>';
       actions = prepActions();
-      below = b.first ? '<p>' + esc(FIRST_NOTE) + '</p>' : g.version ? '<p>Your copy <span class="n">' + esc(g.version) + '</span></p>' : '';
+      below = b.compile || b.first ? '<p>' + esc(COMPILE_NOTE) + '</p>' : g.version ? '<p>Your copy <span class="n">' + esc(g.version) + '</span></p>' : '';
     } else if (t) {
       const w = troubleWords(t);
       figure = '<div class="cause" role="alert">' + icon('x') + '<p class="say' + (w.clamp ? ' clamp' : '') + '">' + esc(w.say) + '</p>' +
@@ -795,21 +795,15 @@
 
   // ---------------------------------------------------------------- the bar the Play slab becomes
 
-  // Time left from the host's rate (pipelines a second over the last 12 s, once its samples span 5 s), once the batch
-  // has run 10 s.
-  function timeLeft(c) {
-    if (!c || !c.of || !(c.rate > 0) || since(c.began) < 10) return null;
-    return Math.max(0, (c.of - c.made) / c.rate - since(c.at));
-  }
   function soFar(iso) { const t = since(iso); return (t < 60 ? Math.round(t) + ' s' : Math.floor(t / 60) + ' min') + ' so far'; }
 
-  // the bar's own words: what on the left, the time on the right (the counts are in the line above it)
+  // the bar's own words: what on the left, the time on the right (the counts are in the line above it). Only the time
+  // so far, never a time left: the pace at the start is far slower than later on (an estimate from it said 100+ min),
+  // so COMPILE_NOTE says that instead.
   function meterWords(b) {
     const c = b.compile;
     if (!c) return { what: 'Starting the game', num: '', frac: 1 };
-    const left = timeLeft(c);
-    const num = left != null ? (left < 60 ? 'under a minute left' : 'about ' + Math.ceil(left / 60) + ' min left') : soFar(c.began);
-    return { what: 'Compiling pipelines', num: num, frac: c.of ? Math.min(1, c.made / c.of) : null };
+    return { what: 'Compiling pipelines', num: soFar(c.began), frac: c.of ? Math.min(1, c.made / c.of) : null };
   }
 
   function meter(b) {
