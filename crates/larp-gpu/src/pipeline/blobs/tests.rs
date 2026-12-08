@@ -10,6 +10,7 @@ const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
     driver: 10,
     pix: false,
+    runtime: 0,
 };
 const BLOB_A: &[u8] = b"driver blob made by A";
 const BLOB_B: &[u8] = b"driver blob made by B";
@@ -196,6 +197,11 @@ fn pix_change_preserves_both_blob_sets() {
 }
 
 #[test]
+fn runtime_change_preserves_both_blob_sets() {
+    a_b_a(WindowsIdentity { runtime: 616, ..A });
+}
+
+#[test]
 fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory() {
     let scratch = Scratch::new();
     let driver = Driver::default();
@@ -312,4 +318,16 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+#[test]
+fn the_shipped_runtime_keeps_the_folder_it_had() {
+    let root = Path::new("cache");
+    let folder = |identity| Store::new(root, Scope::NativeWindows(Some(identity))).entries.unwrap();
+    let adapter = blake3::Hash::from_bytes(A.adapter);
+    assert_eq!(folder(A), root.join(format!("blobs-windows-v1-{adapter}-000000000000000a-plain")));
+    assert_eq!(
+        folder(WindowsIdentity { runtime: 616, ..A }),
+        root.join(format!("blobs-windows-v1-{adapter}-000000000000000a-plain-sdk616"))
+    );
 }

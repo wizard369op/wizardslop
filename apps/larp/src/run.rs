@@ -25,8 +25,11 @@ pub fn run(
     // memory would fill it (Windows' bottom-up address randomization off):
     // first, before the title's file is read.
     larp_hle::keep_low_memory();
+    larp_hle::log_low_memory();
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    // The compiled pipelines kept when the console ends the run too.
+    larp_hle::modules::lifecycle::save_pipelines_at_console_close();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
@@ -57,6 +60,7 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir(if plain { "images/plain-saves" } else { "images" })?;
+    larp_hle::modules::d3d12x::pipelines_of_runtime(crate::agility::other_runtime());
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

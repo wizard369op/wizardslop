@@ -110,6 +110,9 @@ struct List {
     /// (title+0x32786) copies a pipeline's 32 bytes to +0x544..+0x564 and
     /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
+    /// (Here `pipeline_shadow` is +0x540..+0x560 and this starts at
+    /// +0x560: that copy's last 4 bytes land in this, as the asserts below
+    /// the type hold.)
     newer: [u32; 256],
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
@@ -147,6 +150,7 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+const _: () = assert!(offset_of!(List, newer) == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -287,11 +291,23 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
+/// Keep enough cleared draw states for the observed ~100-list gameplay load,
+/// without inheriting the much larger host-list retention ceiling.
+const SPARE_STATES_MOST: usize = 128;
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
+/// recording. At most [`SPARE_STATES_MOST`] of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+
+fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::State) -> bool {
+    if spare.len() >= SPARE_STATES_MOST {
+        return false;
+    }
+    spare.push(state);
+    true
+}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
@@ -361,9 +377,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
+                if !keep_spare_state(&mut spare, state) {
                     break;
                 }
             }
@@ -388,9 +402,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            let _ = keep_spare_state(&mut spare, state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -2806,3 +2818,19 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod spare_state_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_pool_is_bounded() {
+        let mut spare = Vec::with_capacity(SPARE_STATES_MOST + 1);
+        let mut kept = 0;
+        for _ in 0..=SPARE_STATES_MOST {
+            kept += usize::from(keep_spare_state(&mut spare, crate::draw::State::default()));
+        }
+        assert_eq!(spare.len(), SPARE_STATES_MOST);
+        assert_eq!(kept, SPARE_STATES_MOST);
+    }
+}

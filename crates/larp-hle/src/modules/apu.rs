@@ -506,6 +506,37 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 /// The pitches the converter takes (1/8 to 8/1).
 const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
 
+/// A ramp below this (2^-18 per output frame) is too small for the
+/// hardware's pitch step, which then holds the pitch where it is rather than
+/// creeping toward the target.
+const TINY_RAMP: f32 = 1.0 / 262_144.0;
+
+/// `LARP_APU_PITCH_HOLD=1`: a ramp below [`TINY_RAMP`] holds the pitch as
+/// the hardware does. Off: the pitch moves toward the target by the ramp
+/// however small it is (as before).
+fn pitch_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::audio::env_switch_on("LARP_APU_PITCH_HOLD"))
+}
+
+/// Commands whose ramp was below [`TINY_RAMP`] while the pitch was not at
+/// its target: logged at 1, 2, 4, 8.. of them.
+fn count_tiny_ramp(ramp: f32, pitch: f32, target: f32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TINY: AtomicU64 = AtomicU64::new(0);
+    let n = TINY.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            n,
+            ramp,
+            pitch,
+            target,
+            held = pitch_hold(),
+            "APU: pitch ramps below 2^-18 per frame (LARP_APU_PITCH_HOLD)"
+        );
+    }
+}
+
 /// A stream's sample-rate converter: `pitch` input frames per output frame,
 /// read between neighbouring input frames (linear), the pitch moving toward
 /// each command's target by its ramp rate per output frame.
@@ -535,10 +566,20 @@ impl Converter {
     /// input frame after its position); the input frames used up.
     // shortcut: linear interpolation, not the hardware's filter.
     fn run(&mut self, target: f32, ramp: f32) -> usize {
+        self.convert(target, ramp, pitch_hold())
+    }
+
+    /// [`Converter::run`], tiny ramps holding the pitch when `hold_tiny`.
+    fn convert(&mut self, target: f32, ramp: f32, hold_tiny: bool) -> usize {
         let channels = self.channels;
         let frames = self.input.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        let tiny = ramp > 0.0 && ramp < TINY_RAMP && self.pitch != target;
+        if tiny {
+            count_tiny_ramp(ramp, self.pitch, target);
+        }
+        let hold = tiny && hold_tiny;
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -547,9 +588,12 @@ impl Converter {
                 self.output.push_back(a + (b - a) * t);
             }
             self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
+            // No ramp: straight to the target; a tiny one, with the switch
+            // on: where it is.
             self.pitch = if ramp == 0.0 {
                 target
+            } else if hold {
+                self.pitch
             } else if self.pitch < target {
                 (self.pitch + ramp).min(target)
             } else {
@@ -733,6 +777,24 @@ mod tests {
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+    }
+
+    /// A ramp below 2^-18 per frame: held where it is with the switch on,
+    /// crept toward the target without it; a ramp of 2^-18 always moves.
+    #[test]
+    fn a_tiny_ramp_holds_the_pitch_with_the_switch() {
+        let tiny = TINY_RAMP / 2.0;
+        for (hold, ramp, moves) in [(true, tiny, false), (false, tiny, true), (true, TINY_RAMP, true)] {
+            let mut c = Converter::new(1, 1.0);
+            c.input.extend(std::iter::repeat_n(0.0, 4096));
+            c.convert(1.5, ramp, hold);
+            assert_eq!(c.pitch > 1.0, moves, "hold {hold}, ramp {ramp}: {}", c.pitch);
+        }
+        // No ramp still goes straight to the target.
+        let mut c = Converter::new(1, 1.0);
+        c.input.extend([0.0; 4]);
+        c.convert(1.5, 0.0, true);
+        assert_eq!(c.pitch, 1.5);
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {

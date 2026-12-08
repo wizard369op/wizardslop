@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -248,16 +248,106 @@ fn kept() -> MutexGuard<'static, BTreeMap<usize, usize>> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LowAsk {
+    Default,
+    Keep,
+    Leave,
+}
+
+#[derive(Clone, Copy)]
+struct LowMemoryOutcome {
+    probe: usize,
+    asked: LowAsk,
+    bytes: usize,
+    ranges: usize,
+    active: bool,
+}
+
+static LOW_INIT: OnceLock<LowMemoryOutcome> = OnceLock::new();
+
+fn parse_low_memory(bytes: &[u8]) -> LowAsk {
+    let trimmed = bytes.trim_ascii();
+    if trimmed == b"keep" {
+        LowAsk::Keep
+    } else if trimmed == b"leave" {
+        LowAsk::Leave
+    } else {
+        LowAsk::Default
+    }
+}
+
+/// Reads `LARP_LOW_MEMORY` into a stack buffer with zero heap allocations so
+/// [`keep_low_memory`] can run before mimalloc reserves its first arena.
+fn read_low_memory_asked() -> LowAsk {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    // SAFETY: `kernel32.dll` is loaded in every Win32 process and exports `GetEnvironmentVariableA`.
+    let Some(proc) = (unsafe {
+        let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if k32.is_null() {
+            None
+        } else {
+            GetProcAddress(k32, c"GetEnvironmentVariableA".as_ptr().cast())
+        }
+    }) else {
+        return LowAsk::Default;
+    };
+    // SAFETY: matches Win32 `GetEnvironmentVariableA` signature.
+    let get_env: unsafe extern "system" fn(*const u8, *mut u8, u32) -> u32 =
+        unsafe { std::mem::transmute(proc) };
+    let mut buf = [0u8; 64];
+    // SAFETY: NUL-terminated name and valid stack buffer.
+    let len = unsafe {
+        get_env(c"LARP_LOW_MEMORY".as_ptr().cast(), buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return LowAsk::Default;
+    }
+    parse_low_memory(&buf[..len])
+}
+
 /// Keeps the free part of the low 4 GiB for the title's 32-bit memory when
 /// the host's own memory lands there: a reservation of the host's choice,
 /// made and let go, below 4 GiB (see above). Not under Wine, whose own
 /// placement of memory nothing here has looked at. `LARP_LOW_MEMORY=keep`
-/// keeps it whatever the reservation's place, `leave` never. Call first
-/// thing in a run, before the host's big allocations (the title's file and
-/// its patched copy are read next).
+/// keeps it whatever the reservation's place, `leave` never. Safe to call
+/// as the very first line of `main()` (idempotent, zero heap allocations
+/// before reserving low placeholders, defers tracing to [`log_low_memory`]).
 pub fn keep_low_memory() {
-    let asked = std::env::var("LARP_LOW_MEMORY").ok();
-    let asked = asked.as_deref().map(str::trim);
+    let _ = LOW_INIT.get_or_init(init_low_memory);
+}
+
+/// Emits the [`keep_low_memory`] status log once, after tracing is ready.
+pub fn log_low_memory() {
+    let outcome = *LOW_INIT.get_or_init(init_low_memory);
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        if !outcome.active {
+            tracing::debug!(
+                probe = format_args!("{:#x}", outcome.probe),
+                "low memory: left to the system (the host's memory lands above 4 GiB, or LARP_LOW_MEMORY=leave)"
+            );
+            return;
+        }
+        let asked = match outcome.asked {
+            LowAsk::Keep => "keep",
+            LowAsk::Leave => "leave",
+            LowAsk::Default => "",
+        };
+        tracing::info!(
+            probe = format_args!("{:#x}", outcome.probe),
+            asked,
+            kept_mb = outcome.bytes >> 20,
+            ranges = outcome.ranges,
+            "low memory: the host's own memory lands in the low 4 GiB (Windows' bottom-up address randomization \
+             is off for this program); its free part is kept for the title's 32-bit memory"
+        );
+    });
+}
+
+fn init_low_memory() -> LowMemoryOutcome {
+    let asked = read_low_memory_asked();
     // SAFETY: a plain reservation of the host's choice, let go at once.
     let probe = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
     if probe != 0 {
@@ -266,27 +356,44 @@ pub fn keep_low_memory() {
     }
     let low = probe != 0 && probe < LOW_END;
     let keep = match asked {
-        Some("keep") => true,
-        Some("leave") => false,
-        _ => low && !on_wine(),
+        LowAsk::Keep => true,
+        LowAsk::Leave => false,
+        LowAsk::Default => low && !on_wine(),
     };
     if !keep {
-        tracing::debug!(
-            probe = format_args!("{probe:#x}"),
-            "low memory: left to the system (the host's memory lands above 4 GiB, or LARP_LOW_MEMORY=leave)"
-        );
-        return;
+        return LowMemoryOutcome {
+            probe,
+            asked,
+            bytes: 0,
+            ranges: 0,
+            active: false,
+        };
     }
-    let (bytes, ranges) = keep_free(&mut kept());
+    let (mut bytes, mut ranges) = (0usize, 0usize);
+    let mut at = PAGE;
+    // Reserve every free low-4 GiB range into a stack batch before acquiring
+    // `KEPT` (`BTreeMap`), so the allocator's first arena cannot land in low VA.
+    while at < LOW_END {
+        let mut batch = [(0usize, 0usize); 512];
+        let (n, batch_bytes, next) = reserve_free_batch(at, &mut batch);
+        bytes += batch_bytes;
+        ranges += n;
+        if n > 0 {
+            let mut map = kept();
+            for &(from, len) in &batch[..n] {
+                map.insert(from, len);
+            }
+        }
+        at = next;
+    }
     KEEPING.store(true, Ordering::Release);
-    tracing::info!(
-        probe = format_args!("{probe:#x}"),
-        asked = asked.unwrap_or(""),
-        kept_mb = bytes >> 20,
+    LowMemoryOutcome {
+        probe,
+        asked,
+        bytes,
         ranges,
-        "low memory: the host's own memory lands in the low 4 GiB (Windows' bottom-up address randomization \
-         is off for this program); its free part is kept for the title's 32-bit memory"
-    );
+        active: true,
+    }
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
@@ -299,21 +406,23 @@ fn on_wine() -> bool {
     }
 }
 
-/// Reserves every free range of the low 4 GiB (its whole 64 KiB blocks) as
-/// a placeholder into `kept`: the bytes and ranges it kept.
-fn keep_free(kept: &mut BTreeMap<usize, usize>) -> (usize, usize) {
-    let (mut bytes, mut ranges) = (0, 0);
-    // (the first 64 KiB are never given out)
-    let mut at = PAGE;
-    while at < LOW_END {
+/// Scans `[at, LOW_END)` reserving free 64 KiB-aligned ranges into `out` as
+/// placeholders until `out` fills or `LOW_END` is reached. Returns
+/// `(filled, bytes_reserved, next_at)` without heap allocations.
+fn reserve_free_batch(mut at: usize, out: &mut [(usize, usize)]) -> (usize, usize, usize) {
+    let (mut count, mut bytes) = (0usize, 0usize);
+    while at < LOW_END && count < out.len() {
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: queries the process's own address space into `info`.
         if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
+            return (count, bytes, LOW_END);
         }
         let start = info.BaseAddress as usize;
         let past = start + info.RegionSize;
+        if past <= at {
+            return (count, bytes, LOW_END);
+        }
         if info.State == MEM_FREE {
             let (from, to) = (start.next_multiple_of(PAGE), past.min(LOW_END) / PAGE * PAGE);
             if to > from {
@@ -331,13 +440,32 @@ fn keep_free(kept: &mut BTreeMap<usize, usize>) -> (usize, usize) {
                     )
                 };
                 if got as usize == from {
-                    kept.insert(from, to - from);
+                    out[count] = (from, to - from);
+                    count += 1;
                     bytes += to - from;
-                    ranges += 1;
                 }
             }
         }
         at = past;
+    }
+    (count, bytes, at)
+}
+
+/// Reserves every free range of the low 4 GiB (its whole 64 KiB blocks) as
+/// a placeholder into `kept`: the bytes and ranges it kept.
+fn keep_free(kept: &mut BTreeMap<usize, usize>) -> (usize, usize) {
+    let (mut bytes, mut ranges) = (0usize, 0usize);
+    // (the first 64 KiB are never given out)
+    let mut at = PAGE;
+    while at < LOW_END {
+        let mut batch = [(0usize, 0usize); 512];
+        let (n, batch_bytes, next) = reserve_free_batch(at, &mut batch);
+        bytes += batch_bytes;
+        ranges += n;
+        for &(from, len) in &batch[..n] {
+            kept.insert(from, len);
+        }
+        at = next;
     }
     (bytes, ranges)
 }
@@ -1758,5 +1886,27 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod low_memory_tests {
+    use super::{LowAsk, keep_low_memory, parse_low_memory};
+
+    #[test]
+    fn parses_low_memory_override_trimmed() {
+        assert_eq!(parse_low_memory(b"keep"), LowAsk::Keep);
+        assert_eq!(parse_low_memory(b" keep \r\n"), LowAsk::Keep);
+        assert_eq!(parse_low_memory(b"leave"), LowAsk::Leave);
+        assert_eq!(parse_low_memory(b"\tleave "), LowAsk::Leave);
+        assert_eq!(parse_low_memory(b""), LowAsk::Default);
+        assert_eq!(parse_low_memory(b"   "), LowAsk::Default);
+        assert_eq!(parse_low_memory(b"other"), LowAsk::Default);
+    }
+
+    #[test]
+    fn keep_low_memory_is_idempotent() {
+        keep_low_memory();
+        keep_low_memory();
     }
 }

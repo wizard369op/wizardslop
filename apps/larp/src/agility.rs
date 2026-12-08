@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// written.)
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(SHIPPED);
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
@@ -50,6 +50,18 @@ pub fn choose() {
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
 }
+
+/// The runtime's SDK version where it is not the one shipped in `D3D12\`
+/// ([`choose`]), `None` where it is: the compiled pipelines of another
+/// runtime are kept in a folder of their own (`larp_gpu` `pipeline::blobs`).
+pub fn other_runtime() -> Option<u32> {
+    let version = D3D12SDKVersion.load(Ordering::Relaxed);
+    (version != SHIPPED).then_some(version)
+}
+
+/// The version of the runtime shipped in `D3D12\`: [`D3D12SDKVersion`]'s
+/// first value.
+const SHIPPED: u32 = 620;
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.

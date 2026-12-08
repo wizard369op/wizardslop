@@ -191,6 +191,7 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    forget_carries(block.apu, block.apu + block.layout.size() as u32);
     if block.locked {
         unlock_audio_pages(ptr, block.layout.size());
     }
@@ -201,7 +202,7 @@ fn heap_free(ptr: *mut u8) {
 
 /// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
 /// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
+pub(crate) fn env_switch_on(name: &str) -> bool {
     match std::env::var(name) {
         Ok(v) => {
             let v = v.trim();
@@ -545,11 +546,15 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //
 // The overlap buffer (word 8) is how one voice's consecutive contexts go
 // on from each other: the title copies it from one to the next. A context
-// with one keeps what its decoder carries there when its input runs out
-// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
-// flushing it into the output; a context enabled with one written so goes
-// on from it, so the seam is not decoded from a cold state. Only inside
-// the heap block holding the buffer.
+// with one keeps what its decoder carries (`Carry`) when its input runs
+// out, instead of flushing it into the output; a context enabled with one
+// so marked goes on from it, so the seam is not decoded from a cold state.
+// The carry itself (522 bytes mono, 1,034 stereo) is larger than the
+// buffer the title sets aside (256 bytes mono, 512 stereo), usually carved
+// out of a larger block next to its other audio data: it stays on our
+// side, and the buffer gets only a 12-byte tag naming it. The title copies
+// the buffer as bytes, so the tag goes with the copy, and the carry is
+// found by the tag, wherever the copy is.
 // shortcut: a voice that ends on a context with an overlap buffer loses
 // its last half frame (5 ms at 48 kHz), which the next context would have
 // added to.
@@ -567,58 +572,189 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
-/// The overlap buffer's layout: a tag, the channel count, a byte unused,
-/// each of two channels' last block length, then half a frame per channel,
-/// interleaved.
-const CARRY_TAG: [u8; 4] = *b"VXO1";
-const CARRY_HEADER: usize = 10;
+/// The tag written at the start of an overlap buffer: a magic, the number
+/// of the carry kept on our side (little-endian), the channel count and
+/// three zero bytes. It is the only part of the buffer we write, well
+/// inside the smallest buffer a title sets aside (256 bytes).
+const CARRY_TAG: [u8; 4] = *b"VXO2";
+const CARRY_TAG_BYTES: usize = 12;
 
-fn carry_bytes(channels: usize) -> usize {
-    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
+/// Carries kept for the contexts that go on from them, at most this many:
+/// past it the oldest is forgotten (that seam is then decoded cold).
+const CARRIES_KEPT: usize = 256;
+
+/// A carry kept on our side.
+struct Kept {
+    /// The device address of the overlap buffer it was kept for.
+    address: u32,
+    channels: usize,
+    carry: xma::Carry,
 }
 
-/// Keeps what `decoder` carries in the context's overlap buffer: whether
-/// it was kept (there is a buffer, and its heap block holds all of it).
+struct Carries {
+    /// The number the next carry gets (never 0).
+    next: u32,
+    /// By number: numbers only grow, so the first is the oldest.
+    kept: BTreeMap<u32, Kept>,
+}
+
+static CARRIES: Mutex<Carries> = Mutex::new(Carries {
+    next: 1,
+    kept: BTreeMap::new(),
+});
+
+/// What happened to seam carries and voices, for the XMA line
+/// ([`xma_line`]): voices enabled, carries kept, gone on from, tagged but
+/// not gone on from (taken already, forgotten, of other channels), dropped as
+/// the oldest past [`CARRIES_KEPT`], forgotten with their block; and of the
+/// voices enabled: those with an overlap buffer, those whose buffer lies
+/// outside the heap, and those whose buffer is one a carry was kept for but
+/// holds no tag any more (the title wrote over it). Then: inputs that ran
+/// out with their overlap tail played, and frames that cross into the other
+/// input buffer: in all, joined across the two, and dropped because the
+/// other buffer was not ready.
+static XMA_COUNTS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+const VOICES: usize = 0;
+const KEPT: usize = 1;
+const RESUMED: usize = 2;
+const NOT_FOUND: usize = 3;
+const DROPPED: usize = 4;
+const FORGOTTEN: usize = 5;
+const WITH_BUFFER: usize = 6;
+const OUTSIDE_HEAP: usize = 7;
+const UNTAGGED_KEPT: usize = 8;
+const TAILS_PLAYED: usize = 9;
+const STRADDLES: usize = 10;
+const JOINED: usize = 11;
+const NOT_READY: usize = 12;
+
+fn count(what: usize, n: u64) {
+    XMA_COUNTS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Once a minute, and only when something changed: the XMA counts, so a
+/// release build's log shows the decoder at work and its seams carried.
+fn xma_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<(Instant, [u64; 13])>> = Mutex::new(None);
+    let mut last = lock(&LAST);
+    let now = XMA_COUNTS.each_ref().map(|c| c.load(Relaxed));
+    match *last {
+        Some((at, _)) if at.elapsed().as_secs() < 60 => return,
+        Some((_, seen)) if seen == now => {}
+        _ => tracing::info!(
+            "XMA: voices enabled {} ({} with an overlap buffer, {} of them outside the heap, {} whose buffer had a carry \
+             kept but no tag left); seam carries kept {}, gone on from {}, tagged but not gone on from {}, dropped as \
+             the oldest {}, forgotten with their block {}, held now {}; inputs ended with their tail played {}; frames \
+             crossing into the other input buffer {} (joined {}, the other buffer not ready {})",
+            now[VOICES],
+            now[WITH_BUFFER],
+            now[OUTSIDE_HEAP],
+            now[UNTAGGED_KEPT],
+            now[KEPT],
+            now[RESUMED],
+            now[NOT_FOUND],
+            now[DROPPED],
+            now[FORGOTTEN],
+            lock(&CARRIES).kept.len(),
+            now[TAILS_PLAYED],
+            now[STRADDLES],
+            now[JOINED],
+            now[NOT_READY],
+        ),
+    }
+    *last = Some((Instant::now(), now));
+}
+
+fn carry_tag(number: u32, channels: usize) -> [u8; CARRY_TAG_BYTES] {
+    let mut tag = [0; CARRY_TAG_BYTES];
+    tag[..4].copy_from_slice(&CARRY_TAG);
+    tag[4..8].copy_from_slice(&number.to_le_bytes());
+    tag[8] = channels as u8;
+    tag
+}
+
+/// The carry number and channel count a tag names, if it is one.
+fn read_carry_tag(bytes: &[u8]) -> Option<(u32, usize)> {
+    let tag: &[u8; CARRY_TAG_BYTES] = bytes.get(..CARRY_TAG_BYTES)?.try_into().ok()?;
+    (tag[..4] == CARRY_TAG && tag[9..] == [0; 3])
+        .then(|| (u32::from_le_bytes([tag[4], tag[5], tag[6], tag[7]]), usize::from(tag[8])))
+}
+
+/// Keeps what `decoder` carries for the context that goes on from this
+/// one, and tags the context's overlap buffer with it: whether it was kept
+/// (there is a buffer, inside the heap). A carry kept before for the same
+/// buffer is replaced: its tag there is overwritten.
 fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     let address = context.get(8);
     let channels = decoder.channels();
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
+    let Some(out) = heap_bytes(address, CARRY_TAG_BYTES) else {
         return false;
     };
-    let carry = decoder.carry();
-    out[..4].copy_from_slice(&CARRY_TAG);
-    out[4] = channels as u8;
-    out[5] = 0;
-    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
-    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
-    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
-        pair.copy_from_slice(&s.to_le_bytes());
+    let mut carries = lock(&CARRIES);
+    let number = carries.next;
+    carries.next = carries.next.checked_add(1).unwrap_or(1);
+    carries.kept.retain(|_, k| k.address != address);
+    while carries.kept.len() >= CARRIES_KEPT {
+        carries.kept.pop_first();
+        count(DROPPED, 1);
     }
+    carries.kept.insert(number, Kept { address, channels, carry: decoder.carry() });
+    count(KEPT, 1);
+    out.copy_from_slice(&carry_tag(number, channels));
     true
 }
 
-/// A decoder that goes on from what the context's overlap buffer holds, if
-/// a context of the same channels kept it there; the tag is cleared, so a
-/// buffer is gone on from once.
+/// A decoder that goes on from the carry the context's overlap buffer is
+/// tagged with (by the context that kept it, or copied by the title from
+/// that context's buffer), if it is of the same channels. The carry is
+/// taken and the tag cleared, so a carry is gone on from once.
 fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma::Decoder> {
     let address = context.get(8);
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, carry_bytes(channels))?;
-    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
+    count(WITH_BUFFER, 1);
+    let Some(bytes) = heap_bytes(address, CARRY_TAG_BYTES) else {
+        count(OUTSIDE_HEAP, 1);
         return None;
-    }
-    let carry = xma::Carry {
-        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
-        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
     };
-    bytes[..4].fill(0);
+    let Some((number, tagged)) = read_carry_tag(bytes) else {
+        if lock(&CARRIES).kept.values().any(|k| k.address == address) {
+            count(UNTAGGED_KEPT, 1);
+        }
+        return None;
+    };
+    let kept = (tagged == channels)
+        .then(|| {
+            bytes[..4].fill(0);
+            lock(&CARRIES).kept.remove(&number)
+        })
+        .flatten()
+        .filter(|k| k.channels == channels);
     let mut decoder = xma::Decoder::new(channels, rate);
-    decoder.resume(&carry).then_some(decoder)
+    match kept {
+        Some(kept) if decoder.resume(&kept.carry) => {
+            count(RESUMED, 1);
+            Some(decoder)
+        }
+        _ => {
+            count(NOT_FOUND, 1);
+            None
+        }
+    }
+}
+
+/// Forgets the carries kept for overlap buffers in a heap block the title
+/// freed (`start..end`, device addresses).
+fn forget_carries(start: u32, end: u32) {
+    let mut carries = lock(&CARRIES);
+    let before = carries.kept.len();
+    carries.kept.retain(|_, k| !(start..end).contains(&k.address));
+    count(FORGOTTEN, (before - carries.kept.len()) as u64);
 }
 
 struct Voice {
@@ -641,6 +777,8 @@ struct Trace {
     peak: i16,
     /// Milliseconds after enabling when the input ran out.
     ended_ms: Option<u128>,
+    /// Where `LARP_AUDIO_DUMP` writes this voice's output.
+    dump: Option<super::audiodump::Track>,
 }
 
 /// Counts read commands independently of the decoder's state.
@@ -817,6 +955,8 @@ impl Xma {
         dump_input(index, words);
         // Going on from the context before it, if that one kept its carry.
         let decoder = resume_carry(words, words.channels(), words.rate());
+        count(VOICES, 1);
+        let resumed = if decoder.is_some() { "carry" } else { "" };
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
@@ -832,6 +972,7 @@ impl Xma {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                dump: super::audiodump::start(index, words.channels(), words.rate(), resumed),
             },
         });
         drop(voice);
@@ -852,6 +993,7 @@ impl Xma {
             return;
         };
         let t = &voice.trace;
+        super::audiodump::mark(t.dump, "stop", voice.pcm.len() / words.channels(), "");
         tracing::debug!(
             index,
             ms = t.since.elapsed().as_millis(),
@@ -951,6 +1093,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
     }
+    super::audiodump::samples(voice.trace.dump, out);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
     true
@@ -990,15 +1133,25 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: what the decoder carries goes to the overlap
             // buffer for the context after this one (the decoder keeps it
-            // too, should the title refill this one); without a buffer, the
-            // overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder
-                && !save_carry(context.words, decoder)
-            {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
-            }
+            // too, should the title refill this one); without a buffer, or
+            // with `LARP_XMA_FLUSH_TAIL`, the overlap tail, then nothing.
+            let ahead = voice.pcm.len() / channels;
+            let what = match &mut voice.decoder {
+                Some(decoder) if !flush_tail() && save_carry(context.words, decoder) => "kept",
+                Some(decoder) => {
+                    let mut tail = Vec::new();
+                    if flush_tail() {
+                        decoder.flush_windowed(&mut tail);
+                    } else {
+                        decoder.flush(&mut tail);
+                    }
+                    voice.pcm.extend(tail);
+                    count(TAILS_PLAYED, 1);
+                    "flushed"
+                }
+                None => "nothing",
+            };
+            super::audiodump::mark(voice.trace.dump, "end", ahead, what);
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -1022,25 +1175,19 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = xma::read_frame(data, at) else {
-        // This input is used up.
+        // This input is used up, unless its last frame goes on in the other
+        // buffer: that frame is joined across the two
+        // (`LARP_XMA_STRADDLE`), or dropped.
+        if xma::runs_past_end(data, at) {
+            count(STRADDLES, 1);
+            if join_straddler(context, voice, current, data, at) {
+                return true;
+            }
+        }
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
-    voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
-        voice.trace.bad_frames += 1;
-        if voice.trace.bad_frames <= 2 {
-            tracing::debug!(
-                at,
-                bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
-                %e,
-                "XMA frame did not decode"
-            );
-        }
-    }
+    let mut pcm = decode_frame(voice, channels, context.rate(), &frame);
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
@@ -1071,6 +1218,116 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     }
     context.set_field(2, 0, 26, next as u32);
     true
+}
+
+/// One frame decoded (its samples, interleaved), counted in the voice's
+/// trace.
+fn decode_frame(voice: &mut Voice, channels: usize, rate: u32, frame: &xma::Frame) -> Vec<i16> {
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate));
+    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.trace.frames += 1;
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+        voice.trace.bad_frames += 1;
+        super::audiodump::mark(voice.trace.dump, "bad", voice.pcm.len() / channels, "");
+        if voice.trace.bad_frames <= 2 {
+            tracing::debug!(
+                at = frame.start,
+                bits = frame.bits,
+                head = ?&frame.data[..frame.data.len().min(8)],
+                %e,
+                "XMA frame did not decode"
+            );
+        }
+    }
+    pcm
+}
+
+/// `LARP_XMA_FLUSH_TAIL=1`: a voice whose input runs out plays its overlap
+/// tail rather than keeping it for a context that may go on from it, and
+/// plays it windowed, as a frame of silence after it would (it falls to
+/// nothing instead of stopping on a jump), whether or not it has an overlap
+/// buffer. A title that writes over the overlap buffer before it reuses it
+/// never picks a kept tail up, so without the switch the voice ends on a
+/// cut there.
+fn flush_tail() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_XMA_FLUSH_TAIL"))
+}
+
+/// `LARP_XMA_STRADDLE=1`: a frame that begins near the end of one input
+/// buffer and goes on in the other is decoded from the two together,
+/// rather than dropped (a frame of silence and a jump at that seam).
+fn join_straddlers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_XMA_STRADDLE"))
+}
+
+/// The frame at bit `at` of input `current` (`data`) runs past its end.
+/// With the switch on and the other input ready, it is decoded from the
+/// packets it starts in up to the end of this input followed by the other
+/// input, which becomes the current one, at the frame after it. False
+/// when it is not joined (the caller drops it).
+fn join_straddler(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u32, data: &[u8], at: usize) -> bool {
+    if !join_straddlers() {
+        super::audiodump::mark(voice.trace.dump, "straddle", voice.pcm.len() / context.channels(), "dropped");
+        return false;
+    }
+    let other = 1 - current;
+    let (address, packets) = match other {
+        0 => (context.get(5), context.field(0, 0, 12)),
+        _ => (context.get(6), context.field(1, 0, 12)),
+    };
+    let next_data = (context.field(0, 20 + other, 1) != 0)
+        .then(|| heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES))
+        .flatten();
+    let Some(next_data) = next_data else {
+        count(NOT_READY, 1);
+        super::audiodump::mark(voice.trace.dump, "straddle", voice.pcm.len() / context.channels(), "not-ready");
+        return false;
+    };
+    let Some((frame, next)) = join_frame(data, at, next_data) else {
+        super::audiodump::mark(voice.trace.dump, "straddle", voice.pcm.len() / context.channels(), "unreadable");
+        return false;
+    };
+    let channels = context.channels();
+    let ahead = voice.pcm.len() / channels;
+    let pcm = decode_frame(voice, channels, context.rate(), &frame);
+    let skip = (voice.skip * channels).min(pcm.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(&pcm[skip..]);
+    count(JOINED, 1);
+    super::audiodump::mark(voice.trace.dump, "straddle", ahead, "joined");
+    context.set_field(0, 20 + current, 1, 0);
+    context.set_field(4, 31, 1, other);
+    match next {
+        Some(next) => context.set_field(2, 0, 26, next as u32),
+        // Nothing after it in the other input either.
+        None => {
+            context.set_field(0, 20 + other, 1, 0);
+            context.set_field(2, 0, 26, 0);
+        }
+    }
+    true
+}
+
+/// The frame at bit `at` of `data`, read on into `next_data`, and where the
+/// frame after it begins in `next_data` (`None`: no further frame there).
+fn join_frame(data: &[u8], at: usize, next_data: &[u8]) -> Option<(xma::Frame, Option<usize>)> {
+    const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+    let first = at / PACKET_BITS;
+    let mut joined = data.get(first * xma::PACKET_BYTES..)?.to_vec();
+    let count = joined.len() / xma::PACKET_BYTES;
+    // Other streams' packets past this input's end are not there: from its
+    // last packets, the stream goes on at the other input's first.
+    for k in 0..count {
+        let skip = &mut joined[k * xma::PACKET_BYTES + 3];
+        *skip = (*skip).min((count - 1 - k) as u8);
+    }
+    joined.extend_from_slice(next_data);
+    let frame = xma::read_frame(&joined, at - first * PACKET_BITS)?;
+    let edge = count * PACKET_BITS;
+    let next = frame.next.and_then(|n| n.checked_sub(edge)).filter(|&n| n >= 32);
+    Some((frame, next))
 }
 
 /// `LARP_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
@@ -1182,6 +1439,7 @@ fn wake_decoder() {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
                         xma().pump(&mut busy);
+                        xma_line();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
@@ -1767,6 +2025,7 @@ mod tests {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                dump: None,
             },
         }
     }
@@ -2112,6 +2371,7 @@ mod tests {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                dump: None,
             },
         };
         let ring = Mutex::new(Taken::default());
@@ -2125,8 +2385,13 @@ mod tests {
         // Six frames, and no tail: it went to the buffer.
         assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);
         // SAFETY: the buffer just allocated.
-        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), carry_bytes(1)) };
-        assert_eq!((&kept[..4], kept[4]), (&CARRY_TAG[..], 1));
+        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), 0x800) };
+        let (number, channels) = read_carry_tag(kept).expect("tagged");
+        assert_eq!(channels, 1);
+        assert!(lock(&CARRIES).kept.contains_key(&number));
+        // Only the tag is written: the rest of the buffer, and what lies
+        // after the smallest buffer a title sets aside, are left alone.
+        assert!(kept[CARRY_TAG_BYTES..].iter().all(|&b| b == 0));
 
         // The next context, given the same buffer, goes on from it; once.
         let mut next = [0u32; 16];
@@ -2136,11 +2401,101 @@ mod tests {
         let following = following.snapshot(&lock(&ring));
         assert!(resume_carry(following, 1, following.rate()).is_some());
         assert!(resume_carry(following, 1, following.rate()).is_none(), "gone on from once");
+        assert!(!lock(&CARRIES).kept.contains_key(&number), "taken");
         // A context of other channels does not take it.
         save_carry(decoding.words, voice.decoder.as_ref().unwrap());
         assert!(resume_carry(following, 2, 48_000).is_none());
         ApuFree(input);
         ApuFree(overlap);
+    }
+
+    /// The title copies an overlap buffer as bytes into the next context's
+    /// own buffer: the copy names the same carry, and the next context goes
+    /// on from it. The bytes next to a 256-byte buffer are never written.
+    #[test]
+    fn a_copied_overlap_buffer_names_the_same_carry() {
+        let _serial = lock(&CONTEXT_TESTS);
+        // One block holding two 256-byte buffers back to back, as a title
+        // carves them out of its audio memory.
+        let (mut block, mut block_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut block, &mut block_apu, 0x200, 0x80, 1), S_OK);
+        // SAFETY: just allocated.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(block.cast::<u8>(), 0x200) };
+        bytes[0x100..].fill(0x5a);
+
+        let mut decoder = xma::Decoder::new(1, 48_000);
+        let mut pcm = Vec::new();
+        let stream = silent_stream();
+        let at = 32 + xma::packet(&stream, 0).map_or(0, |p| p.first_frame_bit as usize);
+        let frame = xma::read_frame(&stream, at).unwrap();
+        let _ = decoder.decode(&frame.data, frame.bits, &mut pcm);
+
+        let mut words = [0u32; 16];
+        let first = Context(words.as_mut_ptr());
+        first.set(1, 3 << 27);
+        first.set(8, block_apu);
+        let ring = Mutex::new(Taken::default());
+        let first = first.snapshot(&lock(&ring));
+        assert!(save_carry(first, &decoder));
+        assert!(bytes[0x100..].iter().all(|&b| b == 0x5a), "next buffer left alone");
+
+        // The title copies the first buffer into the second.
+        bytes.copy_within(..0x100, 0x100);
+        let mut next = [0u32; 16];
+        let second = Context(next.as_mut_ptr());
+        second.set(1, 3 << 27);
+        second.set(8, block_apu + 0x100);
+        let second = second.snapshot(&lock(&ring));
+        let counted = |what: usize| XMA_COUNTS[what].load(std::sync::atomic::Ordering::Relaxed);
+        let (resumed_before, missed_before) = (counted(RESUMED), counted(NOT_FOUND));
+        let resumed = resume_carry(second, 1, 48_000).expect("found by the copied tag");
+        assert_eq!(resumed.carry(), decoder.carry());
+        // The original names a carry that is gone now.
+        assert!(resume_carry(first, 1, 48_000).is_none());
+        // Counted for the XMA line (other tests count too: at least these).
+        assert!(counted(RESUMED) > resumed_before);
+        assert!(counted(NOT_FOUND) > missed_before);
+
+        // Freeing the block forgets what was kept for its buffers.
+        assert!(save_carry(first, &decoder));
+        let (number, _) = read_carry_tag(bytes).unwrap();
+        ApuFree(block);
+        assert!(!lock(&CARRIES).kept.contains_key(&number));
+    }
+
+    #[test]
+    fn carry_tags_round_trip_and_reject_other_bytes() {
+        let tag = carry_tag(0x1234_5678, 2);
+        assert_eq!(read_carry_tag(&tag), Some((0x1234_5678, 2)));
+        assert_eq!(read_carry_tag(&tag[..8]), None, "too short");
+        let mut other = tag;
+        other[0] = b'X';
+        assert_eq!(read_carry_tag(&other), None);
+        let mut other = tag;
+        other[11] = 1;
+        assert_eq!(read_carry_tag(&other), None);
+        assert!(CARRY_TAG_BYTES <= 16);
+    }
+
+    #[test]
+    fn kept_carries_are_bounded() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut block, mut block_apu) = (std::ptr::null_mut(), 0);
+        let count = CARRIES_KEPT as u32 + 8;
+        assert_eq!(ApuAlloc(&mut block, &mut block_apu, count * 0x100, 0x80, 1), S_OK);
+        let decoder = xma::Decoder::new(1, 48_000);
+        let ring = Mutex::new(Taken::default());
+        for i in 0..count {
+            let mut words = [0u32; 16];
+            let context = Context(words.as_mut_ptr());
+            context.set(8, block_apu + i * 0x100);
+            assert!(save_carry(context.snapshot(&lock(&ring)), &decoder));
+        }
+        assert!(lock(&CARRIES).kept.len() <= CARRIES_KEPT);
+        ApuFree(block);
+        let carries = lock(&CARRIES);
+        let end = block_apu + count * 0x100;
+        assert!(!carries.kept.values().any(|k| (block_apu..end).contains(&k.address)));
     }
 
     /// A loop over the first two frames, which ends after the second
@@ -2182,6 +2537,7 @@ mod tests {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                dump: None,
             },
         };
         let ring = Mutex::new(Taken::default());
@@ -2290,6 +2646,52 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    /// A frame that begins in input A's last packet and ends in input B's
+    /// first is read whole from the two, whatever A's last packets say of
+    /// other streams' packets after them; the frame after it is found in B.
+    #[test]
+    fn a_straddling_frame_is_joined_across_the_two_inputs() {
+        const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+        fn put(data: &mut [u8], at: usize, width: usize, value: u32) {
+            for i in 0..width {
+                if value >> (width - 1 - i) & 1 == 1 {
+                    data[(at + i) / 8] |= 0x80 >> ((at + i) % 8);
+                }
+            }
+        }
+        let header = |frames: u32, first: u32, skip: u32| (frames << 26) | (first << 11) | skip;
+        let mut a = vec![0u8; 2 * xma::PACKET_BYTES];
+        put(&mut a, 0, 32, header(1, 0, 0));
+        put(&mut a, 32, 15, 16_704);
+        // Its last packet says three of other streams follow: not in A.
+        put(&mut a, PACKET_BITS, 32, header(2, 352, 3));
+        put(&mut a, PACKET_BITS + 32 + 352, 15, 10_000);
+        let straddler = PACKET_BITS + 32 + 10_352;
+        put(&mut a, straddler, 15, 9_000);
+        for i in 0..1000 {
+            put(&mut a, straddler + 15 + i * 3, 3, 0b101);
+        }
+        let left = 2 * PACKET_BITS - straddler;
+        let mut b = vec![0u8; xma::PACKET_BYTES];
+        put(&mut b, 0, 32, header(1, (9_000 - left) as u32, 0));
+        put(&mut b, 32 + 9_000 - left, 15, 100);
+        assert!(xma::read_frame(&a, straddler).is_none());
+        assert!(xma::runs_past_end(&a, straddler));
+        let (frame, next) = join_frame(&a, straddler, &b).expect("joined");
+        assert_eq!(frame.bits, 9_000);
+        assert_eq!(next, Some(32 + 9_000 - left));
+        // The same bits as one buffer of both, with no other streams.
+        let mut whole = [a.clone(), b.clone()].concat();
+        whole[xma::PACKET_BYTES + 3] = 0;
+        assert_eq!(frame.data, xma::read_frame(&whole, straddler).unwrap().data);
+        // Nothing after it in B: no next frame.
+        let mut short = b.clone();
+        short[..4].copy_from_slice(&header(0, (9_000 - left) as u32, 0).to_be_bytes());
+        short[4..].fill(0);
+        let (_, next) = join_frame(&a, straddler, &short).expect("joined");
+        assert_eq!(next, None);
     }
 }
 

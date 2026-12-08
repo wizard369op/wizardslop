@@ -405,6 +405,27 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Keeps the compiled host pipelines for the next run when the console
+/// ends this one (its close, Ctrl+C or Ctrl+Break), as the window's close
+/// does ([`end`]): Windows' own handler then ends the process, and a
+/// console's close leaves it about five seconds, so the lists are written,
+/// then the queued blobs get half a second (a save another way out has
+/// running is waited for that long and 3 s more).
+pub fn save_pipelines_at_console_close() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe extern "system" fn handler(ctrl_type: u32) -> windows_sys::core::BOOL {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            larp_gpu::pipeline::save_pipeline_cache_within(Duration::from_millis(500));
+        }
+        0 // FALSE: the next handler (Windows' own) ends the process.
+    }
+    // SAFETY: a handler of ours that lives for the process.
+    if unsafe { SetConsoleCtrlHandler(Some(handler), 1) } == 0 {
+        tracing::debug!("lifecycle: no console control handler (the pipelines are kept at the other ways out)");
+    }
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();

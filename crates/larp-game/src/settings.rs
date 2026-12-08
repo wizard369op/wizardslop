@@ -74,6 +74,9 @@ pub enum Target {
     /// The PC keys' steering in a vehicle eased: milliseconds from the
     /// centre to full; 0 at once.
     SteerEase,
+    /// The PC keys' throttle in a vehicle eased: milliseconds from none to
+    /// full and back; 0 at once.
+    ThrottleEase,
     /// The title's button pictures ([`crate::prompts`]): 0 automatic, 1 the
     /// title's own (Xbox), 2 PlayStation symbols, 3 key caps.
     ButtonPrompts,
@@ -100,6 +103,7 @@ impl Target {
             Target::MouseSensitivity => Some("1"),
             Target::MouseInvert => Some("off"),
             Target::SteerEase => Some("200"),
+            Target::ThrottleEase => Some("off"),
             Target::ButtonPrompts => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -124,6 +128,7 @@ impl Target {
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
+            | Target::ThrottleEase
             | Target::ButtonPrompts
             | Target::FirstPerson => false,
         }
@@ -563,6 +568,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("100", 100.0), c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0)],
         when: When::Now,
         env: Some("LARP_STEER_EASE"),
+    },
+    Setting {
+        key: "throttle_ease",
+        page: Page::Controls,
+        label: "Throttle ease (ms)",
+        about: "PC keys in a vehicle: the throttle key takes this many milliseconds from none to full throttle, and as long back when let go, so tapping it holds the throttle part-way (to keep the revs in a band). off: full at once.",
+        target: Target::ThrottleEase,
+        choices: &[c("off", 0.0), c("200", 200.0), c("300", 300.0), c("400", 400.0), c("600", 600.0), c("800", 800.0)],
+        when: When::Now,
+        env: Some("LARP_THROTTLE_EASE"),
     },
     Setting {
         key: "button_prompts",

@@ -156,6 +156,20 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// The title's render phase this thread records ([`title_records`]), if
+/// one was named: the outer event of `crate::markers`.
+#[inline(always)]
+pub(crate) fn title_phase() -> Option<&'static str> {
+    SCOPE.get()
+}
+
+/// Whether the title's render phases are wanted named
+/// ([`title_records`]): for the profiler's zones, or for the markers
+/// (`LARP_MARKERS`, or device-removed data on).
+pub fn phases_wanted() -> bool {
+    larp_tracy::ON || crate::markers::on()
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -260,6 +274,13 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    crate::markers::at(list, None);
+    timed(list, what, name);
+}
+
+/// [`mark`] without the markers.
+#[inline(always)]
+fn timed(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
         return;
     }
@@ -273,7 +294,9 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
-    mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    // (the start of a list is the title's work: no pass of the layer's)
+    crate::markers::at(list, (name != START).then_some(name));
+    timed(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -390,8 +413,11 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// while a submission is prepared on this thread (or, the present's copy,
 /// right before it): its first timestamp, under `name`. `ahead`: the list
 /// goes to the graphics queue at once, ahead of the submission's lists;
-/// else it runs among them. [`layer_close`] takes its last.
+/// else it runs among them. A send ahead held for the submission's own call
+/// (`crate::foldsends`) runs among them, before its first title list.
+/// [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    crate::markers::layer(list, name);
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -409,7 +435,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    let held = ahead && crate::foldsends::holding();
+    (layer.list, layer.queue, layer.ahead, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead && !held, held.then_some(0));
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -418,6 +446,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    crate::markers::layer_close(list);
     if !on() {
         return;
     }

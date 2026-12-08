@@ -179,6 +179,25 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
+/// Whether a frame begins at bit `start` of `data` (inside a packet's
+/// payload) but runs past the end of `data`: the rest of it is in the
+/// stream's next buffer, so [`read_frame`] cannot read it here. A length
+/// that is no frame's (padding) is not one.
+pub fn runs_past_end(data: &[u8], start: usize) -> bool {
+    if start / 8 >= data.len() || start % PACKET_BITS < HEADER_BITS {
+        return false;
+    }
+    let mut cursor = Cursor { data, pos: start };
+    match cursor.bits(LENGTH_BITS) {
+        // Its length field itself goes on in the next buffer.
+        None => true,
+        Some(bits) => {
+            let bits = bits as usize;
+            bits > LENGTH_BITS as usize && bits != 0x7fff && read_frame(data, start).is_none()
+        }
+    }
+}
+
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
@@ -869,6 +888,32 @@ impl Decoder {
         self.reset();
     }
 
+    /// The last block overlapped with a silent one, as a next frame of
+    /// silence would give it: the overlap is windowed, so the sound goes on
+    /// from the last frame and falls to nothing over the window (half a frame
+    /// plus half the last block, per channel). [`Decoder::flush`] gives the
+    /// overlap unwindowed, which stops on a jump after half a frame.
+    pub fn flush_windowed(&mut self, out: &mut Vec<i16>) {
+        const AT: usize = FRAME_SAMPLES / 2;
+        let mut len = AT;
+        for c in 0..self.channels {
+            let ch = &mut self.ch[c];
+            let winlen = ch.prev_block_len.clamp(MIN_SUBFRAME, FRAME_SAMPLES);
+            let start = AT - winlen / 2;
+            // The silent block's head (and nothing past it, for a channel
+            // whose block is shorter than another's).
+            ch.out[AT..].fill(0.0);
+            window_overlap(&mut ch.out[start..start + winlen], &windows()[log2(winlen) as usize - 7]);
+            len = len.max(start + winlen);
+        }
+        for i in 0..len {
+            for c in 0..self.channels {
+                out.push(to_i16(self.ch[c].out[i]));
+            }
+        }
+        self.reset();
+    }
+
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
         self.tile_header(b)?;
         // Post-processing transform.
@@ -1399,6 +1444,38 @@ mod tests {
         assert!(!Decoder::new(2, 48_000).resume(&bad), "not a block length");
     }
 
+    /// The windowed flush is what a following frame of silence gives: the
+    /// sound goes on from the last frame and falls to nothing, for each
+    /// length of last block; the unwindowed flush stops on a jump.
+    #[test]
+    fn a_windowed_flush_is_the_last_block_ended_by_silence() {
+        // A frame of silence: one 512-sample subframe with no coefficients.
+        let mut silent = vec![0u8; 8];
+        put_bits(&mut silent, 0, LENGTH_BITS, 31);
+        put_bits(&mut silent, 15, 2, 0b10);
+        for block in [512usize, 256, 128] {
+            let mut tailed = Decoder::new(1, 48_000);
+            tailed.ch[0].prev_block_len = block;
+            for i in 0..FRAME_SAMPLES + FRAME_SAMPLES / 2 {
+                tailed.ch[0].out[i] = 0.4 * (i as f32 / 9.0).sin() + 0.2;
+            }
+            let mut by_silence = Vec::new();
+            tailed.clone().decode(&silent, 31, &mut by_silence).unwrap();
+            let mut flushed = Vec::new();
+            tailed.clone().flush_windowed(&mut flushed);
+            assert_eq!(flushed.len(), FRAME_SAMPLES / 2 + block / 2, "block {block}");
+            for (i, (a, b)) in flushed.iter().zip(&by_silence).enumerate() {
+                assert!(a.abs_diff(*b) <= 1, "block {block}, sample {i}: {a} vs {b}");
+            }
+            assert!(by_silence[flushed.len()..].iter().all(|&s| s == 0), "block {block}");
+            // It falls to nothing; the unwindowed tail stops on a jump.
+            assert!(flushed.last().unwrap().unsigned_abs() < 200, "block {block}: {:?}", flushed.last());
+            let mut raw = Vec::new();
+            tailed.clone().flush(&mut raw);
+            assert!(raw.last().unwrap().unsigned_abs() > 2000, "block {block}: {:?}", raw.last());
+        }
+    }
+
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
         for i in 0..n as usize {
@@ -1450,6 +1527,49 @@ mod tests {
         assert_eq!(frame.bits, bits);
         assert_eq!(frame.next, Some(3 * PACKET_BITS + HEADER_BITS));
         assert_eq!(read_frame(&data, 3 * PACKET_BITS + HEADER_BITS).unwrap().next, None);
+    }
+
+    /// Two buffers of one stream: the second frame of buffer A's last packet
+    /// goes on in buffer B's first packet. Read from A alone it runs past
+    /// the end (not padding, not a header); A and B together read it whole.
+    fn straddling_buffers() -> (Vec<u8>, Vec<u8>, usize) {
+        let header = |frames: u32, first: u32| (frames << 26) | (first << 11);
+        let mut a = vec![0u8; 2 * PACKET_BYTES];
+        put_bits(&mut a, 0, 32, header(1, 0));
+        put_bits(&mut a, HEADER_BITS, LENGTH_BITS, 16_704);
+        put_bits(&mut a, PACKET_BITS, 32, header(2, 352));
+        put_bits(&mut a, PACKET_BITS + HEADER_BITS + 352, LENGTH_BITS, 10_000);
+        let straddler = PACKET_BITS + HEADER_BITS + 10_352;
+        put_bits(&mut a, straddler, LENGTH_BITS, 9_000);
+        let left = 2 * PACKET_BITS - straddler;
+        let mut b = vec![0u8; PACKET_BYTES];
+        put_bits(&mut b, 0, 32, header(1, (9_000 - left) as u32));
+        put_bits(&mut b, HEADER_BITS + 9_000 - left, LENGTH_BITS, 100);
+        (a, b, straddler)
+    }
+
+    #[test]
+    fn a_frame_running_past_the_buffer_end_is_told_apart_from_padding() {
+        let (a, b, straddler) = straddling_buffers();
+        assert!(read_frame(&a, straddler).is_none());
+        assert!(runs_past_end(&a, straddler));
+        assert!(!runs_past_end(&a, PACKET_BITS + HEADER_BITS + 352), "a whole frame");
+        assert!(!runs_past_end(&a, PACKET_BITS), "a header");
+        assert!(!runs_past_end(&a, a.len() * 8), "past the end");
+        // Padding where a frame would begin.
+        let mut padded = a.clone();
+        put_bits(&mut padded, straddler, LENGTH_BITS, 0x7fff);
+        assert!(!runs_past_end(&padded, straddler));
+        // Its length field cut by the buffer's end.
+        let mut cut = vec![0u8; PACKET_BYTES];
+        put_bits(&mut cut, 0, 32, 1 << 26);
+        assert!(runs_past_end(&cut, PACKET_BITS - 7));
+        // Together, the frame reads whole and the next begins in B.
+        let whole = [a, b].concat();
+        let frame = read_frame(&whole, straddler).unwrap();
+        assert_eq!(frame.bits, 9_000);
+        let left = 2 * PACKET_BITS - straddler;
+        assert_eq!(frame.next, Some(2 * PACKET_BITS + HEADER_BITS + 9_000 - left));
     }
 
     /// The direct sum `imdct_half` stands for (FFmpeg's naive inverse MDCT:

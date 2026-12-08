@@ -237,6 +237,9 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    // Compiled host pipelines kept for the next run, as at the window's
+    // close (`lifecycle::end`); once a run, whichever way out comes first.
+    larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
 }
 
@@ -315,10 +318,41 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     }
 }
 
+/// Files the title asks Windows Error Reporting to add to a crash report
+/// are not handed to the host's: a crash past our filter would otherwise
+/// attach (and, with the player's consent to send extra data, upload) a
+/// file named by a console path that can resolve to a real file on the
+/// player's drive. Accepted and ignored, as if registered; each path is
+/// logged once. Our own crash report (`crashes.log`) is unchanged.
+pub extern "system" fn WerRegisterFile(path: *const u16, kind: i32, flags: u32) -> i32 {
+    wer_once("registered", path);
+    tracing::trace!(kind, flags, "WerRegisterFile");
+    0 // S_OK
+}
+
+/// See [`WerRegisterFile`]: nothing was registered, so nothing to remove.
+pub extern "system" fn WerUnregisterFile(path: *const u16) -> i32 {
+    wer_once("unregistered", path);
+    0 // S_OK
+}
+
+fn wer_once(what: &'static str, path: *const u16) {
+    static SEEN: std::sync::Mutex<Vec<(&str, String)>> = std::sync::Mutex::new(Vec::new());
+    let path = if path.is_null() { String::new() } else { wide(path) };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|(w, p)| *w == what && *p == path) {
+        tracing::info!(%path, "title: crash report file {what}, kept from the host's error reporting");
+        seen.push((what, path));
+    }
+}
+
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        // Compiled host pipelines kept for the next run, as at the title's
+        // exit ([`exit`]).
+        larp_gpu::pipeline::save_pipeline_cache();
     }
     host::terminate_process(process, code)
 }
@@ -588,6 +622,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-windowserrorreporting-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
@@ -611,6 +646,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetThreadPriority),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(WerRegisterFile),
+            hle_export!(WerUnregisterFile),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
@@ -755,6 +792,40 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod crash_report_file_tests {
+    use super::{WerRegisterFile, WerUnregisterFile};
+    use crate::registry::lookup;
+
+    /// Registering and unregistering succeed without reaching the host,
+    /// for every DLL name a title can import them from.
+    #[test]
+    fn crash_report_files_are_ours_and_succeed() {
+        let path: Vec<u16> = "D:\\crash\\extra.txt\0".encode_utf16().collect();
+        assert_eq!(WerRegisterFile(path.as_ptr(), 2, 0), 0);
+        assert_eq!(WerRegisterFile(path.as_ptr(), 2, 0), 0, "again");
+        assert_eq!(WerUnregisterFile(path.as_ptr()), 0);
+        assert_eq!(WerRegisterFile(std::ptr::null(), 2, 0), 0);
+        for dll in [
+            "kernel32.dll",
+            "KERNELBASE.dll",
+            "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+            "api-ms-win-core-windowserrorreporting-l1-1-1.dll",
+        ] {
+            assert_eq!(
+                lookup(dll, "WerRegisterFile"),
+                Some(WerRegisterFile as *const () as usize),
+                "{dll}"
+            );
+            assert_eq!(
+                lookup(dll, "WerUnregisterFile"),
+                Some(WerUnregisterFile as *const () as usize),
+                "{dll}"
+            );
+        }
     }
 }
 

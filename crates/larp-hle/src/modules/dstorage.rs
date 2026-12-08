@@ -642,12 +642,22 @@ fn staging_bytes(request: &Request) -> u64 {
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
+/// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
+/// so its buffer and open mip-change counter are released. Must be called
+/// without holding the scheduler lock.
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        larp_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -655,9 +665,19 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            if let Some(into) = into {
+                dropped.push(into);
+            }
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        if let Some(into) = into {
+            dropped.push(into);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -667,6 +687,10 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -818,12 +842,15 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            drop_unrun(command);
+            return; // closed: dropped (a status releases its array; mip reads land failed)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -843,6 +870,8 @@ fn queue(this: QueueRef, command: Command) {
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
+        drop(lanes);
+        drop_unrun(command);
         return;
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
@@ -871,6 +900,11 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// The file a request reads (empty for a memory source), for the log.
+fn source_path(request: &Request) -> &str {
+    file_id(request).map_or("", store::FileId::path)
+}
+
 /// Says why a request failed; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
@@ -881,6 +915,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         intermediate_size = request.intermediate_size,
         tag = request.tag,
         name = text(request.name),
+        path = source_path(request),
         hr = format_args!("{:#010x}", hr as u32),
         "dstorage: request failed: {why}"
     );
@@ -957,7 +992,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if store::check() {
             let mut decoded = vec![0; size];
             let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, false))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -972,9 +1007,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
+    // Title memory may be touched by another thread while it is written;
+    // a mip handle's transient buffer is ours alone.
+    let beside = matches!(into, Some(Destination::Title));
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = unpack(request, bc, tables, &source, out, beside)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1020,14 +1058,51 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
-/// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+/// `tables`, else zlib. Returns the bytes it produced. With `beside` (a
+/// destination in title memory) zlib inflates into a buffer of this
+/// thread's and the bytes are copied in: zlib reads back what it has
+/// written (the matches' window, the trailer's Adler-32), so a destination
+/// another thread touches while it runs fails a stream whose bytes are good.
+fn unpack(
+    request: &Request,
+    bc: u8,
+    tables: Option<&Tables>,
+    source: &[u8],
+    out: &mut [u8],
+    beside: bool,
+) -> Result<usize, HRESULT> {
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+        None if beside => inflate_beside(source, out).map_err(|hr| fail(request, hr, "zlib")),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
+}
+
+/// The most a thread keeps of its buffer for [`inflate_beside`] between
+/// requests; a larger one is let go after its request.
+const BESIDE_KEPT: usize = 16 << 20;
+
+/// [`inflate`] into a buffer of this thread's, then copied into `out`.
+fn inflate_beside(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BESIDE.with_borrow_mut(|beside| {
+        let len = out.len();
+        if beside.len() < len {
+            beside.resize(len, 0);
+        }
+        let done = inflate(source, &mut beside[..len]).map(|n| {
+            out[..n].copy_from_slice(&beside[..n]);
+            n
+        });
+        if beside.capacity() > BESIDE_KEPT {
+            *beside = Vec::new();
+        }
+        done
+    })
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1295,5 +1370,188 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
+            kind: larp_gpu::mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = larp_gpu::mips::read_into(handle, 0, len);
+        larp_gpu::mips::issued(handle);
+        assert!(larp_gpu::mips::reads_pending(handle));
+        assert!(matches!(
+            larp_gpu::mips::destination(ptr as usize, len as usize),
+            Destination::Buffer(_)
+        ));
+        (handle, ptr)
+    }
+
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        close(q);
+
+        assert!(
+            !larp_gpu::mips::reads_pending(handle),
+            "closing a queue with an unsubmitted mip read must land it failed"
+        );
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after unsubmitted read is dropped"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let scheduler = scheduler().unwrap();
+
+        // Reserve 1 byte of staging while submitting a read whose staging size
+        // equals `lanes.staging`, so workers cannot start it before `close(q)`
+        // drains `lane.reads` (without blocking other tests' 0-staging reads).
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+
+        let req = Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: test holds `q` until `release(q)`.
+            let q_id = unsafe { (*q).state.id };
+            lanes.submit(q_id);
+            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+        }
+
+        close(q);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+
+        assert!(
+            !larp_gpu::mips::reads_pending(handle),
+            "closing a queue with a submitted unstarted mip read must land it failed"
+        );
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after queued read is dropped"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let q = queue_for_test();
+        close(q);
+
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+
+        assert!(
+            !larp_gpu::mips::reads_pending(handle),
+            "enqueueing onto an already-closed queue must land the mip destination failed"
+        );
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed when enqueue drops a read on a closed queue"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    /// `data` as a zlib stream of one stored block.
+    fn stored_stream(data: &[u8]) -> Vec<u8> {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        let len = u16::try_from(data.len()).unwrap();
+        let mut stream = vec![0x78, 0x01, 0x01];
+        stream.extend_from_slice(&len.to_le_bytes());
+        stream.extend_from_slice(&(!len).to_le_bytes());
+        stream.extend_from_slice(data);
+        stream.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        stream
+    }
+
+    #[test]
+    fn inflated_beside_writes_what_inflating_in_place_does() {
+        let data: Vec<u8> = (0..3_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let stream = stored_stream(&data);
+        let (mut direct, mut beside) = (vec![0u8; data.len()], vec![0u8; data.len()]);
+        assert_eq!(inflate(&stream, &mut direct), Ok(data.len()));
+        assert_eq!(inflate_beside(&stream, &mut beside), Ok(data.len()));
+        assert_eq!(direct, data);
+        assert_eq!(beside, data);
+        // A smaller request after a larger one on the same thread.
+        let short = stored_stream(&data[..100]);
+        let mut out = vec![0u8; 100];
+        assert_eq!(inflate_beside(&short, &mut out), Ok(100));
+        assert_eq!(out, data[..100]);
+        // A broken stream fails beside as in place, and writes nothing.
+        let mut broken = stream.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        let mut untouched = vec![0xaau8; data.len()];
+        assert!(inflate_beside(&broken, &mut untouched).is_err());
+        assert!(untouched.iter().all(|&b| b == 0xaa));
     }
 }

@@ -423,6 +423,9 @@ pub(crate) struct Controls {
     pub(crate) invert: bool,
     /// Milliseconds from the centre to full steering; 0 at once.
     pub(crate) steer_ms: u32,
+    /// Milliseconds the throttle key takes from none to full throttle in
+    /// a vehicle, and from full back to none; 0 at once.
+    pub(crate) throttle_ms: u32,
     /// Per action of [`ACTIONS`]: its keys, `None` for its default.
     pub(crate) binds: Vec<Option<Vec<u8>>>,
 }
@@ -436,6 +439,7 @@ impl Default for Controls {
             sensitivity: 1.0,
             invert: false,
             steer_ms: 200,
+            throttle_ms: 0,
             binds: vec![None; ACTIONS.len()],
         }
     }
@@ -748,6 +752,42 @@ impl Steer {
     }
 }
 
+/// The keyboard's throttle eased in and out, so it can be feathered: in a
+/// vehicle the right trigger climbs from none to full over `full` while a
+/// key that presses it is held, and falls back at the same rate when it is
+/// let go, so tapping the key holds the trigger part-way (the title asks
+/// for an engine revved and held inside a band; with the trigger at full
+/// or nothing at once a player could not, 2026-12-08). On foot it is the
+/// shot: at once.
+#[derive(Clone, Debug)]
+struct Throttle {
+    /// µs from none to full, and from full to none.
+    full: f32,
+    level: f32,
+    at: Option<u64>,
+}
+
+impl Throttle {
+    fn new(ms: u32) -> Throttle {
+        Throttle { full: (ms as f32 * 1000.0).max(1.0), level: 0.0, at: None }
+    }
+
+    /// The trigger at `now` (µs), the keys asking for `target` (0 to 1).
+    fn step(&mut self, target: f32, now: u64) -> f32 {
+        let elapsed = self.at.map_or(0, |at| now.saturating_sub(at)) as f32;
+        self.at = Some(now);
+        let reach = elapsed / self.full;
+        self.level = if target > self.level { (self.level + reach).min(target) } else { (self.level - reach).max(target) };
+        self.level
+    }
+
+    /// None (on foot), from `now`.
+    fn rest(&mut self, now: u64) {
+        self.level = 0.0;
+        self.at = Some(now);
+    }
+}
+
 /// Wheel notches as presses of [`WHEEL_UP`] and [`WHEEL_DOWN`], one after
 /// another: each held `HOLD` (longer than a slow frame of the title's), a
 /// `GAP` between.
@@ -818,6 +858,8 @@ pub(super) struct KeyPad {
     look: Option<Look>,
     /// Eased keyboard steering in a vehicle; none: at once.
     steer: Option<Steer>,
+    /// Eased keyboard throttle in a vehicle; none: at once.
+    throttle: Option<Throttle>,
     /// The layout's idea of whether the player is in a vehicle.
     vehicle: bool,
     /// The seat the keys follow now, and a new one seen since (µs), not
@@ -850,6 +892,7 @@ impl KeyPad {
             flip_key: None,
             look: None,
             steer: None,
+            throttle: None,
             vehicle: false,
             seat: None,
             seat_new: None,
@@ -862,7 +905,7 @@ impl KeyPad {
     }
 
     /// Takes `c`: the layout's bindings (each `Both` split into on foot and
-    /// in a vehicle), the look and the steering.
+    /// in a vehicle), the look, the steering and the throttle.
     fn take(&mut self, c: &Controls, shape: Shape) {
         self.bindings.clear();
         self.aim.clear();
@@ -897,6 +940,7 @@ impl KeyPad {
         self.layout = c.layout;
         self.look = c.mouse_look.then(|| Look::new(c.sensitivity, c.invert, shape));
         self.steer = (c.layout == Layout::Pc && c.steer_ms > 0).then(|| Steer::new(c.steer_ms));
+        self.throttle = (c.layout == Layout::Pc && c.throttle_ms > 0).then(|| Throttle::new(c.throttle_ms));
         tracing::info!(
             layout = c.layout.name(),
             mouse_look = c.mouse_look,
@@ -904,6 +948,7 @@ impl KeyPad {
             sensitivity = c.sensitivity,
             invert = c.invert,
             steering_ease_ms = c.steer_ms,
+            throttle_ease_ms = c.throttle_ms,
             changed = c.binds.iter().filter(|b| b.is_some()).count(),
             "keyboard and mouse: the controls taken"
         );
@@ -1050,6 +1095,11 @@ impl KeyPad {
             None => unit(left.0),
         };
         pad.left_y = unit(left.1);
+        match &mut self.throttle {
+            Some(throttle) if self.vehicle => pad.right_trigger = throttle.step(pad.right_trigger, now),
+            Some(throttle) => throttle.rest(now),
+            None => {}
+        }
         pad.right_x = (unit(right.0) + look_x).clamp(-1.0, 1.0);
         pad.right_y = (unit(right.1) + look_y).clamp(-1.0, 1.0);
         self.held = down;
@@ -1468,6 +1518,38 @@ mod tests {
         let x = press(&mut p, &[], 270_000).left_x;
         assert!((x - 0.5).abs() < 1e-3, "{x}");
         assert_eq!(press(&mut p, &[], 320_000).left_x, 0.0);
+    }
+
+    #[test]
+    fn keyboard_throttle_eases_in_a_vehicle_only() {
+        let mut p = pad_with(Controls { mouse_look: false, steer_ms: 0, throttle_ms: 400, ..Controls::default() });
+        // On foot the right trigger is the shot: at once.
+        assert_eq!(clicks(&mut p, 1, 0).right_trigger, 1.0);
+        press(&mut p, &[CAPS], 10_000);
+        press(&mut p, &[], 20_000);
+        // W at the wheel: a tenth of the way each 40 ms.
+        let t = press(&mut p, b"W", 220_000).right_trigger;
+        assert!((t - 0.5).abs() < 1e-3, "{t}");
+        // Let go: back at the same rate.
+        let t = press(&mut p, &[], 320_000).right_trigger;
+        assert!((t - 0.25).abs() < 1e-3, "{t}");
+        // Tapping holds it part-way: 100 ms held, 100 ms not.
+        let mut now = 320_000;
+        for _ in 0..20 {
+            now += 100_000;
+            press(&mut p, b"W", now);
+            now += 100_000;
+            let t = press(&mut p, &[], now).right_trigger;
+            assert!((t - 0.25).abs() < 1e-3, "{t}");
+        }
+        press(&mut p, b"W", now + 1_000_000);
+        assert_eq!(press(&mut p, b"W", now + 1_500_000).right_trigger, 1.0);
+        // Out on foot it is none again, and the shot at once.
+        press(&mut p, &[CAPS], now + 2_000_000);
+        assert_eq!(clicks(&mut p, 1, now + 2_010_000).right_trigger, 1.0);
+        press(&mut p, &[CAPS], now + 2_600_000);
+        let t = press(&mut p, b"W", now + 2_640_000).right_trigger;
+        assert!((t - 0.1).abs() < 1e-3, "{t}");
     }
 
     #[test]

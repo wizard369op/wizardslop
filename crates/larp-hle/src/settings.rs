@@ -273,7 +273,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // A factor from 0.05 to 10 (the menu offers 0.25 to 3).
         Target::MouseSensitivity => text.trim().parse::<f64>().ok().filter(|v| (0.05..=10.0).contains(v)),
         // Milliseconds from 0 (at once, or `off`) to 2000.
-        Target::SteerEase => match text.trim() {
+        Target::SteerEase | Target::ThrottleEase => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=2000.0).contains(v)),
         },
@@ -317,6 +317,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MouseSensitivity => keys::update(|c| c.sensitivity = value.unwrap_or(1.0) as f32),
         Target::MouseInvert => keys::update(|c| c.invert = value == Some(1.0)),
         Target::SteerEase => keys::update(|c| c.steer_ms = value.unwrap_or(200.0) as u32),
+        Target::ThrottleEase => keys::update(|c| c.throttle_ms = value.unwrap_or(0.0) as u32),
         // Read once at the start, before the hook is placed (`button_prompts`).
         Target::ButtonPrompts => {}
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -342,6 +343,7 @@ fn ours_status(target: Target) -> String {
         | Target::MouseSensitivity
         | Target::MouseInvert
         | Target::SteerEase
+        | Target::ThrottleEase
         | Target::FirstPerson
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -759,6 +761,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
+            | Target::ThrottleEase
             | Target::ButtonPrompts
             | Target::FirstPerson => None,
         }
@@ -803,6 +806,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MouseSensitivity
             | Target::MouseInvert
             | Target::SteerEase
+            | Target::ThrottleEase
             | Target::ButtonPrompts
             | Target::FirstPerson => {}
         }

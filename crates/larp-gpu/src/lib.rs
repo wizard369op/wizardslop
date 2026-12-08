@@ -36,8 +36,11 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
+mod markers;
 mod made;
+mod hitch;
 mod heaps;
+mod hoststall;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
@@ -74,10 +77,15 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+mod foldsends;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

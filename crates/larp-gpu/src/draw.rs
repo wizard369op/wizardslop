@@ -338,6 +338,71 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     for heap in &heaps {
         assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
     }
+    let host_pointers: Vec<usize> = heaps
+        .iter()
+        .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
+        .collect();
+    {
+        let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.get_or_insert_with(Default::default);
+        for &at in &host_pointers {
+            picks.entry(at).or_insert_with(Picks::default);
+        }
+    }
+    drop(heaps);
+    let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    for &at in &host_pointers {
+        assert!(
+            !guard.as_ref().is_some_and(|picks| picks.contains_key(&at)),
+            "a destroyed heap's picks must go"
+        );
+    }
+}
+
+/// Which of the fixed-function state kept in [`State`] (the topology, the
+/// viewports, the scissors, the blend factor, the stencil reference, the
+/// depth bounds) the host list holds as kept. With `LARP_STATE_CACHE=1` a
+/// title's setting equal to what the host list holds is not recorded again.
+/// Forgotten whenever the host list may hold something else: a list reset
+/// ([`State::clear`]), and a new host list after a cut, something not of
+/// ours recorded into the list, or the layer's depth-plane pass
+/// ([`State::set_again`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FixedHost {
+    /// The host topology last recorded.
+    topology: Option<u32>,
+    viewports: bool,
+    scissors: bool,
+    blend: bool,
+    stencil: bool,
+    depth_bounds: bool,
+}
+
+/// `LARP_STATE_CACHE`: the title's fixed-function settings equal to what
+/// the host list holds are not recorded again ([`FixedHost`]). Asked at
+/// every setting; what the host list holds is kept either way, so turning
+/// it on in a run takes nothing stale.
+fn state_cache() -> bool {
+    crate::asked!("LARP_STATE_CACHE")
+}
+
+/// Two sets of viewports equal to the bit, as the host list would get them
+/// (`-0.0` is not `0.0`).
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+/// Floats compared to the bit.
+fn float_bits<const N: usize>(v: Option<[f32; N]>) -> Option<[u32; N]> {
+    v.map(|v| v.map(f32::to_bits))
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -385,6 +450,8 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// Which of the above the host list holds as kept.
+    fixed_host: FixedHost,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -1701,6 +1768,33 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+/// Per host view heap: what each slot's buffer view reads, kept from pass to
+/// pass ([`Picks`]). A heap's entry is dropped with the heap
+/// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
+/// for the run, and a recycled `HostHeap` address would reuse stale passes,
+/// slots, spans and copies — the stale state is the worse half of the bug.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::Mutex::new(None);
+
+/// Drops the per-heap buffer-view cache when a title descriptor heap's
+/// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
+pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+/// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
+fn forget_heap_at(host_ptr: usize) {
+    // Take the entry out under the lock and drop it after: a large view
+    // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
+    // and every recording thread passes through this mutex.
+    let gone = HEAP_PICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|kept| kept.remove(&host_ptr));
+    drop(gone);
+}
+
 impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
@@ -2083,6 +2177,7 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            fixed_host,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2141,6 +2236,7 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *fixed_host = FixedHost::default();
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2232,6 +2328,11 @@ impl State {
             }
             t => t,
         };
+        let same = self.fixed_host.topology == Some(host);
+        self.fixed_host.topology = Some(host);
+        if same && state_cache() {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2550,30 +2651,57 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list at once, and kept for [`State::replay`]. With
+    /// `LARP_STATE_CACHE=1` one equal to what the host list holds is not
+    /// recorded again ([`FixedHost`]).
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        let same = self.fixed_host.viewports && viewports_eq(&self.viewports, viewports);
+        self.fixed_host.viewports = true;
+        if same && state_cache() {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        let same = self.fixed_host.scissors && self.scissors == rects;
+        self.fixed_host.scissors = true;
+        if same && state_cache() {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let same = self.fixed_host.blend && float_bits(self.blend) == float_bits(factor.copied());
+        self.fixed_host.blend = true;
+        if same && state_cache() {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        let same = self.fixed_host.stencil && self.stencil == Some(reference);
+        self.fixed_host.stencil = true;
+        if same && state_cache() {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let same = self.fixed_host.depth_bounds && float_bits(self.depth_bounds) == float_bits(Some([min, max]));
+        self.fixed_host.depth_bounds = true;
+        if same && state_cache() {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2611,14 +2739,21 @@ impl State {
         self.set_again(list);
     }
 
-    /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
-    fn set_again(&mut self, list: &HostList) {
+    /// The host list holds none of the state the title set (a new list, or
+    /// one something else recorded into): nothing of it is taken as set.
+    fn host_state_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.fixed_host = FixedHost::default();
+    }
+
+    /// The host list has none of the state the title set: the pipeline, root
+    /// signatures and heaps are set by the next bind, the rest here.
+    fn set_again(&mut self, list: &HostList) {
+        self.host_state_lost();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2632,19 +2767,23 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.fixed_host.viewports = true;
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
+            self.fixed_host.scissors = true;
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.fixed_host.blend = true;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.fixed_host.stencil = true;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.fixed_host.depth_bounds = true;
         }
     }
 
@@ -3546,8 +3685,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -7266,5 +7404,84 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_a_heap_drops_only_that_heaps_picks() {
+        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+        {
+            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default);
+            picks.insert(gone, Picks::default());
+            picks.insert(kept, Picks::default());
+        }
+
+        forget_heap_at(gone);
+
+        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.as_ref().expect("the cache is made");
+        assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
+        assert!(picks.contains_key(&kept), "another heap's picks must stay");
+        drop(guard);
+        forget_heap_at(kept);
+    }
+}
+
+#[cfg(test)]
+mod state_cache_tests {
+    use super::*;
+
+    #[test]
+    fn viewports_and_factors_are_compared_to_the_bit() {
+        let a = D3D12_VIEWPORT { TopLeftX: -0.0, Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() };
+        let mut b = a;
+        assert!(viewports_eq(&[a], &[b]));
+        b.TopLeftX = 0.0;
+        assert!(!viewports_eq(&[a], &[b]));
+        assert!(!viewports_eq(&[a], &[]));
+        assert!(viewports_eq(&[], &[]));
+        assert_eq!(float_bits(Some([1.0, 0.5, 0.0, 1.0])), float_bits(Some([1.0, 0.5, 0.0, 1.0])));
+        assert_ne!(float_bits(Some([0.0f32; 2])), float_bits(Some([-0.0, 0.0])));
+        assert_ne!(float_bits::<4>(None), float_bits(Some([1.0; 4])));
+        assert_eq!(float_bits(Some([f32::NAN; 2])), float_bits(Some([f32::NAN; 2])));
+    }
+
+    /// What the host list holds is forgotten by a reset, a clear and
+    /// whenever it is set again (a cut, a foreign recorder, the
+    /// depth-plane pass), and the title's own state is kept.
+    #[test]
+    fn what_the_host_list_holds_is_forgotten_where_it_may_differ() {
+        let held = FixedHost {
+            topology: Some(4),
+            viewports: true,
+            scissors: true,
+            blend: true,
+            stencil: true,
+            depth_bounds: true,
+        };
+        let mut state = State::default();
+        state.viewports.push(D3D12_VIEWPORT { Width: 8.0, Height: 8.0, MaxDepth: 1.0, ..Default::default() });
+        state.stencil = Some(3);
+        state.fixed_host = held;
+        state.host_pipeline = 1;
+        state.host_state_lost();
+        assert_eq!(state.fixed_host, FixedHost::default());
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.viewports.len(), 1, "the title's viewports are kept to be set again");
+        assert_eq!(state.stencil, Some(3));
+
+        state.fixed_host = held;
+        state.clear();
+        assert_eq!(state.fixed_host, FixedHost::default());
+        assert!(state.viewports.is_empty());
+
+        state.fixed_host = held;
+        state.reset(std::ptr::null());
+        assert_eq!(state.fixed_host, FixedHost::default());
     }
 }

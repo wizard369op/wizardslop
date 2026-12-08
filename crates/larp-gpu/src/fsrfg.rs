@@ -201,6 +201,7 @@ impl Drop for Context {
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }
+        crate::hostmem::runtime_held(crate::hostmem::Pool::FrameGen, self.memory, false);
     }
 }
 
@@ -265,6 +266,8 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        // (its own textures, in the frame generation pool while it lives)
+        crate::hostmem::runtime_held(crate::hostmem::Pool::FrameGen, memory, true);
         Ok(Context { handle, next: AtomicU64::new(0), provider, memory })
     }
 

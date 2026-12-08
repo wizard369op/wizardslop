@@ -378,8 +378,9 @@ impl HostHeap {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
-            // (A view heap's memory is in no pool of the account: the
-            // system's figures around its making say what it takes.)
+            // (A view heap's memory is counted in the account's
+            // "descriptor heaps" by its views' size; the system's figures
+            // around its making say what it really takes.)
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
@@ -395,6 +396,9 @@ impl HostHeap {
             };
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
+            }
+            if let Ok(heap) = &heap {
+                crate::hostmem::descriptor_heap(heap);
             }
             heap
         };
@@ -1007,6 +1011,25 @@ pub(crate) mod drawstat {
     }
 }
 
+/// Gives back the taken ones of `slots` (dynamic slots, under the lock of
+/// their taken marks) whose keeps are `kept` from the first on: each taken
+/// slot's keep is taken out before its mark clears. How many were taken,
+/// and the keeps, to be retired once the lock is let go.
+fn give_back_taken<T>(slots: &mut [bool], kept: &[Mutex<Option<T>>]) -> (u32, Vec<T>) {
+    let mut given = 0;
+    let mut retired = Vec::new();
+    for (i, taken) in slots.iter_mut().enumerate() {
+        if !std::mem::replace(taken, false) {
+            continue;
+        }
+        given += 1;
+        if let Some(old) = kept.get(i).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+            retired.push(old);
+        }
+    }
+    (given, retired)
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1421,23 +1444,23 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        // next written. Taken out while the slots still read taken, under
+        // the lock (upstream #1735): once a slot is free another recorder
+        // may take it and keep its own resource there, which this release
+        // must not retire.
+        let mut retired = Vec::new();
+        if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            let from = (self.dynamic_base + at) as usize;
+            let given;
+            (given, retired) = give_back_taken(slots, self.kept.get(from..).unwrap_or(&[]));
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+        for old in retired {
+            crate::host::retire(old);
         }
     }
 
@@ -3959,6 +3982,57 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two recorders take and give back the same slot over and over, each
+    /// keeping a resource of its own in it while it holds it: a release
+    /// retires only what its own taker kept (upstream #1735: the keeps were
+    /// taken out after the lock was let go, when the other recorder could
+    /// already have taken the slot and kept its resource there), and every
+    /// keep is retired once.
+    #[test]
+    fn a_release_retires_only_what_its_own_taker_kept() {
+        const ROUNDS: usize = 20_000;
+        let next = Mutex::new(vec![false; 2]);
+        let kept: Vec<Mutex<Option<(usize, usize)>>> = (0..2).map(|_| Mutex::new(None)).collect();
+        let retired = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for who in 0..2 {
+                let (next, kept, retired) = (&next, &kept, &retired);
+                scope.spawn(move || {
+                    let mut round = 0;
+                    while round < ROUNDS {
+                        {
+                            let mut taken = next.lock().unwrap();
+                            if taken[0] {
+                                drop(taken);
+                                std::thread::yield_now();
+                                continue;
+                            }
+                            taken[0] = true;
+                        }
+                        // As `keep`: the slot's resource, kept outside the lock.
+                        *kept[0].lock().unwrap() = Some((who, round));
+                        let mut taken = next.lock().unwrap();
+                        let (given, old) = give_back_taken(&mut taken[..1], &kept[..]);
+                        drop(taken);
+                        assert_eq!(given, 1);
+                        assert_eq!(old, vec![(who, round)], "a release retired another recorder's keep");
+                        retired.fetch_add(old.len(), std::sync::atomic::Ordering::Relaxed);
+                        round += 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(retired.load(std::sync::atomic::Ordering::Relaxed), 2 * ROUNDS);
+        assert!(kept.iter().all(|k| k.lock().unwrap().is_none()));
+        // An untaken slot's keep is left to whoever takes it.
+        let mut slots = [false, true];
+        *kept[0].lock().unwrap() = Some((9, 9));
+        *kept[1].lock().unwrap() = Some((8, 8));
+        assert_eq!(give_back_taken(&mut slots, &kept), (1, vec![(8, 8)]));
+        assert_eq!(slots, [false, false]);
+        assert_eq!(*kept[0].lock().unwrap(), Some((9, 9)));
+    }
 
     #[test]
     #[ignore = "requires a D3D12 device"]

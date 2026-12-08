@@ -176,6 +176,7 @@
   // (one session at the 60 fps cap)
   var stats2 = figures(3870, 43.8, 6.4, 22.6, 38.1, 160.4, 410, 5.2, 60);
   var stats3 = figures(720, 27.9, 61.0, 33.8, 55.0, 201.7, 512, 6.3);
+  stats3.cardMbPeak = 8836; stats3.sharedMbPeak = 5300; stats3.cardBudgetMb = 7096;   // (an 8 GB card over its budget)
 
   // a cause's line as larp.exe writes it; reason and module as SessionStats takes them from it
   var GPU_WHAT = 'a command allocator did not reset (The GPU device instance has been suspended. Use GetDeviceRemovedReason to determine the appropriate action. (0x887A0005)); ' +
@@ -185,7 +186,8 @@
     'cpu': { code: '0xC000001D', seconds: 2, cause: { id: 'cpu', line: null, reason: null, module: null } },
     'vcrt': { code: '0xC0000135', seconds: 1, cause: { id: 'vcrt', line: null, reason: null, module: null } },
     'os': { code: '0xC0000139', seconds: 1, cause: { id: 'os', line: null, reason: null, module: null } },
-    'gpu-removed': { code: '0x887A0005', seconds: 754, cause: { id: 'gpu-removed', line: 'larp: host GPU failure: ' + GPU_WHAT, reason: '0x887A0006', module: null } },
+    'gpu-removed': { code: '0x887A0005', seconds: 754, cause: { id: 'gpu-removed', line: 'larp: host GPU failure: ' + GPU_WHAT, reason: '0x887A0006', module: null,
+      where: 'phase 12: the world > layer: upscaler (FSR) (graphics queue, command 41 of 90: DrawIndexedInstanced, last done Barrier)' } },
     'commit': { code: '0xC0000005', seconds: 1310,
                 cause: { id: 'commit', line: 'larp: Windows commit limit reached while committing 65536 bytes of physical pages: The paging file is too small for this operation to complete. (os error 1455).',
                          reason: null, module: null } },
@@ -334,7 +336,7 @@
     Mouse5: 'Mouse 5', WheelUp: 'Wheel up', WheelDown: 'Wheel down',
   };
   function controls() {
-    return { layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: false, firstPerson: false, vehicleCamera: 'auto', shown: SHOWN, running: false, error: null, read: 1,
+    return { layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', throttleEase: 'off', prompts: 'auto', movingShadows: false, firstPerson: false, vehicleCamera: 'auto', shown: SHOWN, running: false, error: null, read: 1,
              actions: ACTIONS.map(function (r) { var p = r.split('|'), k = p[4].split(', '); return { id: p[0], layout: p[1], mode: p[2], label: p[3], keys: k.slice(), def: k }; }) };
   }
   state.controls = controls();
@@ -762,6 +764,7 @@
     else if (name === 'raw_mouse') CTL.rawMouse = value === 'on';
     else if (name === 'mouse_sensitivity') CTL.sensitivity = +value;
     else if (name === 'steering_ease') CTL.steeringEase = value;
+    else if (name === 'throttle_ease') CTL.throttleEase = value;
     else if (name === 'button_prompts') CTL.prompts = value === 'default' ? 'auto' : value;
     else if (name === 'rt_dynamic_shadows') CTL.movingShadows = value !== 'off';
     else if (name === 'first_person') CTL.firstPerson = value === 'on';

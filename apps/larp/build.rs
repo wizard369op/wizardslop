@@ -21,6 +21,13 @@
 //! go with a replacement) is put back by the next build. A build that
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
+//!
+//! A diagnostics build (`--features diagnostics`) also passes
+//! `-DCOUNT_RT_MISSES`, so the ray-tracing replacements count their misses
+//! for `rt::report`; other builds leave those atomics out. Both builds write
+//! the same folder, so the flavour last compiled is noted beside it
+//! (`target/shader-replace.flavor`, outside the folder the layer reads), and
+//! a source that names `COUNT_RT_MISSES` is compiled again when it differs.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -94,8 +101,12 @@ fn dxc() -> PathBuf {
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    if rt_counts() {
+        command.arg("-DCOUNT_RT_MISSES");
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -123,6 +134,9 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
+    let flavour = if rt_counts() { "rt-counts\n" } else { "plain\n" };
+    let flavour_note = out.with_extension("flavor");
+    let same_flavour = std::fs::read_to_string(&flavour_note).is_ok_and(|note| note == flavour);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
@@ -149,7 +163,9 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        let flavoured = !same_flavour
+            && std::fs::read_to_string(path).is_ok_and(|source| source.contains("COUNT_RT_MISSES"));
+        if !flavoured && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
         if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
@@ -157,4 +173,13 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if !same_flavour {
+        std::fs::write(&flavour_note, flavour).unwrap_or_else(|e| panic!("{}: {e}", flavour_note.display()));
+    }
+}
+
+/// Whether this build counts the ray-tracing replacements' misses: a
+/// diagnostics build, whose `rt::report` reads the counts.
+fn rt_counts() -> bool {
+    std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some()
 }

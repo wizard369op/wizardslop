@@ -90,6 +90,21 @@ of the game.
   pipeline was ready. This never applies at the menu, to compute pipelines,
   or while more than 32 pipelines are being made. Off, the game waits as
   before.
+- From 0.5 larp spends less time on the PC's side of each frame: memory comes
+  from mimalloc, textures are made on the worker that unpacks them, the
+  copies' fence is signalled sooner, lists sent ahead of a submission go in
+  one call, and many smaller trims and lock, fence and cache fixes (several
+  from [SousaTrashBin](https://github.com/SousaTrashBin/larp)'s larp fork).
+  Some texture layouts the game asks for (swizzled and 1D ones) now get the
+  right size, and a read state it shares between queues is passed on as
+  such. The translations are unchanged, so nothing compiles again apart
+  from six ray-tracing pipelines (their shaders no longer count in a
+  release), which take seconds.
+- Settings, Controls, Throttle ease (from 0.5, off from the start): with
+  the keyboard at a vehicle's controls, the throttle key takes 200 to 800 ms
+  to reach full and as long to fall back, so tapping it holds the throttle
+  part-way (to keep the revs in a gauge, say). Also in F10, Controls, and
+  `LARP_THROTTLE_EASE`. On foot the key still shoots at once.
 - From 0.4 the launcher also has:
   - Settings, Display: the game's picture settings (upscaler and its mode and
     sharpening, frame generation, texture detail, motion blur, brightness),

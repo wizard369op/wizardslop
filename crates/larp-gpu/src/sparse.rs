@@ -50,12 +50,14 @@
 //! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
 //! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
 //! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
-//! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
-//! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
-//! rounded up past a piece's end may reach a chunk with no memory).
+//! piece runs with the piece's chunks mapped. An unmapping goes the other way: a chunk is
+//! unmapped only when no piece holds it, but a copy already sent to the copy queue for a piece
+//! released since may still be running, and the unmapped memory goes back to the heaps (and may be
+//! mapped into another buffer) once the graphics submission finishes. So a send with unmaps first
+//! puts the graphics queue behind every copy sent so far (`Host::tiles_send`). A chunk a piece
+//! takes after that is mapped anew, behind the unmapping on the same queue. Such a buffer is
+//! reserved only from tier 2, where "writes to NULL mappings are discarded" and reads of them give
+//! zeros (a read rounded up past a piece's end may reach a chunk with no memory).
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap

@@ -15,13 +15,14 @@
 //!   downloads) fails with `ERROR_WINHTTP_AUTODETECTION_FAILED`.
 //! * A bind to all interfaces is narrowed to loopback, so nothing on the
 //!   network can connect in.
+//! * The machine's name (`gethostname`) is a fixed one, never the PC's.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::SetLastError;
 
@@ -30,6 +31,7 @@ use crate::{HleExport, HleModule, hle_export};
 
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
+const WSAEFAULT: i32 = 10014;
 const WSAEINVAL: i32 = 10022;
 const WSAEADDRNOTAVAIL: i32 = 10049;
 const WSAENETUNREACH: i32 = 10051;
@@ -537,12 +539,44 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
 
 // Forward lookups.
 
+/// This machine's own name as a lookup asks it: empty (all of this
+/// machine's addresses, under its real name) or the name `gethostname`
+/// gives. Answered as loopback, so neither the PC's name nor its network
+/// addresses reach the title.
+fn own_name(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.is_empty() || n.eq_ignore_ascii_case(HOST_NAME))
+}
+
+/// The loopback literal looked up instead of this machine's own name: the
+/// IPv6 one when the hints ask for IPv6 only (the family is the second
+/// field of every `ADDRINFO` form).
+fn own_name_literal(hints: *const c_void) -> &'static str {
+    // SAFETY: the title's hints, an `ADDRINFO*` structure or null.
+    let family = (!hints.is_null()).then(|| unsafe { hints.cast::<i32>().add(1).read_unaligned() });
+    if family == Some(i32::from(AF_INET6)) { "::1\0" } else { "127.0.0.1\0" }
+}
+
+fn own_name_wide(hints: *const c_void) -> &'static [u16] {
+    static V4: OnceLock<Vec<u16>> = OnceLock::new();
+    static V6: OnceLock<Vec<u16>> = OnceLock::new();
+    let literal = own_name_literal(hints);
+    let cell = if literal.starts_with(':') { &V6 } else { &V4 };
+    cell.get_or_init(|| literal.encode_utf16().collect())
+}
+
 pub extern "system" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> i32 {
+    if own_name(narrow(node).as_deref()) {
+        once("own name looked up", "loopback".into());
+        let literal = own_name_literal(hints);
+        return host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
+            literal.as_ptr().cast(), service, hints, result,
+        );
+    }
     if !resolvable(narrow(node)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -557,6 +591,12 @@ pub extern "system" fn GetAddrInfoW(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> i32 {
+    let node = if own_name(wide(node).as_deref()) {
+        once("own name looked up", "loopback".into());
+        own_name_wide(hints).as_ptr()
+    } else {
+        node
+    };
     if !resolvable(wide(node)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -577,6 +617,12 @@ pub extern "system" fn GetAddrInfoExA(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
+    let name = if own_name(narrow(name).as_deref()) {
+        once("own name looked up", "loopback".into());
+        own_name_literal(hints).as_ptr().cast()
+    } else {
+        name
+    };
     if !resolvable(narrow(name)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -597,6 +643,12 @@ pub extern "system" fn GetAddrInfoExW(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
+    let name = if own_name(wide(name).as_deref()) {
+        once("own name looked up", "loopback".into());
+        own_name_wide(hints).as_ptr()
+    } else {
+        name
+    };
     if !resolvable(wide(name)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -605,7 +657,44 @@ pub extern "system" fn GetAddrInfoExW(
     )
 }
 
+/// `hostent` (x64 layout).
+#[repr(C)]
+struct HostEnt {
+    name: *mut c_char,
+    aliases: *mut *mut c_char,
+    addrtype: i16,
+    length: i16,
+    addr_list: *mut *mut c_char,
+}
+
+/// The entry for this machine: named `HOST_NAME`, no aliases, one address,
+/// 127.0.0.1. Made once in writable memory, as Winsock's own entries are,
+/// and never freed (callers do not free them).
+fn own_host_entry() -> *mut HostEnt {
+    static ENTRY: OnceLock<usize> = OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        let name = Box::leak(format!("{HOST_NAME}\0").into_bytes().into_boxed_slice());
+        let aliases = Box::leak(Box::new([std::ptr::null_mut::<c_char>()]));
+        let address = Box::leak(Box::new([127u8, 0, 0, 1]));
+        let addr_list = Box::leak(Box::new([address.as_mut_ptr().cast::<c_char>(), std::ptr::null_mut()]));
+        Box::leak(Box::new(HostEnt {
+            name: name.as_mut_ptr().cast(),
+            aliases: aliases.as_mut_ptr(),
+            addrtype: AF_INET as i16,
+            length: 4,
+            addr_list: addr_list.as_mut_ptr(),
+        })) as *mut HostEnt as usize
+    }) as *mut HostEnt
+}
+
+/// No name, an empty one or `HOST_NAME` ask for this machine: see
+/// [`own_host_entry`]. Winsock would answer with the PC's name and its
+/// network addresses.
 pub extern "system" fn gethostbyname(name: *const c_char) -> *mut c_void {
+    if name.is_null() || own_name(narrow(name).as_deref()) {
+        once("own name looked up", "loopback".into());
+        return own_host_entry().cast();
+    }
     if !resolvable(narrow(name)) {
         return std::ptr::null_mut();
     }
@@ -648,6 +737,55 @@ pub extern "system" fn WSALookupServiceBeginW(
     lookup: *mut Handle,
 ) -> i32 {
     WSALookupServiceBeginA(restrictions, flags, lookup)
+}
+
+// This machine's name.
+
+/// The name the title is given for this machine: the same on every PC, so
+/// the player's PC name never reaches the title (which puts it in its
+/// crash attributes).
+const HOST_NAME: &str = "larp";
+
+/// `HOST_NAME` and a NUL into `out`: false (nothing written) when it does
+/// not fit.
+fn put_host_name<T: Copy + Default + From<u8>>(out: &mut [T]) -> bool {
+    let name = HOST_NAME.as_bytes();
+    if out.len() <= name.len() {
+        return false;
+    }
+    for (o, &b) in out.iter_mut().zip(name) {
+        *o = T::from(b);
+    }
+    out[name.len()] = T::default();
+    true
+}
+
+/// See [`HOST_NAME`]. A missing or too short buffer fails with `WSAEFAULT`.
+pub extern "system" fn gethostname(name: *mut c_char, len: i32) -> i32 {
+    once("host name asked", HOST_NAME.into());
+    let len = usize::try_from(len).unwrap_or(0);
+    // SAFETY: the title passes a buffer of `len` bytes.
+    let fits = !name.is_null()
+        && put_host_name(unsafe { std::slice::from_raw_parts_mut(name.cast::<u8>(), len) });
+    if fits {
+        return 0;
+    }
+    wsa_error(WSAEFAULT);
+    SOCKET_ERROR
+}
+
+/// See [`gethostname`]; `len` counts characters.
+pub extern "system" fn GetHostNameW(name: *mut u16, len: i32) -> i32 {
+    once("host name asked", HOST_NAME.into());
+    let len = usize::try_from(len).unwrap_or(0);
+    // SAFETY: the title passes a buffer of `len` characters.
+    let fits = !name.is_null()
+        && put_host_name(unsafe { std::slice::from_raw_parts_mut(name, len) });
+    if fits {
+        return 0;
+    }
+    wsa_error(WSAEFAULT);
+    SOCKET_ERROR
 }
 
 // Reverse lookups.
@@ -855,6 +993,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WSAAsyncGetHostByName),
             hle_export!(WSALookupServiceBeginA),
             hle_export!(WSALookupServiceBeginW),
+            hle_export!(gethostname),
+            hle_export!(GetHostNameW),
             hle_export!(gethostbyaddr),
             hle_export!(WSAAsyncGetHostByAddr),
             hle_export!(getnameinfo),
@@ -872,8 +1012,120 @@ pub(crate) fn module() -> HleModule {
             ordinal("#20", sendto as *const () as usize),
             ordinal("#51", gethostbyaddr as *const () as usize),
             ordinal("#52", gethostbyname as *const () as usize),
+            ordinal("#57", gethostname as *const () as usize),
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_name_is_fixed_and_fits_or_fails() {
+        let mut buf = [0x7f as c_char; 16];
+        assert_eq!(gethostname(buf.as_mut_ptr(), buf.len() as i32), 0);
+        // SAFETY: NUL-terminated by the call.
+        assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str(), Ok(HOST_NAME));
+        assert_eq!(buf[HOST_NAME.len() + 1], 0x7f, "nothing past the NUL");
+
+        // Exactly the name and its NUL fits; one less does not, and
+        // nothing is written.
+        let mut exact = [0x7f as c_char; HOST_NAME.len() + 1];
+        assert_eq!(gethostname(exact.as_mut_ptr(), exact.len() as i32), 0);
+        let mut short = [0x7f as c_char; HOST_NAME.len()];
+        assert_eq!(gethostname(short.as_mut_ptr(), short.len() as i32), SOCKET_ERROR);
+        assert!(short.iter().all(|&c| c == 0x7f));
+        assert_eq!(gethostname(std::ptr::null_mut(), 16), SOCKET_ERROR);
+        assert_eq!(gethostname(buf.as_mut_ptr(), -1), SOCKET_ERROR);
+
+        let mut wide_buf = [0xffffu16; 8];
+        assert_eq!(GetHostNameW(wide_buf.as_mut_ptr(), wide_buf.len() as i32), 0);
+        assert_eq!(wide(wide_buf.as_ptr()).as_deref(), Some(HOST_NAME));
+        assert_eq!(GetHostNameW(wide_buf.as_mut_ptr(), HOST_NAME.len() as i32), SOCKET_ERROR);
+    }
+
+    /// The title imports it by ordinal 57; by name it is ours too.
+    #[test]
+    fn host_name_imports_are_ours() {
+        let at = gethostname as *const () as usize;
+        assert_eq!(crate::registry::lookup("WS2_32.dll", "#57"), Some(at));
+        assert_eq!(crate::registry::lookup("ws2_32.dll", "gethostname"), Some(at));
+        assert_eq!(
+            crate::registry::lookup("ws2_32.dll", "GetHostNameW"),
+            Some(GetHostNameW as *const () as usize)
+        );
+    }
+
+    #[test]
+    fn own_name_means_empty_or_the_fixed_name() {
+        assert!(own_name(Some("")));
+        assert!(own_name(Some("LARP")));
+        assert!(!own_name(None), "no name: the host's wildcard or loopback answer");
+        assert!(!own_name(Some("localhost")));
+        assert!(!own_name(Some("example.com")));
+        assert_eq!(own_name_literal(std::ptr::null()), "127.0.0.1\0");
+        let v6_hints = [0i32, i32::from(AF_INET6), 0, 0];
+        assert_eq!(own_name_literal(v6_hints.as_ptr().cast()), "::1\0");
+        assert_eq!(own_name_wide(v6_hints.as_ptr().cast()), &"::1\0".encode_utf16().collect::<Vec<_>>()[..]);
+    }
+
+    /// `gethostbyname` of no name, an empty one or the fixed one: the fixed
+    /// name and 127.0.0.1 only, never the PC's name or addresses.
+    #[test]
+    fn this_machine_by_name_is_loopback_under_the_fixed_name() {
+        let empty = c"";
+        let fixed = c"larp";
+        for name in [std::ptr::null(), empty.as_ptr(), fixed.as_ptr()] {
+            let entry = gethostbyname(name).cast::<HostEnt>();
+            assert!(!entry.is_null());
+            // SAFETY: our entry, made by `own_host_entry`.
+            unsafe {
+                let e = &*entry;
+                assert_eq!(CStr::from_ptr(e.name).to_str(), Ok(HOST_NAME));
+                assert!((*e.aliases).is_null());
+                assert_eq!((e.addrtype, e.length), (AF_INET as i16, 4));
+                let first = std::slice::from_raw_parts((*e.addr_list).cast::<u8>(), 4);
+                assert_eq!(first, [127, 0, 0, 1]);
+                assert!((*e.addr_list.add(1)).is_null());
+            }
+        }
+    }
+
+    /// `getaddrinfo("")` (all of this machine's addresses) answers with
+    /// loopback only, and with no name in it.
+    #[test]
+    fn this_machine_by_address_lookup_is_loopback() {
+        let mut wsa = [0u8; 512];
+        let startup = host!("ws2_32.dll", "WSAStartup": extern "system" fn(u16, *mut u8) -> i32);
+        assert_eq!(startup(0x0202, wsa.as_mut_ptr()), 0);
+        let free = host!("ws2_32.dll", "freeaddrinfo": extern "system" fn(*mut c_void));
+        for name in [c"", c"larp"] {
+            // ADDRINFOA: flags, family, socktype, protocol, then pointers.
+            let hints = [2i32 /* AI_CANONNAME */, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut result = std::ptr::null_mut();
+            assert_eq!(getaddrinfo(name.as_ptr(), std::ptr::null(), hints.as_ptr().cast(), &mut result), 0);
+            let mut at = result.cast::<u8>();
+            let mut count = 0;
+            while !at.is_null() {
+                // SAFETY: the host's ADDRINFOA list (x64 layout).
+                unsafe {
+                    let canon = at.add(24).cast::<*const c_char>().read();
+                    if !canon.is_null() {
+                        assert_eq!(CStr::from_ptr(canon).to_str(), Ok("127.0.0.1"));
+                    }
+                    let addr = at.add(32).cast::<*const u8>().read();
+                    let len = at.add(16).cast::<usize>().read();
+                    let sa = socket_addr(addr, len as i32).expect("an address");
+                    assert!(loopback(sa.ip()), "{sa}");
+                    at = at.add(40).cast::<*mut u8>().read();
+                }
+                count += 1;
+            }
+            assert!(count > 0);
+            free(result);
+        }
     }
 }

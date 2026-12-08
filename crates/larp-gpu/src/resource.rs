@@ -156,31 +156,182 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// What a description's layout field says of a texture's console layout
+/// ([`decode_layout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutField {
+    /// 0: the layout library picks one.
+    Pick,
+    /// 1: row major.
+    Linear,
+    /// 2: PC's 64 KiB undefined swizzle (`D3D12_TEXTURE_LAYOUT` 2).
+    Undefined64K,
+    /// 3: PC's 64 KiB standard swizzle (`D3D12_TEXTURE_LAYOUT` 3).
+    Standard64K,
+    /// `0x100 | mode`: the swizzle mode (0..=31) itself.
+    Mode(u32),
+}
+
+/// The bits of the layout field that pick the layout.
+const LAYOUT_MODE: u32 = 0x11F;
+/// The bits of the layout field that rotate the texture's banks: they move
+/// its base address only, never its size (the title computes the rotated
+/// addresses itself).
+const LAYOUT_ROTATION: u32 = 0xF000;
+
+/// The layout field of a texture description: the layout ([`LAYOUT_MODE`]:
+/// 0 the library's pick, 1 row major, 2 and 3 PC's 64 KiB undefined and
+/// standard swizzles, `0x100..=0x11F` a swizzle mode) and its bank rotation
+/// (bits 12..15). `None` for a field with any other bit set, or a value
+/// under 0x100 above 3.
+pub(crate) fn decode_layout(field: u32) -> Option<(LayoutField, u32)> {
+    if field & !(LAYOUT_MODE | LAYOUT_ROTATION) != 0 {
+        return None;
+    }
+    let rotation = (field & LAYOUT_ROTATION) >> 12;
+    let layout = match field & LAYOUT_MODE {
+        0 => LayoutField::Pick,
+        1 => LayoutField::Linear,
+        2 => LayoutField::Undefined64K,
+        3 => LayoutField::Standard64K,
+        m if m & 0x100 != 0 => LayoutField::Mode(m & 0x1F),
+        _ => return None,
+    };
+    Some((layout, rotation))
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
-/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+/// layout field ([`decode_layout`]): `0x100 | swizzle mode`, 1 linear, 0
+/// the library's pick, 2 and 3 PC's 64 KiB swizzles, and a bank rotation
+/// in bits 12..15, which changes no size.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture_layout_with(desc, uav_layout_console())
+}
+
+/// `LARP_UAV_LAYOUT=console` (unset by default, read once): a 2D texture of
+/// layout field 0 that is an unordered-access target and neither a depth
+/// nor a render target takes the layout the console's library picks
+/// ([`uav_console_pick`]); unset, the 4 KiB standard swizzle as before.
+fn uav_layout_console() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_UAV_LAYOUT").is_ok_and(|v| v == "console");
+        tracing::info!(on, "resources: 2D unordered-access textures of layout 0 laid out as the console's library picks (LARP_UAV_LAYOUT=console)");
+        on
+    })
+}
+
+/// The console library's layout for a 2D texture of layout field 0 that is
+/// an unordered-access target and neither a depth nor a render target:
+/// multisampled, the 64 KiB render swizzle; else by the bytes of its first
+/// level's one slice, the elements it has (blocks of 4x4 for a compressed
+/// format) times their size: up to 64 KiB the 4 KiB standard swizzle with
+/// its banks rotated, more the 64 KiB render swizzle. Its levels, slices
+/// and asked alignment do not change the pick. `None` for a format of no
+/// known element size.
+fn uav_console_pick(desc: &ResourceDesc) -> Option<texture::Swizzle> {
+    if desc.sample_count > 1 {
+        return Some(texture::Swizzle::SW_64KB_R_X);
+    }
+    let (element, block) = element(desc.format)?;
+    let first = desc.width.div_ceil(block).checked_mul(u64::from(desc.height).div_ceil(block))?.checked_mul(element)?;
+    Some(if first <= 1 << 16 { texture::Swizzle::SW_4KB_S_X } else { texture::Swizzle::SW_64KB_R_X })
+}
+
+/// A texture the title creates (by `how`): one of layout field 0, 2D, an
+/// unordered-access target and neither a depth nor a render target is
+/// counted, and the first 32 (then each at a power of two) are said with
+/// the layout each pick gives it, the layer's 4 KiB standard swizzle and
+/// the console library's ([`uav_console_pick`]), whether or not
+/// `LARP_UAV_LAYOUT` is set.
+fn note_uav_layout(desc: &ResourceDesc, how: &'static str) {
+    const TEXTURE_2D: u32 = 3;
+    const TARGETS: u32 = 1 | 2;
+    const UNORDERED: u32 = 4;
+    if desc.dimension != TEXTURE_2D
+        || desc.flags & UNORDERED == 0
+        || desc.flags & TARGETS != 0
+        || !matches!(decode_layout(desc.layout), Some((LayoutField::Pick, _)))
+    {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() {
+        return;
+    }
+    let layer = texture_layout_with(desc, false).map(|t| (t.size, t.alignment));
+    let console = texture_layout_with(desc, true).map(|t| (t.size, t.alignment));
+    tracing::info!(
+        n,
+        how,
+        width = desc.width,
+        height = desc.height,
+        format = desc.format,
+        mips = desc.mip_levels,
+        slices = desc.depth_or_array_size,
+        samples = desc.sample_count,
+        console_mode = uav_console_pick(desc).map(|s| s.0),
+        layer = ?layer,
+        console = ?console,
+        switch = uav_layout_console(),
+        "resources: a 2D unordered-access texture of layout 0 (size and alignment by the layer's pick and by the \
+         console's; the first 32 said, then at each power of two)"
+    );
+}
+
+/// [`texture_layout`], with the console library's pick for 2D
+/// unordered-access textures of layout 0 or not (`uav_console`,
+/// [`uav_layout_console`]).
+fn texture_layout_with(desc: &ResourceDesc, uav_console: bool) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
     const RENDER_TARGET: u32 = 1;
     const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         TEXTURE_2D => Dimension::Tex2d,
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
-        0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
-        0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
-        0 => Swizzle::SW_4KB_S,
-        1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
+    let (field, rotation) = decode_layout(desc.layout)?;
+    let depth_target = desc.flags & DEPTH != 0;
+    let block_compressed = element(desc.format).is_some_and(|(_, block)| block > 1);
+    // D32_FLOAT_S8X24_UINT, D32_FLOAT, D24_UNORM_S8_UINT, D16_UNORM.
+    let depth_format = matches!(desc.format, 20 | 40 | 45 | 55);
+    let swizzle = match field {
+        // 1D: a depth target takes the 64 KiB depth swizzle, as the
+        // library's pick and as PC's undefined swizzle; any other 1D texture
+        // stays row major under both. A block-compressed 1D texture has no
+        // undefined swizzle.
+        LayoutField::Pick | LayoutField::Undefined64K if dimension == Dimension::Tex1d && depth_target => {
+            Swizzle::SW_64KB_Z_X
+        }
+        LayoutField::Undefined64K if dimension == Dimension::Tex1d && block_compressed => return None,
+        LayoutField::Pick | LayoutField::Undefined64K if dimension == Dimension::Tex1d => Swizzle::LINEAR,
+        // PC's undefined swizzle takes no 3D texture, and no texture of a
+        // depth format that is not a depth target.
+        LayoutField::Undefined64K if dimension == Dimension::Tex3d || (depth_format && !depth_target) => return None,
+        // The library's 64 KiB picks for depth and target textures; for
+        // others the 64 KiB standard swizzle (an undefined swizzle is a
+        // 64 KiB one: the standard one has the same tile and size).
+        LayoutField::Pick | LayoutField::Undefined64K if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
+        LayoutField::Pick | LayoutField::Undefined64K if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
+        // A 2D unordered-access target (after depth and render targets):
+        // the console library's pick, with `LARP_UAV_LAYOUT=console`.
+        LayoutField::Pick if uav_console && dimension == Dimension::Tex2d && desc.flags & UNORDERED != 0 => {
+            uav_console_pick(desc).unwrap_or(Swizzle::SW_4KB_S)
+        }
+        LayoutField::Pick => Swizzle::SW_4KB_S,
+        // gfx10's 64 KiB standard swizzle (Mesa addrlib ADDR_SW_64KB_S).
+        LayoutField::Undefined64K | LayoutField::Standard64K => Swizzle::SW_64KB_S,
+        LayoutField::Linear => Swizzle::LINEAR,
+        LayoutField::Mode(mode) => Swizzle(mode),
     };
-    texture::Texture::new(&TextureDesc {
+    let made = texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -190,7 +341,34 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+    .ok();
+    if rotation != 0 || matches!(field, LayoutField::Undefined64K | LayoutField::Standard64K) {
+        first_layout(desc, swizzle, made.as_ref().map(|t| t.size));
+    }
+    made
+}
+
+/// Says the first texture made with each layout field that has a bank
+/// rotation or is one of PC's 64 KiB swizzles ([`texture_layout`]).
+fn first_layout(desc: &ResourceDesc, swizzle: texture::Swizzle, size: Option<u64>) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&desc.layout) {
+        return;
+    }
+    seen.push(desc.layout);
+    drop(seen);
+    tracing::info!(
+        layout = format_args!("{:#x}", desc.layout),
+        swizzle = swizzle.0,
+        rotation = (desc.layout & LAYOUT_ROTATION) >> 12,
+        width = desc.width,
+        height = desc.height,
+        format = desc.format,
+        size,
+        "resources: the first texture with this layout field (a bank rotation, or a 64 KiB swizzle of PC's); its size is \
+         the unrotated layout's"
+    );
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -372,6 +550,9 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Cached copyable footprints for the stencil plane's mips and slices
+    /// in [`Twin::through`], computed once at twin creation.
+    pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -512,19 +693,20 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let through = if stencil {
+    let (through, through_rows) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
         let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
+        // SAFETY: a plain query; `rows` has `planes` entries and `bytes` is ours.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                None,
+                Some(rows.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
@@ -534,9 +716,9 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        (Some(buffer), rows.into_boxed_slice())
     } else {
-        None
+        (None, Vec::new().into_boxed_slice())
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -576,6 +758,7 @@ fn twin_texture(
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
+        through_rows,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
@@ -2288,6 +2471,7 @@ fn host_texture(
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
+        let _hitch = crate::hitch::Timed::new(crate::hitch::K::Textures, crate::hitch::K::TextureUs);
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
@@ -2604,6 +2788,7 @@ fn committed(
     let (Some(&heap), Some(&desc)) = (unsafe { (heap.as_ref(), desc.as_ref()) }) else {
         return E_INVALIDARG;
     };
+    note_uav_layout(&desc, "committed");
     let Some(info) = footprint(&desc) else {
         tracing::warn!(?desc, "no size for this resource");
         return E_INVALIDARG;
@@ -2699,6 +2884,7 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    note_uav_layout(&desc, "at an address");
     if crate::mips::is_handle(address) {
         return at_handle(address, desc, layout, clear, iid, out);
     }
@@ -3206,6 +3392,7 @@ pub(crate) extern "system" fn create_placed(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    note_uav_layout(&desc, "placed");
     if heap.is_null() {
         return E_INVALIDARG;
     }
@@ -3410,3 +3597,214 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn desc(layout: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1000,
+            height: 600,
+            depth_or_array_size: 1,
+            mip_levels: 4,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout,
+            flags,
+        }
+    }
+
+    #[test]
+    fn layout_fields_decode() {
+        assert_eq!(decode_layout(0), Some((LayoutField::Pick, 0)));
+        assert_eq!(decode_layout(1), Some((LayoutField::Linear, 0)));
+        assert_eq!(decode_layout(2), Some((LayoutField::Undefined64K, 0)));
+        assert_eq!(decode_layout(3), Some((LayoutField::Standard64K, 0)));
+        assert_eq!(decode_layout(0x100), Some((LayoutField::Mode(0), 0)));
+        assert_eq!(decode_layout(0x109), Some((LayoutField::Mode(9), 0)));
+        assert_eq!(decode_layout(0x11B), Some((LayoutField::Mode(27), 0)));
+        assert_eq!(decode_layout(0x511B), Some((LayoutField::Mode(27), 5)));
+        assert_eq!(decode_layout(0xF003), Some((LayoutField::Standard64K, 15)));
+        // Bits outside the mode and the rotation, and values 4..=0xFF.
+        for field in [4, 0x1F, 0x80, 0x120, 0x200, 0x1_0100, 0x0800] {
+            assert_eq!(decode_layout(field), None, "{field:#x}");
+        }
+    }
+
+    /// A texture of `dimension` (2 1D, 3 2D, 4 3D), `width` x `height`,
+    /// `mips` levels, `format`, `layout` field and `flags`.
+    fn shaped(dimension: u32, (width, height): (u64, u32), mips: u16, format: u32, layout: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout,
+            flags,
+        }
+    }
+
+    fn size_and_alignment(desc: &ResourceDesc) -> Option<(u64, u64)> {
+        texture_layout(desc).map(|t| (t.size, t.alignment))
+    }
+
+    const R8_UNORM: u32 = 61;
+    const D32_FLOAT: u32 = 40;
+    const BC1_UNORM: u32 = 71;
+    const R8G8B8A8_UNORM: u32 = 28;
+
+    #[test]
+    fn a_1d_depth_target_takes_the_64k_depth_swizzle() {
+        // 1D 256 D32_FLOAT, every level, a depth target: 262,144 bytes at
+        // 64 KiB, not the 3,328 bytes at 256 of a row-major layout.
+        for layout in [0, 2] {
+            let depth = shaped(2, (256, 1), 9, D32_FLOAT, layout, 2);
+            assert_eq!(size_and_alignment(&depth), Some((262_144, 65_536)), "layout {layout}");
+            assert_eq!(size_and_alignment(&depth), size_and_alignment(&shaped(2, (256, 1), 9, D32_FLOAT, 0x118, 2)));
+        }
+        // Not a depth target: row major.
+        assert_eq!(size_and_alignment(&shaped(2, (256, 1), 9, D32_FLOAT, 0, 0)), Some((3_328, 256)));
+    }
+
+    #[test]
+    fn a_1d_texture_stays_row_major_under_the_undefined_swizzle() {
+        // 1D 256 R8_UNORM, every level: 2,304 bytes at 256, as row major,
+        // not a 64 KiB layout.
+        let linear = size_and_alignment(&shaped(2, (256, 1), 9, R8_UNORM, 1, 0));
+        assert_eq!(linear, Some((2_304, 256)));
+        assert_eq!(size_and_alignment(&shaped(2, (256, 1), 9, R8_UNORM, 2, 0)), linear);
+        assert_eq!(size_and_alignment(&shaped(2, (256, 1), 9, R8_UNORM, 0, 0)), linear);
+    }
+
+    #[test]
+    fn the_undefined_swizzle_takes_no_3d_no_1d_block_and_no_depth_format_outside_a_depth_target() {
+        assert!(texture_layout(&shaped(4, (64, 64), 1, R8G8B8A8_UNORM, 2, 0)).is_none());
+        assert!(texture_layout(&shaped(2, (256, 1), 1, BC1_UNORM, 2, 0)).is_none());
+        assert!(texture_layout(&shaped(3, (256, 256), 1, D32_FLOAT, 2, 0)).is_none());
+        // A depth target of a depth format, and a 2D colour texture, take it.
+        assert_eq!(
+            size_and_alignment(&shaped(3, (256, 256), 1, D32_FLOAT, 2, 2)),
+            size_and_alignment(&shaped(3, (256, 256), 1, D32_FLOAT, 0x118, 2))
+        );
+        assert!(texture_layout(&shaped(3, (256, 256), 1, R8G8B8A8_UNORM, 2, 0)).is_some());
+    }
+
+    /// 2D textures of layout 0 as the console's library lays them out:
+    /// (format, width, height, slices, mips, samples, flags, swizzle mode,
+    /// size, alignment).
+    const UAV_PICKS: [(u32, u64, u32, u16, u16, u32, u32, u32, u64, u64); 20] = [
+        (R8_UNORM, 256, 256, 1, 1, 1, 4, 21, 65_536, 4_096),
+        (R8_UNORM, 257, 255, 1, 1, 1, 4, 21, 81_920, 4_096),
+        (R8_UNORM, 257, 256, 1, 1, 1, 4, 27, 131_072, 65_536),
+        (R8_UNORM, 256, 256, 1, 0, 1, 4, 21, 90_112, 4_096),
+        (R16_FLOAT, 181, 181, 1, 1, 1, 4, 21, 73_728, 4_096),
+        (R16_FLOAT, 182, 181, 1, 1, 1, 4, 27, 131_072, 65_536),
+        (R8G8B8A8_UNORM, 128, 128, 1, 1, 1, 4, 21, 65_536, 4_096),
+        (R8G8B8A8_UNORM, 128, 128, 4, 0, 1, 4, 21, 360_448, 4_096),
+        (R8G8B8A8_UNORM, 129, 127, 1, 1, 1, 4, 21, 81_920, 4_096),
+        (R8G8B8A8_UNORM, 129, 128, 1, 1, 1, 4, 27, 131_072, 65_536),
+        (R8G8B8A8_UNORM, 256, 256, 1, 1, 1, 4, 27, 262_144, 65_536),
+        (R16G16B16A16_FLOAT, 64, 128, 1, 1, 1, 4, 21, 65_536, 4_096),
+        (R16G16B16A16_FLOAT, 65, 127, 1, 1, 1, 4, 27, 131_072, 65_536),
+        (R32G32B32A32_FLOAT, 64, 64, 1, 1, 1, 4, 21, 65_536, 4_096),
+        (R32G32B32A32_FLOAT, 65, 64, 1, 1, 1, 4, 27, 131_072, 65_536),
+        (BC7_UNORM, 256, 256, 1, 1, 1, 4, 21, 65_536, 4_096),
+        (BC7_UNORM, 260, 256, 1, 1, 1, 4, 27, 131_072, 65_536),
+        (R8G8B8A8_UNORM, 16, 16, 1, 1, 2, 4, 27, 65_536, 65_536),
+        (R8G8B8A8_UNORM, 64, 64, 1, 1, 1, 5, 27, 65_536, 65_536),
+        (R8G8B8A8_UNORM, 64, 64, 1, 1, 1, 0, 5, 16_384, 4_096),
+    ];
+    const R16_FLOAT: u32 = 54;
+    const R16G16B16A16_FLOAT: u32 = 10;
+    const R32G32B32A32_FLOAT: u32 = 2;
+    const BC7_UNORM: u32 = 98;
+
+    fn uav_desc((format, width, height, slices, mips, samples, flags): (u32, u64, u32, u16, u16, u32, u32), layout: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: slices,
+            mip_levels: mips,
+            format,
+            sample_count: samples,
+            sample_quality: 0,
+            layout,
+            flags,
+        }
+    }
+
+    #[test]
+    fn uav_textures_of_layout_0_take_the_console_pick_with_the_switch() {
+        for (format, width, height, slices, mips, samples, flags, mode, size, alignment) in UAV_PICKS {
+            let shape = (format, width, height, slices, mips, samples, flags);
+            let desc = uav_desc(shape, 0);
+            let made = texture_layout_with(&desc, true).map(|t| (t.size, t.alignment));
+            assert_eq!(made, Some((size, alignment)), "{shape:?}");
+            // The same as that swizzle mode asked for by name.
+            let named = texture_layout_with(&uav_desc(shape, 0x100 | mode), true).map(|t| (t.size, t.alignment));
+            assert_eq!(made, named, "{shape:?} mode {mode}");
+            if flags == 4 {
+                assert_eq!(uav_console_pick(&desc).map(|s| s.0), Some(mode), "{shape:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn uav_textures_of_layout_0_keep_the_4k_standard_swizzle_without_the_switch() {
+        // 256x256 R16_FLOAT, every level.
+        let desc = uav_desc((R16_FLOAT, 256, 256, 1, 0, 1, 4), 0);
+        assert_eq!(texture_layout_with(&desc, false).map(|t| (t.size, t.alignment)), Some((176_128, 4_096)));
+        assert_eq!(texture_layout_with(&desc, true).map(|t| (t.size, t.alignment)), Some((196_608, 65_536)));
+        // A 1D unordered-access texture stays row major, a 3D one the 4 KiB
+        // standard swizzle, with the switch too.
+        let mut one_d = uav_desc((R8G8B8A8_UNORM, 4096, 1, 1, 1, 1, 4), 0);
+        one_d.dimension = 2;
+        assert_eq!(
+            texture_layout_with(&one_d, true).map(|t| (t.size, t.alignment)),
+            texture_layout_with(&ResourceDesc { layout: 1, ..one_d }, true).map(|t| (t.size, t.alignment))
+        );
+        let mut three_d = uav_desc((R8G8B8A8_UNORM, 64, 64, 64, 1, 1, 4), 0);
+        three_d.dimension = 4;
+        assert_eq!(
+            texture_layout_with(&three_d, true).map(|t| (t.size, t.alignment)),
+            texture_layout_with(&ResourceDesc { layout: 0x105, ..three_d }, true).map(|t| (t.size, t.alignment))
+        );
+    }
+
+    #[test]
+    fn rotation_changes_no_size() {
+        let plain = texture_layout(&desc(0x11B, 1)).expect("0x11b");
+        let rotated = texture_layout(&desc(0x711B, 1)).expect("0x711b");
+        assert_eq!((plain.size, plain.alignment), (rotated.size, rotated.alignment));
+    }
+
+    #[test]
+    fn pc_64k_swizzles_are_64k_layouts() {
+        let standard = texture_layout(&desc(0x109, 0)).expect("64 KiB S");
+        assert_eq!(texture_layout(&desc(3, 0)).map(|t| t.size), Some(standard.size));
+        assert_eq!(texture_layout(&desc(2, 0)).map(|t| t.size), Some(standard.size));
+        assert_eq!(standard.alignment, 1 << 16);
+        // Depth and target textures: the library's 64 KiB picks, as layout 0's.
+        for flags in [1, 2] {
+            assert_eq!(
+                texture_layout(&desc(2, flags)).map(|t| t.size),
+                texture_layout(&desc(0, flags)).map(|t| t.size),
+                "flags {flags}"
+            );
+        }
+        // Not the packed fallback (`footprint`'s for an unknown layout).
+        let packed: u64 = (0..4).map(|m| u64::from((1000u32 >> m).max(1)) * u64::from((600u32 >> m).max(1)) * 4).sum();
+        assert_ne!(standard.size, packed.next_multiple_of(1 << 16));
+    }
+}

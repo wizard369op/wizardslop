@@ -540,6 +540,15 @@
     '0xC000001D': 'an illegal instruction', '0xC0000374': 'heap corruption', '0xE06D7363': 'an unhandled C++ exception', '101': 'a panic in larp.exe', '3': 'an abort',
   };
   const codeText = (code) => 'code ' + code + (CODES[code] ? ', ' + CODES[code] : '');
+  // the card's memory at its most in a session, against the budget the system gave the game (larp's card-memory lines);
+  // '' when not known
+  const memGb = (mb) => (Math.round(mb / 102.4) / 10).toFixed(1) + ' GB';
+  function cardMemText(st) {
+    if (!st || st.cardMbPeak == null) return '';
+    if (st.cardBudgetMb == null) return 'Card memory up to ' + memGb(st.cardMbPeak);
+    const over = st.cardMbPeak - st.cardBudgetMb;
+    return 'Card memory up to ' + memGb(st.cardMbPeak) + ' of a ' + memGb(st.cardBudgetMb) + ' budget' + (over > 0 ? ', ' + memGb(over) + ' over it' : '');
+  }
 
   // a session that just ended badly (this launcher's run), until Play is pressed again
   let endedSeen = '';
@@ -569,6 +578,8 @@
       if (c && c.id === 'gpu-removed' && c.reason) det.push(c.reason + (REMOVED[c.reason] ? ', ' + REMOVED[c.reason] : ''));
       else if (c && c.module && c.id !== 'title') det.push('in ' + c.module);      // (the title's own module name means nothing)
       else if (!c && x.code) det.push(codeText(x.code));
+      if (c && c.where) det.push('Card was in: ' + c.where);                       // (the crash data's markers, larp's "card was in")
+      if (c && (c.id === 'gpu-removed' || c.id === 'driver') && cardMemText(x.stats)) det.push(cardMemText(x.stats));
     }
     return { say: say, det: det, clamp: !!(c && c.id === 'error') };
   }
@@ -1500,6 +1511,12 @@
         small('In a vehicle, Steer left and Steer right turn to full over this time, not at once.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-ease" data-seg="ease">' +
         EASES.map((v) => radio('ease', c.steeringEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
+      // throttle ease: the PC layout's throttle key in a vehicle, so a tapped key holds part throttle
+      h += '<div class="srow col' + (pc ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-tease">Throttle ease</span>' +
+        small('In a vehicle, Accelerate builds up to full over this time and falls back as slowly when let go, so tapping it holds part throttle ' +
+          '(to keep the revs inside a gauge). Starts from a stop are slower.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-tease" data-seg="tease">' +
+        TEASES.map((v) => radio('tease', c.throttleEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
       // the vehicle camera: when the game turns it back behind the vehicle
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-vcam">Vehicle camera</span>' +
         small('While you drive, the game turns the camera back behind the vehicle. After the mouse: only once the mouse has been still for 1.5 seconds ' +
@@ -1657,6 +1674,7 @@
 
   const RUNNING = 'The game is running: change these in its F10 menu.';
   const EASES = ['off', '100', '150', '200', '250', '300'];
+  const TEASES = ['off', '200', '300', '400', '600', '800'];
   // the button prompts' values in the settings file, and their names here
   const PROMPTS = [['auto', 'Automatic'], ['xbox', 'Xbox'], ['playstation', 'PlayStation'], ['keys', 'Keyboard']];
   // the vehicle camera's values in the settings file (vehicle_auto_center), and their names here
@@ -1694,7 +1712,7 @@
   let capture = null;            // the action whose key is being changed: {id, note (why the last key was refused)}
   let pending = null;            // {id, keys, read}: a key just set, until the host's next read
   function ctl(s) {
-    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', prompts: 'auto', movingShadows: true, firstPerson: false, vehicleCamera: 'auto',
+    const c = Object.assign({ layout: 'pc', mouseLook: true, rawMouse: true, sensitivity: 1, invert: false, steeringEase: '200', throttleEase: 'off', prompts: 'auto', movingShadows: true, firstPerson: false, vehicleCamera: 'auto',
                               actions: [], shown: {}, running: false,
                               error: null, read: 0 },
                             (s && s.controls) || {});
@@ -1770,6 +1788,7 @@
   const control = (name, value) => setting('control', { name: name, value: value });
   SEGS.kbLayout = (v) => { capture = null; control('keyboard_layout', v); };
   SEGS.ease = (v) => control('steering_ease', v);
+  SEGS.tease = (v) => control('throttle_ease', v);
   SEGS.prompts = (v) => control('button_prompts', v);
   SEGS.vcam = (v) => control('vehicle_auto_center', v);
 
@@ -2077,6 +2096,7 @@
     else say = 'The game stopped with an error.';
     if (c && c.id === 'gpu-removed' && c.reason) det.push(c.reason + (REMOVED[c.reason] ? ', ' + REMOVED[c.reason] : ''));
     else if (c && c.module && c.id !== 'title') det.push('in ' + c.module);
+    if (c && c.where) det.push('Card was in: ' + c.where);
     if (!c && x.code && x.code !== '0') det.push(codeText(x.code));
     return { say: say, det: det, vcrt: !!(c && c.id === 'vcrt'), clamp: !!(c && c.id === 'error') };
   }
@@ -2138,8 +2158,10 @@
         if (st.p99 != null) pace.push('99th percentile ' + ms(st.p99));
         if (st.longest != null) pace.push('longest ' + ms(st.longest));
         if (st.droppedPct) pace.push('<span class="n">' + Math.round(st.droppedPct) + ' %</span> with draws skipped');
+        const mem = cardMemText(st);
         fig = '<p class="lh-fig"><span class="n">' + fps(st.fpsAvg) + ' fps</span> on average' + SEP + '<span class="n">' + Math.round(st.atCapPct) + ' %</span> of the time at the ' +
-          (st.cap || 30) + ' fps cap</p>' + (pace.length ? '<p class="lh-fig lh-pace">Frame times: ' + pace.join(SEP) + '</p>' : '');
+          (st.cap || 30) + ' fps cap</p>' + (pace.length ? '<p class="lh-fig lh-pace">Frame times: ' + pace.join(SEP) + '</p>' : '') +
+          (mem ? '<p class="lh-fig lh-pace">' + esc(mem) + '</p>' : '');
       }
       if (x.cause || x.how === 'crashed' || x.how === 'failed') {
         const w = sessionCause(x);

@@ -1020,6 +1020,7 @@ namespace LarpSlop
             c["sensitivity"] = v.Sensitivity;
             c["invert"] = v.Invert;
             c["steeringEase"] = v.Ease;
+            c["throttleEase"] = v.ThrottleEase;
             c["prompts"] = v.Prompts;
             c["movingShadows"] = v.MovingShadows;       // (shown in Settings, Display)
             c["firstPerson"] = v.FirstPerson;           // (shown in Settings, Display)

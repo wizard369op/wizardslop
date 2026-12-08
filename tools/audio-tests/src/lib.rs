@@ -69,6 +69,9 @@ pub mod Win32 {
 #[path = "../../../crates/larp-hle/src/modules/audio.rs"]
 mod audio;
 
+#[path = "../../../crates/larp-hle/src/modules/audiodump.rs"]
+mod audiodump;
+
 // One existing ABI test references the main workspace module path.
 pub mod modules {
     pub use crate::xasync;

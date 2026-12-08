@@ -21,6 +21,33 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's allocator: mimalloc v3 (as the `mimalloc` crate bundles
+/// it), whose per-thread heaps keep the shader-translation workers and the
+/// recording threads from queueing on the system heap's locks. It replaces
+/// no `malloc`: only what goes through Rust's global allocator comes from
+/// mimalloc (ours, and the title's blocks the layer serves with
+/// `std::alloc`), while the title's C runtime, the graphics runtime and the
+/// driver keep the system's heaps and `VirtualAlloc`; no block is freed by
+/// an allocator other than its own. Freed pages are decommitted once
+/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, checked while
+/// the allocator runs, so idle time alone does not give the memory back.
+/// On Windows mimalloc v3 uses `TlsAlloc` TEB slots
+/// (`MI_TLS_MODEL_DYNAMIC_WIN32`) for its fast-path per-thread heaps
+/// outside our exe's static `.tls` block, keeping them separate from the
+/// loader's `OwnTls` snapshot; `keep_low_memory()` runs first in `main`
+/// before mimalloc's first 1 GiB arena reservation.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// In diagnostics builds every block of ours is counted on its way to
+/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+/// `diagnostics` feature selects it: other binaries and the tests leave
+/// their allocator uncounted and those counters at zero.
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
 #[derive(Parser)]
 #[command(
     name = "larp",
@@ -141,6 +168,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Keep low-4 GiB address space before any Rust heap allocation so
+    // mimalloc's first arena cannot consume low virtual memory when bottom-up
+    // address randomization is disabled.
+    larp_hle::keep_low_memory();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

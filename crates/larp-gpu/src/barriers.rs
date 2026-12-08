@@ -47,6 +47,12 @@
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
+//! - Layout 32, a generic read on the direct queue that the compute queue
+//!   may also access, becomes PC's layout of that meaning,
+//!   DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE (31 in the Agility
+//!   SDK 1.620 headers), where the driver says it takes it, else
+//!   GENERIC_READ ([`compute_read_layout`]); its reads are those of the
+//!   other read layouts (below).
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -106,7 +112,8 @@ pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
-// to the display.
+// to the display, 32 its generic read on the direct queue that the compute
+// queue may also access.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
@@ -122,6 +129,41 @@ const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DISPLAYED: u32 = 31;
+const LAYOUT_COMPUTE_READ: u32 = 32;
+/// PC's `D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE`
+/// (the Agility SDK 1.620 headers; the `windows` crate's bindings stop at
+/// 30). Only ever a host layout: the title's 31 is [`LAYOUT_DISPLAYED`].
+const HOST_LAYOUT_COMPUTE_READ: u32 = 31;
+
+/// Whether the host device takes [`HOST_LAYOUT_COMPUTE_READ`] on a direct
+/// list ([`ask_compute_read`]).
+static COMPUTE_READ_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the host device once whether a direct list takes
+/// [`HOST_LAYOUT_COMPUTE_READ`] (`D3D12_FEATURE_BARRIER_LAYOUT`, 64:
+/// command list type, layout, supported; a runtime older than the layout
+/// refuses the question), and says which layout the title's 32 becomes.
+pub(crate) fn ask_compute_read(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE;
+    // `D3D12_FEATURE_DATA_BARRIER_LAYOUT`: list type (0, direct), layout, BOOL supported.
+    let mut data = [0i32, HOST_LAYOUT_COMPUTE_READ as i32, 0];
+    // SAFETY: writes `data` of the given size.
+    let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE(64), data.as_mut_ptr().cast(), size_of_val(&data) as u32) };
+    let taken = asked.is_ok() && data[2] != 0;
+    COMPUTE_READ_TAKEN.store(taken, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        asked = ?asked.as_ref().err(),
+        taken,
+        "barriers: the title's layout 32 (a direct queue read the compute queue may share) is host layout {}",
+        compute_read_layout(taken)
+    );
+}
+
+/// The host layout of the title's layout 32: PC's own of that meaning where
+/// the device takes it, else GENERIC_READ, which every queue may read.
+fn compute_read_layout(taken: bool) -> u32 {
+    if taken { HOST_LAYOUT_COMPUTE_READ } else { LAYOUT_GENERIC_READ }
+}
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
@@ -222,6 +264,12 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let compute_read = compute_read_layout(COMPUTE_READ_TAKEN.load(std::sync::atomic::Ordering::Relaxed));
+    side_with(layout, access, sync, depth_unordered, compute_read)
+}
+
+/// [`side`] with the host layout of the title's 32 given.
+fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, compute_read: u32) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -234,8 +282,12 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | LAYOUT_COMPUTE_READ => {
+            let layout = match layout {
+                LAYOUT_SHADER_RESOURCE => LAYOUT_GENERIC_READ,
+                LAYOUT_COMPUTE_READ => compute_read,
+                layout => layout,
+            };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -283,11 +335,12 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// Whether a texture in host layout `layout` may be used with `access`
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
-/// compatible with.
+/// compatible with. Host layout 31 is PC's direct queue read the compute
+/// queue may share (the title's 32, [`side`]), a read layout like 19.
 pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
-        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
-        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
+        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21 | HOST_LAYOUT_COMPUTE_READ),
+        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | HOST_LAYOUT_COMPUTE_READ),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
@@ -1235,6 +1288,9 @@ fn layout_holds(layout: u32) -> u32 {
         // The back buffer handed to the display: the common layout on the
         // host ([`side`]).
         31 => SHADER | 0x400 | 0x800,
+        // The direct queue's read the compute queue may share: as
+        // GENERIC_READ, which the host may have in its place ([`side`]).
+        32 => SHADER | 0x800,
         // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
         // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
         18 => SHADER | 0x400 | 0x800 | 0x8,
@@ -1655,6 +1711,31 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_read_layout_is_a_host_read_layout() {
+        // Taken by the device: PC's 31, a read layout, never the display's common one.
+        for (taken, host) in [(true, HOST_LAYOUT_COMPUTE_READ), (false, LAYOUT_GENERIC_READ)] {
+            let compute = compute_read_layout(taken);
+            assert_eq!(compute, host);
+            let (layout, access, sync) =
+                side_with(LAYOUT_COMPUTE_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false, compute);
+            assert_eq!(layout, host);
+            assert_eq!(access, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+            assert_eq!(sync, SYNC_ALL_SHADING | SYNC_COPY);
+            assert!(holds(layout, ACCESS_SHADER_RESOURCE) && holds(layout, ACCESS_COPY_SOURCE));
+            assert!(!holds(layout, ACCESS_COPY_DEST));
+            // No access: passed as it is.
+            assert_eq!(side_with(LAYOUT_COMPUTE_READ, ACCESS_NO_ACCESS, SYNC_NONE, false, compute), (host, ACCESS_NO_ACCESS, SYNC_NONE));
+        }
+        // The title's 31 stays the displayed back buffer.
+        assert_eq!(
+            side_with(LAYOUT_DISPLAYED, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false, HOST_LAYOUT_COMPUTE_READ).0,
+            LAYOUT_COMMON
+        );
+        assert_eq!(made_in(LAYOUT_COMPUTE_READ, false), LAYOUT_GENERIC_READ);
+        assert!(!written_layout(LAYOUT_COMPUTE_READ));
+    }
 
     #[test]
     fn copy_source_holds_only_compatible_layouts() {

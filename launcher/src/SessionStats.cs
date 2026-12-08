@@ -30,6 +30,8 @@ namespace LarpSlop
         public long? DroppedMax;                 // the most draws a frame dropped for a missing pipeline, in one fps line
         public double? DroppedPct;               // % of the fps lines that dropped any
         public long? CardMbPeak, SharedMbPeak;   // MB in use at the most: the card's own, the PC's shared with it
+        public long? CardBudgetMb;               // MB: the system's budget of the card's memory for the game, the least
+                                                 // larp's card-memory lines said (crates\larp-gpu\src\hostmem.rs short_line)
         public string Card;                      // the card the PC check found (larp's log does not name it)
 
         public Dictionary<string, object> ToJson()
@@ -47,6 +49,7 @@ namespace LarpSlop
             d["frames"] = Frames;
             d["cardMbPeak"] = CardMbPeak.HasValue ? (object)CardMbPeak.Value : null;
             d["sharedMbPeak"] = SharedMbPeak.HasValue ? (object)SharedMbPeak.Value : null;
+            d["cardBudgetMb"] = CardBudgetMb.HasValue ? (object)CardBudgetMb.Value : null;
             d["card"] = Card;
             return d;
         }
@@ -55,10 +58,12 @@ namespace LarpSlop
     // Why a session ended: an id of the causes' table (cpu, vcrt, os, gpu-removed, commit, version, files, driver,
     // title, self, panic, abort, error, oldgpu, nodevice, nomesh), the line that said so (redacted, at most 300
     // characters; null when the exit code alone said it), the code in that line (the card's removal reason, an
-    // exception's code) and the module a crash was in.
+    // exception's code), the module a crash was in, and where in the frame the card was when it stopped (larp's
+    // "card was in: ..." line after a removal with the card's crash data on, crates\larp-gpu\src\markers.rs; at
+    // most 200 characters).
     class SessionCause
     {
-        public string Id, Line, Reason, Module;
+        public string Id, Line, Reason, Module, Where;
 
         public Dictionary<string, object> ToJson()
         {
@@ -67,6 +72,7 @@ namespace LarpSlop
             d["line"] = Line;
             d["reason"] = Reason;
             d["module"] = Module;
+            d["where"] = Where;
             return d;
         }
     }
@@ -78,6 +84,7 @@ namespace LarpSlop
         public const int CapUnsaid = 30;         // the cap of a session whose log does not say one
         public const double ShortestPlay = 30;   // seconds of play under which there are no figures
         public const int LongestLine = 300;      // a cause's line is cut to this (after the redaction)
+        public const int LongestWhere = 200;     // a cause's "card was in" to this
         const int KeptLine = 2000;               // a candidate line is kept this long until then
 
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
@@ -93,6 +100,9 @@ namespace LarpSlop
                                                        @"95th percentile (\d+(?:\.\d+)?), 99th (\d+(?:\.\d+)?), longest (\d+(?:\.\d+)?)", RegexOptions.CultureInvariant);
         // the card's memory in use (host.rs, debug lines)
         static readonly Regex BudgetRx = new Regex(@"at the last look (\d+) MB of the card's and (\d+) MB of the PC's shared memory were in use", RegexOptions.CultureInvariant);
+        // larp's card-memory line (info, every 30 s: crates\larp-gpu\src\hostmem.rs short_line): the card's own memory in
+        // use, its budget, and the PC's memory shared with the card in use
+        static readonly Regex CardLineRx = new Regex(@"card memory, MB: in use (\d+) of a budget of (\d+)\b.*?the PC's memory shared with the card in use (\d+)", RegexOptions.CultureInvariant);
         static readonly Regex VideoMemoryRx = new Regex(@"the card's own: budget \d+ MB, in use (\d+) MB.*?the PC's shared with the card: budget \d+ MB, in use (\d+) MB", RegexOptions.CultureInvariant);
         // an import of the title's images nothing could bind, under its "bound" line (apps\larp\src\run.rs, on stdout)
         static readonly Regex MissingRx = new Regex(@"^\s+missing\s+([^!\s]+)!", RegexOptions.CultureInvariant);
@@ -101,6 +111,9 @@ namespace LarpSlop
         // a host GPU failure's removal reason (crates\larp-gpu\src\host.rs, fail)
         static readonly Regex RemovedRx = new Regex(@"device removed:[^;]*?\((0x[0-9A-Fa-f]{8})\)", RegexOptions.CultureInvariant);
         static readonly Regex AnyDxgiRx = new Regex(@"\((0x887[Aa][0-9A-Fa-f]{4})\)", RegexOptions.CultureInvariant);
+        // where the card was when it stopped: the events open on a queue's stopped list (crates\larp-gpu\src\markers.rs,
+        // card_was_in; the graphics queue's first), on a line of its own and in the failure's line, up to the next ';'
+        static readonly Regex WasInRx = new Regex(@"card was in: ([^;\r\n]+)", RegexOptions.CultureInvariant);
         // a Rust panic, as the standard hook prints it: thread '<name>' panicked at <file>:<line>:<column>:
         static readonly Regex PanicRx = new Regex(@"^thread '[^']*' panicked at ", RegexOptions.CultureInvariant);
         // the title's storage (apps\larp\src\run.rs, on stdout)
@@ -127,10 +140,11 @@ namespace LarpSlop
         long frames, counted;
         double longest = -1;
         readonly List<double> medians = new List<double>(), p99s = new List<double>();
-        long cardPeak = -1, sharedPeak = -1;
+        long cardPeak = -1, sharedPeak = -1, cardBudget = -1;
         // the causes, raw (cut to KeptLine; redacted when the cause is made)
         string fatalId, fatalLine, fatalReason, fatalModule;
         string panicLine, abortLine, errorLine, oldGpuLine, noDeviceLine, noMeshLine;
+        string wasIn;                                           // the first "card was in" (null: none said)
 
         // `who`: the player to take out of a cause's line (Redact.Who.Here(<the game's folder>)).
         public SessionStats(Redact.Who who) { this.who = who ?? Redact.Who.Here(null); }
@@ -191,6 +205,12 @@ namespace LarpSlop
             else if (s.IndexOf("times between presents over ", StringComparison.Ordinal) >= 0) { if (stamped) FrameTimes(s, at); }
             else if (s.IndexOf(" MB of the card's and ", StringComparison.Ordinal) > 0) Memory(BudgetRx.Match(s));
             else if (s.IndexOf("video memory as the system counts it", StringComparison.Ordinal) >= 0) Memory(VideoMemoryRx.Match(s));
+            else if (s.IndexOf("card memory, MB: in use ", StringComparison.Ordinal) >= 0) CardLine(CardLineRx.Match(s));
+            if (wasIn == null && s.IndexOf("card was in: ", StringComparison.Ordinal) >= 0)
+            {
+                Match w = WasInRx.Match(s);
+                if (w.Success) wasIn = Keep(w.Groups[1].Value.Trim());
+            }
             if (fatalId == null) Causes(s);
         }
 
@@ -244,6 +264,17 @@ namespace LarpSlop
         {
             int n;
             return m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.None, Inv, out n) && n >= 1 && n <= 1000 ? n : 0;
+        }
+
+        // larp's card-memory line: the use (as Memory), and the budget, the least said
+        void CardLine(Match m)
+        {
+            if (!m.Success) return;
+            long budget = long.Parse(m.Groups[2].Value, Inv);
+            if (cardBudget < 0 || budget < cardBudget) cardBudget = budget;
+            long cardMb = long.Parse(m.Groups[1].Value, Inv), sharedMb = long.Parse(m.Groups[3].Value, Inv);
+            if (cardMb > cardPeak) cardPeak = cardMb;
+            if (sharedMb > sharedPeak) sharedPeak = sharedMb;
         }
 
         void Memory(Match m)
@@ -372,6 +403,7 @@ namespace LarpSlop
             c.Line = line == null ? null : Clip(OneLine(Redact.Text(line, who)), LongestLine);
             c.Reason = reason;
             c.Module = module;
+            c.Where = wasIn == null ? null : Clip(OneLine(Redact.Text(wasIn, who)), LongestWhere);
             return c;
         }
 
@@ -409,6 +441,7 @@ namespace LarpSlop
                 if (droppedMax >= 0) { f.DroppedMax = droppedMax; f.DroppedPct = fpsLines > 0 ? Fix(100.0 * droppedLines / fpsLines, "0.#") : 0; }
                 if (cardPeak >= 0) f.CardMbPeak = cardPeak;
                 if (sharedPeak >= 0) f.SharedMbPeak = sharedPeak;
+                if (cardBudget >= 0) f.CardBudgetMb = cardBudget;
                 return f;
             }
         }
@@ -483,6 +516,31 @@ namespace LarpSlop
                 check("card", f.Card == null, f.Card);
             }
             check("closed: no cause", s.CauseOf(0, "closed") == null, null);
+            check("no card budget said", f != null && f.CardBudgetMb == null, f == null ? null : Convert.ToString(f.CardBudgetMb, Inv));
+
+            // larp's card-memory lines (info, every 30 s): the most in use, the least budget, the shared memory's most
+            SessionStats mem = new SessionStats(avery);
+            foreach (string line in MadeUpSession(13)) mem.Line(line);
+            mem.Line("2026-12-05T10:01:10.000000Z  INFO larp_gpu::hostmem: card memory, MB: in use 7400 of a budget of 7120; the PC's memory shared with the card in use 1200; " +
+                     "larp's pools on the card 5000: streamed textures 1500; free in larp's heaps there 700; named by no pool 1700 (the driver's); pipelines made 10 and loaded 4000");
+            mem.Line("\x1B[2m2026-12-05T10:01:40.000000Z\x1B[0m \x1B[32m INFO\x1B[0m larp_gpu::hostmem: card memory, MB: in use 8836 of a budget of 7096, over it by 1740: the system moves " +
+                     "that to the PC's memory, which the card reads slowly; the PC's memory shared with the card in use 5300; larp's pools on the card 6100: geometry pieces 836");
+            mem.Line("2026-12-05T10:01:45.000000Z  INFO larp_gpu::hostmem: card memory, MB: the system reports no figures; larp's pools on the card 10: ; free in larp's heaps there 0");
+            SessionFigures mf = mem.Figures();
+            check("card memory lines", mf != null && mf.CardMbPeak == 15973 && mf.CardBudgetMb == 7096 && mf.SharedMbPeak == 5300,
+                  mf == null ? "none" : mf.CardMbPeak + " " + mf.CardBudgetMb + " " + mf.SharedMbPeak);
+            SessionStats memOnly = new SessionStats(avery);
+            foreach (string line in MadeUpSession(13)) if (line.IndexOf("MB of the card's and ", StringComparison.Ordinal) < 0 && line.IndexOf("video memory as", StringComparison.Ordinal) < 0) memOnly.Line(line);
+            memOnly.Line("2026-12-05T10:01:40.000000Z  INFO larp_gpu::hostmem: card memory, MB: in use 8836 of a budget of 7096, over it by 1740: x; the PC's memory shared with the card in use 5300; y");
+            SessionFigures mo = memOnly.Figures();
+            check("card memory from the info line alone", mo != null && mo.CardMbPeak == 8836 && mo.CardBudgetMb == 7096 && mo.SharedMbPeak == 5300,
+                  mo == null ? "none" : mo.CardMbPeak + " " + mo.CardBudgetMb + " " + mo.SharedMbPeak);
+            if (mo != null)
+            {
+                Sessions.End me = Sessions.ReadEnd(Sessions.Footer(600, "0x887A0005", "crashed", mo, null));
+                check("end line card budget", me != null && me.Figures != null && me.Figures.CardBudgetMb == 7096 && SameJson(me.Figures.ToJson(), mo.ToJson()),
+                      me == null || me.Figures == null ? "none" : Json.Write(me.Figures.ToJson()));
+            }
 
             // the frame-rate cap: a session at 60 (each fps line twice the 30 one's: 7 of 13 at 59.5 or more = 53.8 %);
             // larp's settings line over the launcher's switch; neither said: 30
@@ -604,9 +662,29 @@ namespace LarpSlop
             longOne.Line(commitLine + new string('x', 600));
             SessionCause lc = longOne.CauseOf(unchecked((int)0xC0000005), "crashed");
             check("cause line cut", lc != null && lc.Line.Length == LongestLine, lc == null ? null : lc.Line.Length.ToString(Inv));
+            // where the card was (markers on): the graphics queue's line, the first; not in a session without it
+            const string wasGraphics = "phase 12: the world > layer: upscaler (FSR) (graphics queue, command 41 of 90: DrawIndexedInstanced, last done Barrier)";
+            const string wasCompute = "phase 12: the world (compute queue, command 3 of 7: Dispatch, last done Dispatch)";
+            SessionStats where = new SessionStats(avery);
+            where.Line("2026-12-05T10:00:00.1Z ERROR larp_gpu::host: device removal: card was in: " + wasGraphics);
+            where.Line("\x1B[31m2026-12-05T10:00:00.1Z ERROR larp_gpu::host: device removal: card was in: " + wasCompute + "\x1B[0m");
+            where.Line(gpuFailure + "; page fault at 0x1234; card was in: " + wasGraphics + "; card was in: " + wasCompute + "; breadcrumbs (done/count, list) []");
+            SessionCause wc = where.CauseOf(unchecked((int)0x887A0005), "crashed");
+            check("card was in", wc != null && wc.Id == "gpu-removed" && wc.Where == wasGraphics, wc == null ? null : wc.Where);
+            SessionStats inLine = new SessionStats(avery);
+            inLine.Line(gpuFailure + "; card was in: " + wasCompute + "; breadcrumbs (done/count, list) []");
+            SessionCause ic = inLine.CauseOf(unchecked((int)0x887A0005), "crashed");
+            check("card was in, from the failure's line", ic != null && ic.Where == wasCompute, ic == null ? null : ic.Where);
+            check("card was in, not said", gc != null && gc.Where == null, gc == null ? null : gc.Where);
+            SessionStats longWhere = new SessionStats(avery);
+            longWhere.Line("device removal: card was in: " + new string('y', 600));
+            longWhere.Line(gpuFailure);
+            SessionCause lw = longWhere.CauseOf(unchecked((int)0x887A0005), "crashed");
+            check("card was in, cut", lw != null && lw.Where != null && lw.Where.Length == LongestWhere, lw == null || lw.Where == null ? null : lw.Where.Length.ToString(Inv));
 
             // (4) the end line: written, read back; one without figures; one without the figures' tail
-            SessionCause cause = new SessionCause { Id = "gpu-removed", Reason = "0x887A0006", Line = "larp: host GPU failure: a command allocator did not reset; device removed: hung. (0x887A0006); a; b" };
+            SessionCause cause = new SessionCause { Id = "gpu-removed", Reason = "0x887A0006", Line = "larp: host GPU failure: a command allocator did not reset; device removed: hung. (0x887A0006); a; b",
+                                                    Where = "phase 12: the world > layer: upscaler (FSR) (graphics queue, command 41 of 90: DrawIndexedInstanced, last done Barrier)" };
             if (f != null) f.Card = "Test Card X1";
             string end = Sessions.Footer(1800, "0x887A0005", "crashed", f, cause);
             Sessions.End e = Sessions.ReadEnd(end);

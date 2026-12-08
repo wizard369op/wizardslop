@@ -992,7 +992,9 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
+                crate::markers::layer(&own.list, crate::markers::FRAME_GENERATION);
                 record(&own.list);
+                crate::markers::layer_close(&own.list);
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()

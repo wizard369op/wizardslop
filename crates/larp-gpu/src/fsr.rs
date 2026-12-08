@@ -138,6 +138,9 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// The card memory the runtime holds for the context, by its own count
+    /// at the making (`crate::hostmem` `Pool::Upscaler` while it lives).
+    bytes: u64,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -155,7 +158,28 @@ impl Drop for Runtime {
             tracing::warn!(result, "FSR: a context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
+        crate::hostmem::runtime_held(crate::hostmem::Pool::Upscaler, self.bytes, false);
     }
+}
+
+/// The card memory the runtime holds for `context`, by its own count
+/// (`ffxQueryDescUpscaleGetGPUMemoryUsage`); 0 if it does not say.
+fn held_bytes(api: &ffx::Api, context: &mut ffx::Context) -> u64 {
+    #[repr(C)]
+    struct Usage {
+        total: u64,
+        aliasable: u64,
+    }
+    #[repr(C)]
+    struct Query {
+        header: Header,
+        usage: *mut Usage,
+    }
+    let mut usage = Usage { total: 0, aliasable: 0 };
+    let mut query = Query { header: Header::new(ffx::QUERY_UPSCALE_GPU_MEMORY), usage: &mut usage };
+    // SAFETY: a context the runtime made; it writes the usage.
+    let result = unsafe { (api.query)(context, (&raw mut query.header).cast()) };
+    if result == ffx::OK { usage.total } else { 0 }
 }
 
 /// The FSR side of a context the title made: the runtime's, if it made one.
@@ -270,7 +294,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    let bytes = held_bytes(api, &mut context);
+    crate::hostmem::runtime_held(crate::hostmem::Pool::Upscaler, bytes, true);
+    tracing::info!(card_memory_mb = bytes >> 20, "FSR: the runtime holds this for the upscaler context");
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context), bytes })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and

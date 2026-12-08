@@ -1,0 +1,11 @@
+[package]
+name = "audio-clicks"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone (std only) so it builds without the workspace.
+[workspace]
+
+[profile.release]
+debug = false

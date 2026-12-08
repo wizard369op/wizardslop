@@ -486,6 +486,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let _hitch = crate::hitch::Timed::new(crate::hitch::K::PipelineWaits, crate::hitch::K::PipelineWaitUs);
         start(p, REQUESTED);
         // One let go ([`watch_makings`]) is waited for no more: its draw or
         // dispatch is dropped while it is not made.
@@ -665,6 +666,13 @@ struct Episode {
 }
 
 static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
+
+/// The hitch line's ([`crate::hitch`]): pipelines made or loaded so far,
+/// those made on title threads, and draws dropped while their pipeline was
+/// made ([`skips`]).
+pub(crate) fn hitch_counts() -> [u64; 3] {
+    [made_so_far(), MADE_HERE.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)]
+}
 
 /// Library loads and compiles so far.
 fn made_so_far() -> u64 {

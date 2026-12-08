@@ -34,11 +34,13 @@ namespace LarpSlop
         // the log: the figures
         //   "; play <s>; fps <n>; cap <fps>; at-cap <%>; median <ms>; p99 <ms>; longest <ms>; dropped <n>;
         //    dropped-pct <%>; frames <n>; card-mb <MB>; shared-mb <MB>; card <name>"     (a figure not known is left out)
-        // or "; stats none" (under 30 s of play), then "; cause <id>[; reason <code>][; module <dll>][; line <line>]"
-        // or "; cause none". The line comes last and runs to the end of the line.
+        // or "; stats none" (under 30 s of play), then "; cause <id>[; reason <code>][; module <dll>][; where <place>]
+        // [; line <line>]" or "; cause none" (where: what the card was in when it stopped, the text after larp's "card was
+        // in: "). The line comes last and runs to the end of the line.
         //   # LARPSLOP: ended 2026-12-05T10:30:00.0000000Z after 1800 s, code 0x887A0005, crashed; play 1760;
         //   fps 29.07; cap 30; at-cap 69.8; median 34; p99 49.5; longest 120.4; dropped 372; dropped-pct 12.5;
         //   frames 51153; card <name>; cause gpu-removed; reason 0x887A0006; line larp: host GPU failure: ...
+        // (card-budget-mb <MB>, after shared-mb: the least budget of the card's memory larp's lines said)
         // (one line in the log). The launchers before the frame-rate cap was a setting wrote "at30 <%>" in place of
         // "cap <fps>; at-cap <%>": read as the 30 fps cap.
         public static string Footer(double seconds, string code, string how, SessionFigures figures, SessionCause cause)
@@ -64,6 +66,7 @@ namespace LarpSlop
                 s.Append("; frames ").Append(f.Frames.ToString(Inv));
                 if (f.CardMbPeak.HasValue) s.Append("; card-mb ").Append(f.CardMbPeak.Value.ToString(Inv));
                 if (f.SharedMbPeak.HasValue) s.Append("; shared-mb ").Append(f.SharedMbPeak.Value.ToString(Inv));
+                if (f.CardBudgetMb.HasValue) s.Append("; card-budget-mb ").Append(f.CardBudgetMb.Value.ToString(Inv));
                 if (!string.IsNullOrEmpty(f.Card)) s.Append("; card ").Append(Field(f.Card));
             }
             if (c == null) s.Append("; cause none");
@@ -72,6 +75,7 @@ namespace LarpSlop
                 s.Append("; cause ").Append(Field(c.Id));
                 if (c.Reason != null) s.Append("; reason ").Append(Field(c.Reason));
                 if (c.Module != null) s.Append("; module ").Append(Field(c.Module));
+                if (c.Where != null) s.Append("; where ").Append(Field(c.Where));
                 if (c.Line != null) s.Append("; line ").Append(OneLine(c.Line));
             }
             return s.ToString();
@@ -132,6 +136,7 @@ namespace LarpSlop
                 c.Id = cause;
                 c.Reason = Text(v, "reason");
                 c.Module = Text(v, "module");
+                c.Where = Text(v, "where");
                 c.Line = at >= 0 ? tail.Substring(at + 7) : null;
             }
             if (v.ContainsKey("play"))
@@ -150,6 +155,7 @@ namespace LarpSlop
                 f.Frames = Whole(v, "frames") ?? 0;
                 f.CardMbPeak = Whole(v, "card-mb");
                 f.SharedMbPeak = Whole(v, "shared-mb");
+                f.CardBudgetMb = Whole(v, "card-budget-mb");
                 f.Card = Text(v, "card");
             }
             return true;
@@ -645,6 +651,7 @@ namespace LarpSlop
                     if (c.Module != null && c.Id != "title") b.Append(", in ").Append(c.Module);
                 }
                 b.Append('\n');
+                if (c != null && c.Where != null) b.Append("- Card was in: ").Append(c.Where).Append('\n');
                 SessionFigures f = end.Figures;
                 if (f != null)
                 {
@@ -653,7 +660,15 @@ namespace LarpSlop
                     if (f.Median.HasValue) b.Append(", frame times median ").Append(f.Median.Value.ToString("0.#", Inv)).Append(" ms");
                     if (f.P99.HasValue) b.Append(", p99 ").Append(f.P99.Value.ToString("0.#", Inv)).Append(" ms");
                     if (f.Longest.HasValue) b.Append(", longest ").Append(f.Longest.Value.ToString("0", Inv)).Append(" ms");
-                    if (f.CardMbPeak.HasValue) b.Append(", card memory up to ").Append(f.CardMbPeak.Value.ToString(Inv)).Append(" MB");
+                    if (f.CardMbPeak.HasValue)
+                    {
+                        b.Append(", card memory up to ").Append(f.CardMbPeak.Value.ToString(Inv)).Append(" MB");
+                        if (f.CardBudgetMb.HasValue)
+                        {
+                            b.Append(" of a ").Append(f.CardBudgetMb.Value.ToString(Inv)).Append(" MB budget");
+                            if (f.CardMbPeak.Value > f.CardBudgetMb.Value) b.Append(" (over it by ").Append((f.CardMbPeak.Value - f.CardBudgetMb.Value).ToString(Inv)).Append(" MB)");
+                        }
+                    }
                     b.Append('\n');
                 }
             }
@@ -792,7 +807,8 @@ namespace LarpSlop
                 l.Append("2026-12-07T21:16:59.5Z  WARN larp_gpu::host: card memory over budget, C:\\Users\\avery\\AppData\\Local\\Temp\\x.txt\n");
                 l.Append("larp: host GPU failure: device removed 0x887A0006 on DESKTOP-K7Q2\n");
                 l.Append("# LARPSLOP: ended 2026-12-07T21:17:00.0000000Z after 780 s, code 0x887A0006, crashed; play 700; fps 29.5; cap 30; at-cap 71.2; " +
-                         "median 33.3; p99 49.5; longest 120.4; frames 21000; cause gpu-removed; reason 0x887A0006; line larp: host GPU failure\n");
+                         "median 33.3; p99 49.5; longest 120.4; frames 21000; card-mb 8836; shared-mb 5300; card-budget-mb 7096; cause gpu-removed; reason 0x887A0006; " +
+                         "where phase 12: the world > layer: the present's copy (graphics queue, command 5 of 9: CopyTextureRegion, last done Barrier); line larp: host GPU failure\n");
                 File.WriteAllText(log, l.ToString(), new UTF8Encoding(false));
                 File.WriteAllText(ini, "[picture]\ntexture_detail = 1 level down\nupscaler = default\n[keys]\nkey_jump = X\nkey_crouch = default\n", new UTF8Encoding(false));
                 Redact.Who who = new Redact.Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"D:\Games\Copy One" };
@@ -801,7 +817,9 @@ namespace LarpSlop
                 check("fits one chat message", s.Length <= SummaryMost, s.Length.ToString(Inv));
                 check("the head", s.StartsWith("**LARPSLOP " + Build.Version + "**, game 1.0.2.0, as Series X\n", StringComparison.Ordinal), s.Substring(0, Math.Min(80, s.Length)));
                 check("the end and its cause", s.Contains("- Session: 7 Dec 21:04, 13 min, crashed (code 0x887A0006): graphics card stopped, 0x887A0006\n"), s);
-                check("the figures", s.Contains("- Figures: 29.5 fps average, 71 % at the 30 fps cap, frame times median 33.3 ms, p99 49.5 ms, longest 120 ms\n"), s);
+                check("where the card was", s.Contains("- Card was in: phase 12: the world > layer: the present's copy (graphics queue, command 5 of 9: CopyTextureRegion, last done Barrier)\n"), s);
+                check("the figures", s.Contains("- Figures: 29.5 fps average, 71 % at the 30 fps cap, frame times median 33.3 ms, p99 49.5 ms, longest 120 ms, " +
+                                                "card memory up to 8836 MB of a 7096 MB budget (over it by 1740 MB)\n"), s);
                 check("the PC, not the versions again", s.Contains("- Card: AMD Radeon RX 6600, 8 GB\n") && !s.Contains("- Launcher:") && !s.Contains("- Game:"), s);
                 check("crash data and the switches, not the launcher's own", s.Contains("- Crash data (DRED): on\n") &&
                       s.Contains("- Switches: LARP_D3D12_DRED=1 LARP_FRAME_RATE=30\n"), s);

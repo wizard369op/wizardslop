@@ -225,6 +225,9 @@ mod sampler {
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],
             Pool::AliasPool => [226, 232, 120],
+            Pool::Descriptors => [120, 176, 232],
+            Pool::SwapChain => [232, 232, 232],
+            Pool::Upscaler => [255, 180, 140],
         }
     }
 

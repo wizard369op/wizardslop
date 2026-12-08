@@ -24,6 +24,12 @@ static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
 /// the function this is called in (which is `#[track_caller]`).
 #[track_caller]
 pub(crate) fn at(what: &'static str, bytes: u64) {
+    if what.ends_with("buffer") {
+        crate::hitch::add(crate::hitch::K::Buffers, 1);
+        crate::hitch::add(crate::hitch::K::BufferBytes, bytes);
+    } else if !what.contains("list") {
+        crate::hitch::add(crate::hitch::K::OtherObjects, 1);
+    }
     let site = (what, Location::caller());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();

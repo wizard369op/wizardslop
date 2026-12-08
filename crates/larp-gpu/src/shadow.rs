@@ -737,20 +737,35 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// The most bytes of snapshot buffers [`POOL`] keeps (past its largest one).
+const SNAPSHOTS_KEPT: usize = 512 << 20;
+
+/// Returns a snapshot buffer to the pool ([`keep_snapshot`]); the buffers
+/// it lets go are freed after [`POOL`]'s lock is let go, not under it.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        keep_snapshot(&mut pool, v, SNAPSHOTS_KEPT)
+    };
+    drop(gone);
+}
+
+/// Adds `v` to `pool`: at most 8 kept, the largest, and of those the
+/// largest one and the next ones up to `kept` bytes in all. The ones let
+/// go, for the caller to drop.
+fn keep_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, kept: usize) -> Vec<Vec<u8>> {
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    let mut total = 0usize;
+    let cut = pool
+        .iter()
+        .enumerate()
+        .position(|(i, v)| {
+            total = total.saturating_add(v.capacity());
+            i >= 8 || (i > 0 && total > kept)
+        })
+        .unwrap_or(pool.len());
+    pool.split_off(cut)
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -4916,6 +4931,33 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool keeps what it kept before (at most 8 buffers, the largest,
+    /// the largest one whatever its size and the next ones while the total
+    /// stays within the cap), and hands the rest back for the caller to
+    /// drop outside the lock.
+    #[test]
+    fn the_snapshot_pool_keeps_the_largest_within_its_cap_and_hands_back_the_rest() {
+        let caps = |pool: &[Vec<u8>]| pool.iter().map(Vec::capacity).collect::<Vec<_>>();
+        let mut pool = Vec::new();
+        assert!(keep_snapshot(&mut pool, Vec::with_capacity(500), 100).is_empty(), "the largest stays whatever its size");
+        let gone = keep_snapshot(&mut pool, Vec::with_capacity(60), 100);
+        assert_eq!(caps(&pool), [500]);
+        assert_eq!(caps(&gone), [60]);
+        let mut pool = Vec::new();
+        for n in [40, 30, 20] {
+            assert!(keep_snapshot(&mut pool, Vec::with_capacity(n), 100).is_empty());
+        }
+        let gone = keep_snapshot(&mut pool, Vec::with_capacity(50), 100);
+        assert_eq!(caps(&pool), [50, 40]);
+        assert_eq!(caps(&gone), [30, 20]);
+        let mut pool = Vec::new();
+        for n in 1..=9 {
+            let gone = keep_snapshot(&mut pool, Vec::with_capacity(n), 1000);
+            assert_eq!(caps(&gone), if n == 9 { vec![1] } else { vec![] });
+        }
+        assert_eq!(caps(&pool), [9, 8, 7, 6, 5, 4, 3, 2]);
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

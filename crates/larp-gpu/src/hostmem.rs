@@ -97,10 +97,19 @@ pub(crate) enum Pool {
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
     AliasPool,
+    /// The shader-visible descriptor heaps (views and samplers the
+    /// shaders read): their descriptors times the device's step for the
+    /// kind ([`descriptor_heap`]).
+    Descriptors,
+    /// The swap chain's buffers ([`swap_chain`]).
+    SwapChain,
+    /// What the FSR runtime holds for the title's upscaler contexts, by the
+    /// runtime's own count (`crate::fsr`; [`runtime_held`]).
+    Upscaler,
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 16] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -114,6 +123,9 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::ReadBack,
     Pool::Diagnostics,
     Pool::AliasPool,
+    Pool::Descriptors,
+    Pool::SwapChain,
+    Pool::Upscaler,
 ];
 const N: usize = POOLS.len();
 
@@ -134,6 +146,9 @@ impl Pool {
             Pool::ReadBack => "read-backs",
             Pool::Diagnostics => "diagnostics",
             Pool::AliasPool => "alias pool, shared",
+            Pool::Descriptors => "descriptor heaps",
+            Pool::SwapChain => "swap chain",
+            Pool::Upscaler => "upscaler (FSR)",
         }
     }
 }
@@ -220,6 +235,52 @@ pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     sub(pool as usize, place as usize, bytes);
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// A descriptor heap of the host's: counted in [`Pool::Descriptors`] until
+/// the host destroys it, if shaders read it (a heap the CPU alone reads is
+/// in the PC's memory, the driver's).
+pub(crate) fn descriptor_heap(heap: &ID3D12DescriptorHeap) {
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: plain queries of a live heap and our device.
+    let (desc, step) = unsafe {
+        let desc = heap.GetDesc();
+        (desc, host.device.GetDescriptorHandleIncrementSize(desc.Type))
+    };
+    if desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 == 0 {
+        return;
+    }
+    if let Ok(object) = heap.cast::<ID3D12Object>() {
+        tag(&object, Pool::Descriptors, Place::Card, u64::from(desc.NumDescriptors) * u64::from(step));
+    }
+}
+
+/// The `count` buffers of a swap chain just made or made again: each
+/// counted in [`Pool::SwapChain`] until it is released.
+pub(crate) fn swap_chain(chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, count: u32) {
+    let Some(host) = crate::host::host() else { return };
+    for i in 0..count {
+        // SAFETY: plain queries of a live swap chain, its buffers and our
+        // device.
+        unsafe {
+            let Ok(buffer) = chain.GetBuffer::<ID3D12Resource>(i) else { continue };
+            let bytes = host.device.GetResourceAllocationInfo(0, &[buffer.GetDesc()]).SizeInBytes;
+            if let Ok(object) = buffer.cast::<ID3D12Object>() {
+                tag(&object, Pool::SwapChain, Place::Card, bytes);
+            }
+        }
+    }
+}
+
+/// Card memory a runtime of others' holds for one of its contexts, by its
+/// own count (FSR's upscaler, frame generation): `bytes` counted in `pool`
+/// while `held`, taken out again with `held` false.
+pub(crate) fn runtime_held(pool: Pool, bytes: u64, held: bool) {
+    if held {
+        add(pool, Place::Card, bytes);
+    } else {
+        sub(pool as usize, Place::Card as usize, bytes);
+    }
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
@@ -379,19 +440,86 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
+    let ms = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    if !passed && ms < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
-    WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    WRITTEN.store(ms, Ordering::Relaxed);
+    let a = now();
+    tracing::info!("{}", short_line(groups, &a, crate::cardmem::figures().map(|f| f.budget), crate::pipeline::host_counts()));
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        line(groups, passed);
+    }
 }
+
+/// The account in one short line, at the info level, for every log (a
+/// player's too: the launcher's crash summary reads its use and budget):
+/// the system's count of the card's own memory in use and its budget
+/// (`groups`, as [`Host::video_memory_groups`] gives them), and the layer's
+/// budget where the launch set a lower one (`ours`); the PC's memory
+/// shared with the card in use; the layer's pools on the card of
+/// [`SHORT_LEAST`] or more, largest first, and the rest together; the free
+/// space of the layer's heaps; what no pool names; and the host pipelines
+/// made and loaded (each holds the driver's code on the card, in no pool).
+///
+/// [`Host::video_memory_groups`]: crate::host::Host::video_memory_groups
+fn short_line(groups: Option<[[u64; 4]; 2]>, a: &Account, ours: Option<u64>, pipelines: [u64; 4]) -> String {
+    let mb = |b: u64| b >> 20;
+    let card = a.total(Place::Card);
+    let mut pools = Vec::new();
+    let mut rest = 0;
+    for (p, b) in a.largest(Place::Card) {
+        if b >= SHORT_LEAST {
+            pools.push(format!("{} {}", p.name(), mb(b)));
+        } else {
+            rest += b;
+        }
+    }
+    if rest > 0 {
+        pools.push(format!("the smaller ones {}", mb(rest)));
+    }
+    let pools = pools.join(", ");
+    let (head, unnamed) = match groups {
+        Some([own, shared]) => {
+            let budget = match ours {
+                Some(b) if b < own[0] => format!(" (larp keeps to {}: --card-budget)", mb(b)),
+                _ => String::new(),
+            };
+            let over = if own[1] > own[0] {
+                format!(", over it by {}: the system moves that to the PC's memory, which the card reads slowly", mb(own[1] - own[0]))
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "in use {} of a budget of {}{budget}{over}; the PC's memory shared with the card in use {}",
+                    mb(own[1]),
+                    mb(own[0]),
+                    mb(shared[1])
+                ),
+                format!("{}", mb(own[1].saturating_sub(card))),
+            )
+        }
+        None => ("the system reports no figures".to_owned(), "unknown".to_owned()),
+    };
+    format!(
+        "card memory, MB: {head}; larp's pools on the card {}: {pools}; free in larp's heaps there {}; named by no pool \
+         {unnamed} (the driver's and the runtime's own, pipelines, command lists); pipelines made {} and loaded {}",
+        mb(card - a.free[Place::Card as usize]),
+        mb(a.free[Place::Card as usize]),
+        pipelines[0],
+        pipelines[1]
+    )
+}
+
+/// A pool with less than this on the card is with the smaller ones in
+/// [`short_line`].
+const SHORT_LEAST: u64 = 32 << 20;
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
