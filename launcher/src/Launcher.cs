@@ -502,6 +502,7 @@ namespace LarpSlop
             set["dred"] = store.Flag("dred", false);
             set["noTearing"] = store.Flag("no_tearing", false);
             set["borderless"] = store.Flag("borderless", true);
+            set["skipWhileCompiling"] = store.Flag("skip_while_compiling", true);
             set["minimizeOnPlay"] = store.Flag("minimize_on_play", true);
             set["audioLock"] = store.Flag("audio_lock", false);
             set["dspConvolveOff"] = store.Flag("dsp_convolve_off", false);
@@ -724,6 +725,7 @@ namespace LarpSlop
                 case "dred": store.Set("dred", value is bool && (bool)value); break;
                 case "noTearing": store.Set("no_tearing", value is bool && (bool)value); break;
                 case "borderless": store.Set("borderless", value is bool && (bool)value); break;
+                case "skipWhileCompiling": store.Set("skip_while_compiling", value is bool && (bool)value); break;
                 case "minimizeOnPlay": store.Set("minimize_on_play", value is bool && (bool)value); break;
                 // Settings, Advanced, Troubleshooting (Switches.ForRun)
                 case "audioLock": store.Set("audio_lock", value is bool && (bool)value); break;

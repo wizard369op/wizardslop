@@ -525,6 +525,11 @@ namespace LarpSlop
         //                  the settings file sets taa itself (crates\larp-hle\src\settings.rs, effective_block_value)
         // A line for one of them in the Extra switches wins, as for every switch.
         public const string Borderless = "LARP_BORDERLESS";
+        // Settings, Caches, Keep playing while compiling (on unless turned off, 0.4.1): in play, a draw whose graphics
+        // pipeline is still being made is left out for at most this long instead of the frame waiting for it
+        // (crates\larp-gpu\src\pipeline\make.rs, skips); never for compute, at the menu, or with more than 32 being made
+        public const string PipelineSkip = "LARP_PIPELINE_SKIP_MS";
+        public const string PipelineSkipMs = "1500";
 
         public static readonly string[][] Toggles = {
             new string[] { "skip_intro", "LARP_SKIP_INTRO" },
@@ -617,6 +622,7 @@ namespace LarpSlop
             // Settings, Display, Borderless full screen (on unless turned off): the game's window starts borderless over
             // its monitor (crates\larp-gpu\src\host.rs); Alt+Enter still switches it
             if (store.Flag("borderless", true)) e[Borderless] = "1";
+            if (store.Flag("skip_while_compiling", true)) e[PipelineSkip] = PipelineSkipMs;
             if (dred || store.Flag("dred", false)) e[Dred] = "1";
             string ds = Dstorage(store);
             if (ds != DstorageDefault) e[DstorageGb] = ds;
@@ -779,6 +785,11 @@ namespace LarpSlop
             s.Set("borderless", false);
             check("borderless: off", !ForRun(s, knows, null, null, null).ContainsKey(Borderless), null);
             s.Set("borderless", null);
+            // Keep playing while compiling: on unless turned off, and larp reads it (catalog.rs)
+            check("keep playing while compiling: on by default", Get(ForRun(s, knows, null, null, null), PipelineSkip) == PipelineSkipMs && Catalog.Find(PipelineSkip) != null, null);
+            s.Set("skip_while_compiling", false);
+            check("keep playing while compiling: off", !ForRun(s, knows, null, null, null).ContainsKey(PipelineSkip), null);
+            s.Set("skip_while_compiling", null);
             // the Extra switches' notes (Catalog)
             note = Note("$env:LARP_HDR = '1'");
             check("note: PowerShell's form", note == "Not passed on: $env:LARP_HDR = '1': PowerShell’s form; write LARP_HDR=1 here.", note);

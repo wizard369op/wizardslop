@@ -83,6 +83,13 @@ of the game.
   the game covers the whole screen without a frame as it starts
   (`LARP_BORDERLESS=1`). Off, it opens in a window. Alt+Enter still switches
   between the two.
+- Settings, Caches, Keep playing while compiling (from 0.4.1, on from the
+  start). When something new comes into view and its pipeline isn't
+  compiled yet, the game keeps going and leaves that thing out for 1.5 s at
+  most (`LARP_PIPELINE_SKIP_MS=1500`). Before, the whole game froze until the
+  pipeline was ready. This never applies at the menu, to compute pipelines,
+  or while more than 32 pipelines are being made. Off, the game waits as
+  before.
 - From 0.4 the launcher also has:
   - Settings, Display: the game's picture settings (upscaler and its mode and
     sharpening, frame generation, texture detail, motion blur, brightness),

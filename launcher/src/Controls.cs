@@ -938,7 +938,7 @@ namespace LarpSlop
             List<string> odd = new List<string>();
             foreach (string k in run.Keys)
                 if (Array.IndexOf(new string[] { "LARP_LOG", "LARP_PIPELINE_PROGRESS", "LARP_DATA_DIR", "LARP_PLAIN_SAVES", "LARP_FRAME_RATE", "LARP_CACHE_DIR",
-                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION", "LARP_BORDERLESS" }, k.ToUpperInvariant()) < 0 ||
+                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION", "LARP_BORDERLESS", "LARP_PIPELINE_SKIP_MS" }, k.ToUpperInvariant()) < 0 ||
                     Regex.IsMatch(k, "MOUSE|KEY|LAYOUT|STEER|SENS|INVERT|CONTROL", RegexOptions.IgnoreCase)) odd.Add(k);
             check("no control in the run's environment", odd.Count == 0, string.Join(", ", odd.ToArray()));
 

@@ -1543,6 +1543,11 @@
         (over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_PIPELINE_WORKERS=' + esc(over) + ': the game uses that instead.</span></p>' : '') +
         '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-cmp" data-set="compileThreads">' + radio('memory', 'Less memory') +
         radio('auto', 'Automatic') + radio('max', 'Maximum') + '</div></div></div>';
+      // (LARP_PIPELINE_SKIP_MS=1500, on unless turned off: in play, a draw whose pipeline is still being made is left out
+      // for at most 1.5 s instead of the frame waiting for it; never at the menu or while many are being made)
+      h += srow('Keep playing while compiling', small('When something new comes into view and its pipeline isn’t compiled yet, the game keeps going ' +
+        'and leaves it out for a moment (1.5 s at most) instead of freezing until it’s ready. Off: the game stops until it’s compiled.'),
+        togHTML(set.skipWhileCompiling !== false, 'Keep playing while compiling', 'data-act="tog" data-set="skipWhileCompiling"', 'skipWhileCompiling'));
       // (LARP_DSTORAGE_CACHE_GB: the stream cache takes no more once it holds this much; 256 GB, larp's own, is no switch)
       const dsg = set.dstorageGb || '256', dsOver = set.dstorageGbExtra || '';
       const dsr = (v) => '<button type="button" role="radio" data-value="' + v + '" data-key="dstorageGb-' + v + '" aria-checked="' + (dsg === v) +
