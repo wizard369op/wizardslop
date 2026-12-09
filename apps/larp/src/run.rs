@@ -394,14 +394,22 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
-    // Each upscaler readied by itself: one missing leaves the other.
+    // Each upscaler readied by itself: one missing leaves the other. XeSS
+    // is loaded only once it is asked for (dlss.rs, ready), so a run that
+    // never picks it never touches Intel's runtime; here only where neither
+    // DLSS nor FSR is there, as the hooks need one to answer.
     let mut ready = false;
-    for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
-        (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
-        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
-    ] {
-        match prepared {
+    let tried: [(u32, &str, fn() -> Result<String, String>); 3] = [
+        (dlss::DLSS, "DLSS", dlss::prepare),
+        (dlss::FSR, "FSR", larp_hle::fsr::prepare),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare),
+    ];
+    for (upscaler, name, prepare) in tried {
+        if upscaler == dlss::XESS && ready {
+            println!("dlss           {name}: loaded when it is picked");
+            continue;
+        }
+        match prepare() {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
                 ready = true;

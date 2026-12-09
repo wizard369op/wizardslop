@@ -111,6 +111,8 @@ fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(),
+        // (loaded here the first time it is asked for: never at the start
+        // unless the start asks for it, run.rs)
         XESS => crate::xess::ready(),
         _ => true,
     }
@@ -200,7 +202,10 @@ pub fn status() -> String {
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
-        let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
+        let why = match asked {
+            XESS => crate::xess::prepare().err().unwrap_or_default(),
+            _ => MISSING[asked as usize - 1].get().map_or("not readied", String::as_str).to_owned(),
+        };
         said.push(format!("{} not there: {why}.", name(asked)));
     }
     match TAKEN.load(Relaxed) {
@@ -1848,7 +1853,7 @@ mod tests {
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::ready() {
+    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::loaded() {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;

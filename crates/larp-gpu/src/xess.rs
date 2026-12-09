@@ -205,12 +205,24 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// XeSS is not used. Calling again returns the first answer.
 pub fn prepare() -> Result<String, String> {
     static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+    // (asked before the host device is made: not answered for good, as
+    // the next ask may come once it is)
+    if ANSWER.get().is_none() && crate::host::host().is_none() {
+        return Err("no host D3D12 device yet".to_owned());
+    }
     ANSWER.get_or_init(load).clone()
 }
 
 /// XeSS can answer: [`prepare`] found the runtime and the card takes it.
+/// The first call loads it (larp loads XeSS only once it is asked for, so
+/// a run that never picks it never touches Intel's runtime).
 pub fn ready() -> bool {
-    API.get().is_some() && prepare().is_ok()
+    prepare().is_ok()
+}
+
+/// The runtime is loaded (a [`prepare`] went well); never loads it.
+pub fn loaded() -> bool {
+    API.get().is_some()
 }
 
 fn load() -> Result<String, String> {
