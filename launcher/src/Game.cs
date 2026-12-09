@@ -338,7 +338,7 @@ namespace LarpSlop
     {
         // Kept from the launcher's own environment: where files larp loads are (catalog.rs: SHADER_REPLACE, SDL_PATH,
         // FSR_PATH, DLSS_PATH). Every other LARP_ switch the launcher was started with is left out of the run.
-        public static readonly string[] Kept = { "LARP_SHADER_REPLACE", "LARP_SDL_PATH", "LARP_FSR_PATH", "LARP_DLSS_PATH" };
+        public static readonly string[] Kept = { "LARP_SHADER_REPLACE", "LARP_SDL_PATH", "LARP_FSR_PATH", "LARP_DLSS_PATH", "LARP_XESS_PATH" };
 
         // The count of pipelines made said in the log once a second (make.rs, says_progress): what the launcher's
         // "Compiling pipelines" bar reads. Set only for a larp.exe that has the name in it.
@@ -380,7 +380,44 @@ namespace LarpSlop
             if (asked == "off") return "the Extra switches turn the upscaler off (LARP_UPSCALER=off)";
             if (asked == "dlss") return dlss ? null : "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and " + noDlss;
             if (asked == "fsr") return fsr ? null : "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and " + noFsr;
+            if (asked == "xess") return Xess(extra, environment, exists, larpDir) ? null
+                : "the Extra switches ask for XeSS (LARP_UPSCALER=xess), and the xess folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
             return fsr || dlss ? null : noFsr;
+        }
+
+        // Whether larp finds Intel's XeSS here (crates\larp-gpu\src\xess.rs, library_path): libxess.dll in the folder
+        // LARP_XESS_PATH names, else in xess\ beside larp.exe (LARPSLOP ships it there) or larp.exe's own folder.
+        // XeSS runs on any card that has shader model 6.4; larp uses it only when picked (Settings, Display, or
+        // LARP_UPSCALER=xess).
+        public const string XessLibrary = "libxess.dll";
+        public static bool Xess(string extra, Func<string, string> environment, Func<string, bool> exists, string larpDir)
+        {
+            string at = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_XESS_PATH") at = p.Value;
+            if (at == null) at = environment("LARP_XESS_PATH");
+            at = (at ?? "").Trim().TrimEnd('\\', '/');
+            if (at.Length > 0) return exists(Path.Combine(at, XessLibrary));
+            return larpDir != null && (exists(Path.Combine(larpDir, "xess", XessLibrary)) || exists(Path.Combine(larpDir, XessLibrary)));
+        }
+
+        // Settings, Display, FSR version: which of the FSR upscalers AMD's runtime offers larp asks for (crates\larp-gpu\
+        // src\fsr.rs, pinned_version: a version's name, or its first numbers, as "3.1" for 3.1.6). With none picked the
+        // runtime takes its newest: FSR 4 where the card's driver has it (RX 9000, and RX 7000 on drivers since the end
+        // of 2026), else FSR 3.1. Only for FSR's upscaling (not its frame generation); a version the runtime does not
+        // offer leaves the pick to the runtime. Store key "fsr_version".
+        public const string FsrVersion = "LARP_FSR_VERSION";
+        public static readonly string[] FsrVersions = { "auto", "3.1" };
+        public static string FsrVersionOf(Store store)
+        {
+            string v = store.Text("fsr_version", "auto");
+            return Array.IndexOf(FsrVersions, v) >= 0 ? v : "auto";
+        }
+        // The version the Extra switches ask for, which wins over Settings' (the last LARP_FSR_VERSION passed on), or null.
+        public static string ExtraFsrVersion(string extra)
+        {
+            string v = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == FsrVersion) v = p.Value;
+            return v;
         }
 
         // Whether larp finds FSR and DLSS here (as SeriesSBlocked says above); the Extra switches as passed on. `fsrAt`: the
@@ -626,6 +663,8 @@ namespace LarpSlop
             if (dred || store.Flag("dred", false)) e[Dred] = "1";
             string ds = Dstorage(store);
             if (ds != DstorageDefault) e[DstorageGb] = ds;
+            string fv = FsrVersionOf(store);
+            if (fv != "auto") e[FsrVersion] = fv;
             // Settings, Advanced, Troubleshooting (catalog.rs): the audio heap held in memory, the phone and TV sound
             // effect left silent or its loudness, Windows' own Direct3D 12 in place of the one beside larp.exe
             if (store.Flag("audio_lock", false)) e["LARP_AUDIO_LOCK"] = "1";
@@ -896,6 +935,29 @@ namespace LarpSlop
             files.Add(@"d:\game\nvngx_dlss.dll");
             check("series s: DLSS model in the game's folder", blocked("", true) == null, blocked("", true));
             check("series s: no larp folder", SeriesSBlocked("", envOf, has, null, null, true) != null, null);
+            // XeSS: xess\ beside larp.exe, larp.exe's folder, or LARP_XESS_PATH (Extra first, then the environment)
+            files.Clear();
+            b = blocked("LARP_UPSCALER=xess", false);
+            check("series s: XeSS asked, none", b == "the Extra switches ask for XeSS (LARP_UPSCALER=xess), and the xess folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
+            files.Add(@"c:\ls\xess\libxess.dll");
+            check("series s: XeSS asked, xess\\ beside larp.exe", blocked("LARP_UPSCALER=xess", false) == null && Xess("", envOf, has, @"C:\ls"), blocked("LARP_UPSCALER=xess", false));
+            check("xess: LARP_XESS_PATH elsewhere", !Xess("LARP_XESS_PATH=E:\\x\\", envOf, has, @"C:\ls") && !Xess("", envOf, has, null), null);
+            envs["LARP_XESS_PATH"] = @"E:\x";
+            files.Add(@"e:\x\libxess.dll");
+            check("xess: LARP_XESS_PATH from the environment", Xess("", envOf, has, null), null);
+            envs.Clear(); files.Clear();
+            files.Add(@"c:\ls\libxess.dll");
+            check("xess: beside larp.exe", Xess("", envOf, has, @"C:\ls"), null);
+            files.Clear();
+            // FSR version: none by default, 3.1 picked, anything else none; the Extra switches' wins
+            Store fs = new Store();
+            check("fsr version: none by default", !ForRun(fs, null, null, null, null).ContainsKey(FsrVersion) && FsrVersionOf(fs) == "auto", null);
+            fs.Set("fsr_version", "3.1");
+            check("fsr version: 3.1", Get(ForRun(fs, null, null, null, null), FsrVersion) == "3.1", null);
+            fs.Set("fsr_version", "2");
+            check("fsr version: not one of the choices", !ForRun(fs, null, null, null, null).ContainsKey(FsrVersion), null);
+            check("fsr version: the Extra switches'", ExtraFsrVersion("LARP_FSR_VERSION=4.1.2") == "4.1.2" && ExtraFsrVersion("") == null &&
+                  Get(ForRun(fs, null, null, null, null), "LARP_FSR_VERSION") == null, null);
             check("rtx", Rtx(0x10de, "NVIDIA GeForce RTX 4060 Laptop GPU") && !Rtx(0x10de, "NVIDIA GeForce GTX 1660") && !Rtx(0x1002, "AMD Radeon RX 7900 XTX"), null);
 
             // what Run.Info keeps of the launcher's own environment

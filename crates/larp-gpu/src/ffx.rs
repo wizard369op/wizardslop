@@ -29,6 +29,9 @@ pub const PARAMETER: u32 = 6;
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: `ffxOverrideVersion` chained to a
+/// creation pins the effect to one of the ids [`versions`] lists.
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;

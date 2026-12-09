@@ -1400,14 +1400,27 @@
       };
       const noDlss = 'DLSS needs an NVIDIA RTX card and its model (nvngx_dlss.dll) beside larp.exe.';
       const noFsr = 'The fsr folder that comes with LARPSLOP isn’t beside larp.exe. Download LARPSLOP again.';
+      const noXess = 'The xess folder that comes with LARPSLOP isn’t beside larp.exe. Download LARPSLOP again.';
       const isS = con === 'series-s';
       h += '<h4 class="sgrp">Upscaling and frame generation</h4>';
       h += pseg('upscaler', 'Upscaler', [
         ['default', 'Automatic', 'DLSS where the card has it, else FSR'],
         ['fsr', 'FSR', 'AMD FidelityFX Super Resolution', up.fsr === false ? noFsr : ''],
         ['dlss', 'DLSS', 'NVIDIA DLSS', up.dlss ? '' : noDlss],
+        ['xess', 'XeSS', 'Intel XeSS: runs on any card', up.xess === false ? noXess : ''],
         ['off', 'Off', 'The game’s own upscaler', isS ? 'A Series S needs FSR or DLSS: without them its picture is black.' : ''],
       ], small('Draws the game smaller and sharpens it back up to the full size: smoother frames for little loss of detail. Off: the game’s own upscaler, softer.'));
+      // (LARP_FSR_VERSION: which of the FSR upscalers AMD's runtime offers; Automatic, no switch, takes its newest: FSR 4
+      // where the card's driver has it. Only while FSR upscales.)
+      const upPick = pv('upscaler'), fsrUp = upPick === 'fsr' || (upPick === 'default' && !up.dlss);
+      const fvNow = set.fsrVersion || 'auto', fvOver = set.fsrVersionExtra || '';
+      const fvWhy = shWhy || (fsrUp ? '' : 'FSR isn’t the upscaler.');
+      const fvr = (v, label, title) => radio('fsrVersion', fvNow, v, label, title, fvNow === v ? '' : fvWhy);
+      h += '<div class="srow col' + (fsrUp ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-fsrv">FSR version</span>' +
+        small('Automatic: the newest your driver has, FSR 4 on RX 9000 and on RX 7000 with a recent driver, else FSR 3.1. FSR 3.1: the older one, lighter on the card.') +
+        (fvOver ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_FSR_VERSION=' + esc(fvOver) + ': the game uses that instead.</span></p>' : '') +
+        '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-fsrv" data-set="fsrVersion">' + fvr('auto', 'Automatic', 'The newest FSR your driver has') +
+        fvr('3.1', 'FSR 3.1', 'The older FSR') + '</div></div></div>';
       const upOff = pv('upscaler') === 'off', offWhy = upOff ? 'The upscaler is off.' : '';
       h += pseg('upscaler_mode', 'Upscaler quality', [
         ['quality', 'Quality', 'Draws at two thirds of the size', offWhy], ['balanced', 'Balanced', 'Draws at 58 % of the size', offWhy],
@@ -1422,7 +1435,7 @@
         (shWhy || upOff ? ' disabled title="' + esc(shWhy || 'The upscaler is off.') + '"' : '') + '><output data-out="sharp" aria-hidden="true"></output></span>', upOff ? 'is-off' : '');
       // (frame generation: FSR makes one picture between frames, DLSS up to three; the generator follows the upscaler by default)
       const gen = pv('frame_generator'), fsrGen = gen === 'fsr' || (gen === 'default' && !up.dlss);
-      const fgWhy = upOff ? 'Frame generation needs FSR or DLSS upscaling.' : '', manyWhy = fgWhy || (fsrGen ? 'FSR makes one picture between frames: 2x.' : '');
+      const fgWhy = upOff ? 'Frame generation needs an upscaler: FSR, DLSS or XeSS.' : '', manyWhy = fgWhy || (fsrGen ? 'FSR makes one picture between frames: 2x.' : '');
       h += pseg('frame_generation', 'Frame generation', [
         ['off', 'Off', ''], ['2x', '2x', 'One picture made between each two frames', fgWhy], ['3x', '3x', 'Two pictures between each two frames', manyWhy],
         ['4x', '4x', 'Three pictures between each two frames', manyWhy],
@@ -1432,7 +1445,7 @@
         ['default', 'Automatic', 'DLSS on this card'], ['dlss', 'DLSS'], ['fsr', 'FSR'],
       ], small('What makes the pictures between frames. Either works with either upscaler.'));
       // (larp turns the game's own TAA off while FSR or DLSS upscales, unless the game's settings set it; on: LARP_KEEP_GAME_TAA=1)
-      h += srow('Game’s own anti-aliasing', small('While FSR or DLSS upscales the picture, the game’s own anti-aliasing (TAA) is off: the upscaler smooths the edges itself. ' +
+      h += srow('Game’s own anti-aliasing', small('While FSR, DLSS or XeSS upscales the picture, the game’s own anti-aliasing (TAA) is off: the upscaler smooths the edges itself. ' +
         'On: the game’s own runs as well, as in earlier versions.'),
         togHTML(!!set.keepGameTaa, 'Game’s own anti-aliasing', 'data-act="tog" data-set="keepGameTaa"', 'keepGameTaa'));
 

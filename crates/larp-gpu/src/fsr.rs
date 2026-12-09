@@ -54,6 +54,35 @@ struct UpscaleVersion {
 /// `ffxApiMessage`.
 type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 
+/// `ffxOverrideVersion`.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+/// The upscaler version `LARP_FSR_VERSION` names (as the runtime names
+/// them: `4.1.2`, `3.1.6`, ...), as the runtime's id; None where it is
+/// unset or names none the runtime offers (said once), and the runtime then
+/// picks the newest the card has.
+fn pinned_version() -> Option<(u64, String)> {
+    let asked = std::env::var("LARP_FSR_VERSION").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())?;
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let found = offered.iter().find(|(_, name)| name.as_str() == asked || name.starts_with(&format!("{asked}."))).cloned();
+    if found.is_none() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+            tracing::warn!(
+                asked,
+                offered = names.join(", "),
+                "FSR: LARP_FSR_VERSION names no version the runtime offers; the runtime picks (said once)"
+            );
+        }
+    }
+    found
+}
+
 /// `ffxDispatchDescUpscale` (its booleans as bytes, as the title writes
 /// them).
 #[repr(C)]
@@ -256,9 +285,19 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    // `LARP_FSR_VERSION`: the version pinned, chained last. The chain is
+    // linked from its end, so nothing is written after a pointer to it is
+    // taken.
+    let pinned = pinned_version();
+    let mut override_desc = OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), id: pinned.as_ref().map_or(0, |p| p.0) };
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    if pinned.is_some() {
+        version_desc.header.next = &mut override_desc.header;
+    }
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
+    } else if pinned.is_some() {
+        backend.header.next = &mut override_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -291,6 +330,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        pinned = pinned.as_ref().map_or("no, the runtime picks", |p| p.1.as_str()),
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;

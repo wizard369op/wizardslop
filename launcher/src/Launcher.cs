@@ -514,7 +514,9 @@ namespace LarpSlop
             set["cardGen"] = CardGen();                                                                 // (Settings, Advanced: what larp sets for it)
             set["dstorageGb"] = Switches.Dstorage(store);
             set["dstorageGbExtra"] = Switches.ExtraDstorage(store.Text("extra", "")) ?? "";        // (it wins over dstorageGb)
-            set["upscalers"] = UpscalersFound();                                                       // ({fsr, dlss})
+            set["upscalers"] = UpscalersFound();                                                       // ({fsr, dlss, xess})
+            set["fsrVersion"] = Switches.FsrVersionOf(store);
+            set["fsrVersionExtra"] = Switches.ExtraFsrVersion(store.Text("extra", "")) ?? "";      // (it wins over fsrVersion)
             set["pictureExtra"] = Switches.ExtraPicture(store.Text("extra", ""));                     // (they win over the file's)
             set["extra"] = store.Text("extra", "");
             set["lastTab"] = store.Text("last_tab", "play");
@@ -735,6 +737,11 @@ namespace LarpSlop
                     string g = Convert.ToString(value, CultureInfo.InvariantCulture);
                     store.Set("dsp_gain", Array.IndexOf(Switches.DspGains, g) >= 0 ? g : null);
                     break;
+                case "fsrVersion":
+                    // (one of the versions; Automatic, or anything else, is kept as none picked)
+                    string fv = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    store.Set("fsr_version", Array.IndexOf(Switches.FsrVersions, fv) >= 0 && fv != "auto" ? fv : null);
+                    break;
                 case "dstorageGb":
                     // (one of the limits; the default one, or anything else, is kept as none picked)
                     string gb = Convert.ToString(value, CultureInfo.InvariantCulture);
@@ -933,7 +940,7 @@ namespace LarpSlop
             return f != null && f.Gpu != null ? Switches.AmdGen(f.Gpu.Vendor, f.Gpu.Device) : null;
         }
 
-        // Which upscalers larp finds here (Switches.Upscalers): {fsr, dlss}; DLSS needs the PC check's RTX card.
+        // Which upscalers larp finds here (Switches.Upscalers, Switches.Xess): {fsr, dlss, xess}; DLSS needs the PC check's RTX card.
         Dictionary<string, object> UpscalersFound()
         {
             Compat.Facts f = pcFacts;
@@ -944,6 +951,7 @@ namespace LarpSlop
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["fsr"] = fsr;
             d["dlss"] = dlss;
+            d["xess"] = Switches.Xess(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists, release != null ? release.Root : null);
             return d;
         }
 

@@ -15,6 +15,11 @@
 #                                          (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, Kits\FidelityFX\signedbin)
 #                                          and its Kits\FidelityFX\docs\license.md, the notice they are passed on with;
 #                                          put beside larp.exe by hand
+#   LARPSLOP\xess\libxess.dll              <target>\release\xess\: Intel's XeSS runtime for XeSS upscaling
+#   LARPSLOP\xess\LICENSE.txt              (crates\larp-gpu\src\xess.rs looks in xess\ beside larp.exe first): the
+#                                          signed libxess.dll of Intel's XeSS SDK 3.0.2 (github.com/intel/xess, bin)
+#                                          and its LICENSE.txt, the Intel Simplified Software License it is passed on
+#                                          with; put beside larp.exe by hand
 #   LARPSLOP\SDL3.dll                      <target>\release\SDL3.dll: SDL 3.4.22, from which larp reads the pads
 #   LARPSLOP\SDL3-LICENSE.txt              (crates\larp-hle\src\modules\gameinput\sdl.rs loads it from larp.exe's
 #                                          folder; without it only XInput's pads, no DualShock 4 or DualSense): the
@@ -48,6 +53,8 @@ $files = @(
     @((Join-Path $release 'fsr\amd_fidelityfx_upscaler_dx12.dll'), 'fsr\amd_fidelityfx_upscaler_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
     @((Join-Path $release 'fsr\amd_fidelityfx_framegeneration_dx12.dll'), 'fsr\amd_fidelityfx_framegeneration_dx12.dll', 'from AMD''s FidelityFX SDK, Kits\FidelityFX\signedbin'),
     @((Join-Path $release 'fsr\license.md'), 'fsr\license.md', 'AMD''s FidelityFX SDK, Kits\FidelityFX\docs\license.md'),
+    @((Join-Path $release 'xess\libxess.dll'), 'xess\libxess.dll', 'from Intel''s XeSS SDK 3.0.2, bin'),
+    @((Join-Path $release 'xess\LICENSE.txt'), 'xess\LICENSE.txt', 'Intel''s XeSS SDK 3.0.2, LICENSE.txt'),
     @((Join-Path $release 'SDL3.dll'), 'SDL3.dll', 'from SDL''s SDL3-3.4.22-win32-x64.zip'),
     @((Join-Path $release 'SDL3-LICENSE.txt'), 'SDL3-LICENSE.txt', 'the LICENSE.txt of SDL''s SDL3-3.4.22-win32-x64.zip, renamed'),
     @((Join-Path $repo 'LICENSE'), 'LICENSE', 'the repository''s'),
@@ -78,6 +85,7 @@ if (Test-Path -LiteralPath $stage) {
 }
 New-Item -ItemType Directory -Force (Join-Path $stage 'D3D12') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $stage 'fsr') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $stage 'xess') | Out-Null
 foreach ($f in $files) { Copy-Item -LiteralPath $f[0] -Destination (Join-Path $stage $f[1]) }
 Copy-Item -LiteralPath $ShaderReplace -Destination (Join-Path $stage 'shader-replace') -Recurse
 if ($Saves) { Copy-Item -LiteralPath $Saves -Destination (Join-Path $stage 'saves') -Recurse }

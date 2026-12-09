@@ -21,8 +21,9 @@ developer or publisher.
 
 LARPSLOP is a launcher for larp (`launcher\`). Its zip on the Releases page
 holds larpslop.exe, larp.exe, the DirectX 12 runtime larp brings, AMD's
-FidelityFX runtime for FSR (`fsr\`, with AMD's license), SDL3 for
-PlayStation pads (`SDL3.dll`, with its license) and the replacement shaders.
+FidelityFX runtime for FSR (`fsr\`, with AMD's license), Intel's XeSS
+runtime (`xess\`, with Intel's license), SDL3 for PlayStation pads
+(`SDL3.dll`, with its license) and the replacement shaders.
 Unzip it anywhere, start larpslop.exe and choose the folder of your own copy
 of the game.
 
@@ -105,6 +106,23 @@ of the game.
   to reach full and as long to fall back, so tapping it holds the throttle
   part-way (to keep the revs in a gauge, say). Also in F10, Controls, and
   `LARP_THROTTLE_EASE`. On foot the key still shoots at once.
+- Intel XeSS as a third upscaler (from 0.5.1): Settings, Display, Upscaler,
+  XeSS, or F10, Upscaler, or `LARP_UPSCALER=xess`. It runs on any card, and
+  only when picked: Automatic is still DLSS where the card has it, else FSR.
+  The zip brings Intel's signed `libxess.dll` (XeSS SDK 3.0.2) in `xess\`,
+  with Intel's license (`xess\LICENSE.txt`); `LARP_XESS_PATH` names another
+  folder. Its preset follows the upscaler mode (quality draws at two thirds,
+  XeSS's ultra quality). Sharpening and frame generation apply to it as to
+  DLSS. It is new: if the picture crawls or shimmers under XeSS,
+  `LARP_XESS_JITTER=negate` in the Extra switches flips the jitter it is
+  given, and a report helps.
+- Settings, Display, FSR version (from 0.5.1): Automatic, the default, takes
+  the newest FSR the card's driver offers: FSR 4 on RX 9000 cards and on
+  RX 7000 cards with a driver from late 2026 on (every LARPSLOP since FSR was
+  bundled already ran it on such cards), else FSR 3.1. FSR 3.1 asks for the older
+  one, lighter on the card (`LARP_FSR_VERSION=3.1`; a full name such as
+  `4.1.2` works too). A version the driver doesn't offer leaves the choice
+  to it. FSR frame generation is not changed by it.
 - From 0.4 the launcher also has:
   - Settings, Display: the game's picture settings (upscaler and its mode and
     sharpening, frame generation, texture detail, motion blur, brightness),

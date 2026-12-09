@@ -319,7 +319,7 @@ namespace LarpSlop
         // larp's picture settings Settings, Display writes (crates\larp-game\src\settings.rs, Page::Picture, the file's
         // [picture] section): each key with its choices as the file writes them and the number larp also takes for one
         // (crates\larp-hle\src\settings.rs, parse: a choice's text in any case, or its number). `default` is larp's own
-        // (Target::layer_default: DLSS where the card has it, else FSR; quality; sharpening off; frame generation off;
+        // (Target::layer_default: DLSS where the card has it, else FSR; XeSS only when picked; quality; sharpening off; frame generation off;
         // full texture detail) or the title's (motion blur, gamma 15). An Extra switch (LARP_UPSCALER ...) wins over the
         // file for its run; these are never passed as switches, so the F10 menu keeps them.
         public sealed class Pic
@@ -355,7 +355,7 @@ namespace LarpSlop
             string[] sharp = Steps(0, 10, 0.1, out sharpNums), gamma = Steps(0, 30, 1, out gammaNums);
             sharp[0] = "off";
             return new Pic[] {
-                P("upscaler", new[] { "off", "dlss", "fsr" }, new[] { 0.0, 1, 2 }),
+                P("upscaler", new[] { "off", "dlss", "fsr", "xess" }, new[] { 0.0, 1, 2, 3 }),
                 P("upscaler_mode", new[] { "quality", "balanced", "performance", "ultra performance" }, new[] { 2.0 / 3, 0.58, 0.5, 1.0 / 3 }),
                 P("upscaler_sharpening", sharp, sharpNums),
                 P("frame_generation", new[] { "off", "2x", "3x", "4x" }, new[] { 0.0, 1, 2, 3 }),
@@ -865,7 +865,7 @@ namespace LarpSlop
 
             // the picture settings: a choice's text in any case, or its number; `default`; nothing else; in [picture]
             check("picture: set", Checked("upscaler", "FSR") == "fsr" && Checked("upscaler", "2") == "fsr" && Checked("upscaler", "default") == "default" &&
-                  Checked("upscaler", "xess") == null && Checked("upscaler_mode", "Ultra Performance") == "ultra performance" && Checked("upscaler_mode", "0.5") == "performance" &&
+                  Checked("upscaler", "XeSS") == "xess" && Checked("upscaler", "3") == "xess" && Checked("upscaler", "4") == null &&Checked("upscaler_mode", "Ultra Performance") == "ultra performance" && Checked("upscaler_mode", "0.5") == "performance" &&
                   Checked("upscaler_sharpening", "0.30") == "0.3" && Checked("upscaler_sharpening", "0") == "off" && Checked("upscaler_sharpening", "1.5") == null &&
                   Checked("frame_generation", "3X") == "3x" && Checked("frame_generator", "dlss") == "dlss" && Checked("frame_generator", "0") == null &&
                   Checked("texture_detail", "1") == "1 level down" && Checked("texture_detail", "3") == null && Checked("motion_blur", "on") == "on" &&
