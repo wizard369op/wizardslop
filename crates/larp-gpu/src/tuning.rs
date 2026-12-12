@@ -11,15 +11,52 @@ use crate::catalog;
 pub(crate) enum Scope {
     /// CPU recording, view lookups and thread scheduling.
     Runtime,
-    /// Pipeline and shader changes validated on this adapter and driver.
+    /// Pipeline and shader changes for the automatic or opted-in GPU profile.
     Adapter,
     /// The adapter is supported and the host has room for spare heaps.
     Memory,
 }
 
+/// Only the rendering device can qualify. An XT preference carried to
+/// another PC must never enable these defaults on a different GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Adapter {
+    #[default]
+    Other,
+    Xtx,
+    Xt {
+        matching_driver: bool,
+    },
+}
+
+impl Adapter {
+    pub(crate) fn detect(
+        card: Option<(u32, u32)>,
+        driver: &str,
+        rdna: bool,
+        byte_views: bool,
+        dedicated: usize,
+    ) -> Self {
+        if card != Some((0x1002, 0x744c)) || !rdna || !byte_views {
+            return Self::Other;
+        }
+        // XT, XTX and GRE share the device ID. Use dedicated memory,
+        // never the changing budget. Keep in sync with the launcher.
+        let mib = dedicated >> 20;
+        let matching_driver = driver == "32.0.32029.2010";
+        if matching_driver && mib.abs_diff(24 * 1024) <= 512 {
+            Self::Xtx
+        } else if mib.abs_diff(20 * 1024) <= 512 {
+            Self::Xt { matching_driver }
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Device {
-    tested: bool,
+    adapter: Adapter,
     spare: bool,
 }
 
@@ -27,49 +64,59 @@ static DEVICE: OnceLock<Device> = OnceLock::new();
 static COMPATIBILITY: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("LARP_COMPATIBILITY").is_some_and(|v| v == "1"));
 
-/// Native half arithmetic has the same device restriction even when
-/// requested manually. The feature check itself remains in host creation.
-pub(crate) fn tested(card: Option<(u32, u32)>, driver: &str, rdna: bool, dedicated: usize) -> bool {
-    // The 7900 XT and GRE share the XTX's device ID. Match the launcher's
-    // 24 GiB classification using dedicated memory, never the current budget.
-    let mib = dedicated >> 20;
-    rdna && card == Some((0x1002, 0x744c))
-        && driver == "32.0.32029.2010"
-        && (24 * 1024 - 512..=24 * 1024 + 512).contains(&mib)
-}
-
 impl Device {
-    fn select(tested: bool, free: Option<u64>) -> Self {
+    fn select(adapter: Adapter, xt_requested: bool, free: Option<u64>) -> Self {
+        if matches!(adapter, Adapter::Xt { .. }) && !xt_requested {
+            return Self::default();
+        }
         // The same low-memory boundary as the shorter system RAM cache
         // timeout. Seven 128 MiB upload heaps can be prepared on this path.
-        let spare = tested && free.is_some_and(|bytes| bytes >= 4 << 30);
-        Self { tested, spare }
+        let spare = adapter != Adapter::Other && free.is_some_and(|bytes| bytes >= 4 << 30);
+        Self { adapter, spare }
+    }
+
+    // Only this driver reproduced NaN payloads in the arithmetic tests.
+    // The host checks hardware support separately, even for manual overrides.
+    fn native_pairs(self) -> bool {
+        matches!(
+            self.adapter,
+            Adapter::Xtx
+                | Adapter::Xt {
+                    matching_driver: true
+                }
+        )
     }
 
     fn allows(self, scope: Scope) -> bool {
         match scope {
             Scope::Runtime => true,
-            Scope::Adapter => self.tested,
+            Scope::Adapter => self.adapter != Adapter::Other,
             Scope::Memory => self.spare,
         }
     }
 }
 
 /// Called once during device creation, before looking up shaders or
-/// starting heap workers. If identification fails we keep portable defaults.
-pub(crate) fn device(tested: bool, free: Option<u64>) {
-    let d = *DEVICE.get_or_init(|| Device::select(tested, free));
+/// starting heap workers. Returns whether native half arithmetic may be
+/// considered. If identification fails we keep portable defaults.
+pub(crate) fn device(adapter: Adapter, free: Option<u64>) -> bool {
+    let xt_requested = std::env::var_os("LARP_RX_7900_XT_TUNING").is_some_and(|v| v == "1");
+    let d = *DEVICE.get_or_init(|| Device::select(adapter, xt_requested, free));
     if *COMPATIBILITY {
         tracing::info!(
             "performance: compatibility mode, automatic settings and their overrides disabled"
         );
     } else {
         tracing::info!(
-            adapter = d.tested,
+            adapter = d.allows(Scope::Adapter),
             spare_heaps = d.spare,
+            xt_requested,
+            xt_active = matches!(d.adapter, Adapter::Xt { .. }),
+            native_pairs_driver = d.native_pairs(),
             "performance: automatic CPU settings, adapter and memory defaults subject to manual overrides"
         );
     }
+    d.native_pairs() && !*COMPATIBILITY
 }
 
 fn resolve(
@@ -111,44 +158,115 @@ pub(crate) fn value(name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    const NAVI_31: Option<(u32, u32)> = Some((0x1002, 0x744c));
+    const DRIVER: &str = "32.0.32029.2010";
+
+    fn detect(mib: usize, driver: &str) -> Adapter {
+        Adapter::detect(NAVI_31, driver, true, true, mib << 20)
+    }
+
     #[test]
     fn adapter_and_memory_are_independent_from_runtime_options() {
-        let amd = Some((0x1002, 0x744c));
-        let version = "32.0.32029.2010";
-        let xtx = 24516 << 20;
-        assert!(tested(amd, version, true, xtx));
-        assert!(!tested(amd, version, false, xtx));
-        assert!(!tested(amd, "unknown", true, xtx));
-        assert!(!tested(amd, "32.0.32029.2011", true, xtx));
-        assert!(!tested(None, version, true, xtx));
-        for card in [(0x1002, 0x7550), (0x1002, 0x73bf), (0x10de, 0x744c)] {
-            assert!(!tested(Some(card), version, true, xtx));
-        }
-        for matched in [true, false] {
+        for (adapter, requested, matched) in [
+            (Adapter::Other, true, false),
+            (Adapter::Xtx, false, true),
+            (Adapter::Xtx, true, true),
+            (detect(20464, DRIVER), false, false),
+            (detect(20464, DRIVER), true, true),
+        ] {
             for free in [None, Some((4 << 30) - 1), Some(4 << 30), Some(32 << 30)] {
-                let d = Device::select(matched, free);
+                let d = Device::select(adapter, requested, free);
                 let enabled = |name| resolve(name, None, false, d).is_some();
                 assert!(enabled("LARP_FEED_FAST"));
                 assert_eq!(enabled("LARP_MESH_EXPORT_ONCE"), matched);
                 assert_eq!(enabled("LARP_COPY_SLAB"), matched && free >= Some(4 << 30));
+                assert_eq!(d.native_pairs(), matched);
             }
         }
     }
 
     #[test]
-    fn cards_sharing_the_device_id_still_need_the_tested_memory_size() {
-        let matches = |mb: usize| tested(Some((0x1002, 0x744c)), "32.0.32029.2010", true, mb << 20);
-        for mb in [0, 16384, 20464, 23552, 24063, 25089, 32768] {
-            assert!(!matches(mb));
+    fn dedicated_memory_distinguishes_the_xt_from_the_xtx_and_gre() {
+        for mb in [0, 16384, 19967, 20993, 23552, 24063, 25089, 32768] {
+            assert_eq!(detect(mb, DRIVER), Adapter::Other);
+        }
+        for mb in [19968, 20464, 20480, 20992] {
+            assert_eq!(
+                detect(mb, DRIVER),
+                Adapter::Xt {
+                    matching_driver: true
+                }
+            );
         }
         for mb in [24064, 24516, 24576, 25088] {
-            assert!(matches(mb));
+            assert_eq!(detect(mb, DRIVER), Adapter::Xtx);
+        }
+    }
+
+    #[test]
+    fn a_saved_opt_in_never_overrides_device_and_feature_checks() {
+        for bytes in [20464usize << 20, 24516 << 20] {
+            for card in [
+                None,
+                Some((0x1002, 0x7550)),
+                Some((0x1002, 0x73bf)),
+                Some((0x10de, 0x744c)),
+            ] {
+                assert_eq!(
+                    Adapter::detect(card, DRIVER, true, true, bytes),
+                    Adapter::Other
+                );
+            }
+            assert_eq!(
+                Adapter::detect(NAVI_31, DRIVER, false, true, bytes),
+                Adapter::Other
+            );
+            assert_eq!(
+                Adapter::detect(NAVI_31, DRIVER, true, false, bytes),
+                Adapter::Other
+            );
+        }
+        for driver in ["unknown", "", "32.0.32029.2011"] {
+            assert_eq!(detect(24516, driver), Adapter::Other);
+            let xt = Device::select(detect(20464, driver), true, Some(8 << 30));
+            assert!(xt.allows(Scope::Adapter));
+            assert!(!xt.native_pairs());
+        }
+    }
+
+    #[test]
+    fn opted_in_xt_uses_the_xtx_catalog_and_respects_overrides_and_compatibility() {
+        for free in [None, Some((4 << 30) - 1), Some(4 << 30)] {
+            let xtx = Device::select(detect(24516, DRIVER), false, free);
+            let xt = Device::select(detect(20464, DRIVER), true, free);
+            let off = Device::select(detect(20464, DRIVER), false, free);
+            for (key, entry) in catalog::all() {
+                let name = format!("LARP_{key}");
+                assert_eq!(
+                    resolve(&name, None, false, xt),
+                    resolve(&name, None, false, xtx),
+                    "{key}"
+                );
+                assert_eq!(
+                    resolve(&name, None, false, off),
+                    resolve(&name, None, false, Device::default()),
+                    "{key}"
+                );
+                if entry.tuning.is_some() {
+                    assert_eq!(
+                        resolve(&name, Some("0".into()), false, xt),
+                        Some("0".into())
+                    );
+                    assert_eq!(resolve(&name, Some("1".into()), true, xt), None);
+                    assert_eq!(resolve(&name, None, true, xt), None);
+                }
+            }
         }
     }
 
     #[test]
     fn compatibility_restores_every_original_reader_even_with_saved_overrides() {
-        let d = Device::select(true, Some(8 << 30));
+        let d = Device::select(Adapter::Xtx, false, Some(8 << 30));
         let mut counts = [0; 3];
         for (name, entry) in catalog::all() {
             let full = format!("LARP_{name}");
@@ -175,7 +293,7 @@ mod tests {
 
     #[test]
     fn the_texture_experiment_is_manual_only_and_paused_in_compatibility_mode() {
-        let d = Device::select(true, Some(8 << 30));
+        let d = Device::select(detect(20464, DRIVER), true, Some(8 << 30));
         let name = "LARP_SPLIT_READINESS";
         assert_eq!(resolve(name, None, false, d), None);
         assert_eq!(resolve(name, Some("1".into()), false, d), Some("1".into()));

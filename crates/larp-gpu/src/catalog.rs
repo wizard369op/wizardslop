@@ -269,6 +269,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("RESOLUTION", "the saved setting", "Overrides the setting for this run: the output size, one of 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720."),
     value("RT_POSITIONS_MB", "512", "The size of the ray tracing positions pool, in MiB (1 to 4095)."),
     off("RT_WHOLE", Set, "Ray tracing's buffers are made whole, not reserved and mapped piece by piece, whatever the device has (for a frame capture)."),
+    off("RX_7900_XT_TUNING", One, "Try the RX 7900 XTX optimizations on a 20 GB RX 7900 XT. Requires wave sizes 32 and 64 and byte-offset views. Driver and memory checks still apply. May rebuild shaders. Paused by Compatibility mode."),
     off("SCALAR_LOADS", One, "Experimental shader translation. Shares address bounds and groups adjacent scalar reads from raw views. Changing this setting recompiles shaders."),
     value("SCATTER_UPLOADS", "off", "Experimental. Batch disjoint small fed-heap uploads with a shader on a dedicated compute or direct upload queue. Requires copy batching. Unset keeps the copy queue."),
     value("SDL_PATH", "the program's folder", "The folder SDL3.dll is loaded from, for pads XInput does not see."),

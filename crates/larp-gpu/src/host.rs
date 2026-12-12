@@ -2170,8 +2170,7 @@ fn create() -> windows::core::Result<Host> {
         // the card is slower with the shaders it then keeps is not known.
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut tested_adapter = false;
-        let mut byte_views = false;
+        let mut tuning_adapter = crate::tuning::Adapter::default();
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
@@ -2235,8 +2234,7 @@ fn create() -> windows::core::Result<Host> {
                     .as_ref()
                     .and_then(|adapter| adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
                     .map_or_else(|| "unknown".to_owned(), crate::amdgen::driver_version);
-                tested_adapter = crate::tuning::tested(card, &driver, rdna, dedicated);
-                byte_views = byte_offset_views;
+                tuning_adapter = crate::tuning::Adapter::detect(card, &driver, rdna, byte_offset_views, dedicated);
                 if crate::amdgen::driver_too_old(generation, byte_offset_views) {
                     tracing::warn!(
                         driver = %driver,
@@ -2257,12 +2255,12 @@ fn create() -> windows::core::Result<Host> {
                 );
             }
         }
-        crate::tuning::device(tested_adapter && byte_views, available_physical_ram());
+        let native_pairs_driver = crate::tuning::device(tuning_adapter, available_physical_ram());
         if larp_shader::emit::configure_tuning(crate::tuning::value) {
             // Only this driver reproduced the sign and payload of every
             // NaN. A manual override cannot bypass either device check.
             let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-            let enabled = tested_adapter
+            let enabled = native_pairs_driver
                 && device
                     .CheckFeatureSupport(
                         D3D12_FEATURE_D3D12_OPTIONS4,

@@ -87,6 +87,20 @@ namespace LarpSlop
         // The last probe's facts (null before the first).
         public static Facts Last { get { return last; } }
 
+        // Windows can pick a different GPU for the game and the launcher.
+        // Offer the switch if an XT is present. The engine checks the
+        // actual rendering adapter and its features in tuning.rs.
+        static bool IsRx7900Xt(Card card)
+        {
+            return card != null && !card.Software && card.Vendor == 0x1002 && card.Device == 0x744c &&
+                   card.DedicatedMb >= 20 * 1024 - 512 && card.DedicatedMb <= 20 * 1024 + 512;
+        }
+
+        public static bool HasRx7900Xt(Facts facts)
+        {
+            return facts != null && (IsRx7900Xt(facts.Gpu) || facts.Adapters.Exists(IsRx7900Xt));
+        }
+
         // ---------------------------------------------------------------- Probe: facts only, no rules
 
         // `cacheDir`: larp's cache folder (null: larp's default); `gameExe`: the player's copy (null: none set). Never
@@ -1399,8 +1413,32 @@ namespace LarpSlop
                 f.Gpu = TestCard("AMD Radeon RX 7900 XT", 0x1002, 0x744c, 20464, 32, 64);
                 f.Adapters.Clear(); f.Adapters.Add(f.Gpu);
                 Result r = JudgeAll(f);
-                return r.Verdict == "should" && Has(r, "gpu", "ok", "rdna-untested") && Has(r, "vram", "ok", null) &&
+                return HasRx7900Xt(f) && r.Verdict == "should" && Has(r, "gpu", "ok", "rdna-untested") && Has(r, "vram", "ok", null) &&
                        r.Untested.Contains("gpu") ? null : Said(r);
+            });
+            test("offer the XT switch for a second GPU and distinguish cards with the same device ID", delegate
+            {
+                Facts f = TestedPc();
+                if (HasRx7900Xt(null) || HasRx7900Xt(f)) return "offered before the check or on the XTX";
+                Card c = TestCard("Radeon", 0x1002, 0x744c, 20464, 32, 64);
+                f.Adapters.Add(c);
+                foreach (long mb in new long[] { 19968, 20464, 20480, 20992 })
+                {
+                    c.DedicatedMb = mb;
+                    if (!HasRx7900Xt(f)) return "missed the second card";
+                }
+                foreach (long mb in new long[] { -1, 0, 16384, 19967, 20993, 24516 })
+                {
+                    c.DedicatedMb = mb;
+                    if (HasRx7900Xt(f)) return "matched a different memory size";
+                }
+                c.DedicatedMb = 20480;
+                c.Software = true;
+                if (HasRx7900Xt(f)) return "matched a software adapter";
+                c.Software = false; c.Vendor = 0x10de;
+                if (HasRx7900Xt(f)) return "matched a different vendor";
+                c.Vendor = 0x1002; c.Device = 0x7550;
+                return HasRx7900Xt(f) ? "matched a different device" : null;
             });
             test("vcruntime140_1.dll missing: cant (vcrt-missing)", delegate
             {

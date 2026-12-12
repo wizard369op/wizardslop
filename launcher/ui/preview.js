@@ -20,7 +20,7 @@
 //            (mouse look off) settings-controls-running (the game running: read-only) settings-controls-error (a change not saved)
 //            settings-caches settings-caches-max (the most compile threads picked) settings-caches-memory (those the memory
 //            fits) settings-caches-extra (a count the Extra switches set) settings-caches-running settings-advanced
-//            settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
+//            settings-advanced-xt (RX 7900 XT) settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
 //   log      log (the last session) log-crash log-cap60 (a session at the 60 fps cap) log-filtered (warnings, a search) log-following (the running game's)
 //            log-compiling (the first start's count, live) log-empty
 //   dialogs  export export-wait export-done export-failed clear (= clear-shaders) clear-pipelines stop
@@ -364,6 +364,14 @@
   if (hash.indexOf('import') === 0 || hash.indexOf('saves-') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
   if (hash === 'saves-manage-empty') { state.save.count = 0; state.save.latest = null; state.save.backups = 1; }
   if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
+  if (hash === 'settings-advanced-xt') {
+    state.compat = compat('should', {
+      gpu: gpu('ok', ['rdna-untested'], 'AMD Radeon RX 7900 XT', '0x1002', '0x744c'),
+      vram: row('vram', 'ok', [], { gb: 20 }),
+    });
+    state.settings.cardGen = 'rdna3';
+    state.settings.hasRx7900Xt = true;
+  }
   if (hash === 'settings-advanced-note') {
     state.settings.extra = '# for a driver crash before the menu\nLARP_PIPELINE_WORKERS=1\nLARP_FRAME_RATE=120\nLARP_SHADER_OPT=3';
     state.extraNote = 'Not passed on: LARP_FRAME_RATE: the frame rate is a whole number from 1 to 60. LARP_SHADER_OPT changes the shader cache: ' +

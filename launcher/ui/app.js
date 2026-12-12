@@ -1599,6 +1599,15 @@
         : 'The engine tunes itself for your PC. Try this mode if you see flickering textures or the game crashes.';
       h += srow('Compatibility mode', small(why + ' Switching modes may rebuild shaders at the next start.'),
         togHTML(compatibility, 'Compatibility mode', 'data-act="tog" data-set="compatibilityMode"', 'compatibilityMode'));
+      if (set.hasRx7900Xt || set.rx7900XtTuning) {
+        const label = 'RX 7900 XT optimizations';
+        const saved = !!set.rx7900XtTuning;
+        let help = 'Experimental. Try the XTX shader and memory optimizations on a 20 GB RX 7900 XT. Changing this can rebuild shaders. Turn it off if you see glitches or crashes.';
+        if (!set.hasRx7900Xt) help = 'Saved for a 20 GB RX 7900 XT. The PC check hasn’t found one. This setting only applies when the game runs on that card.';
+        if (compatibility) help = saved ? 'Paused by Compatibility mode. Turn that mode off to resume.' : 'Turn off Compatibility mode to try this setting.';
+        h += srow(label, small(help), togHTML(saved && !compatibility, label,
+          'data-act="tog" data-set="rx7900XtTuning"', 'rx7900XtTuning', compatibility));
+      }
       h += '<h4 class="sgrp">Your graphics card</h4>';
       h += '<div class="srow col"><div class="sk"><span class="nm">' + esc(CARD_GEN[gen] || 'Fixes for this card') + '</span>' +
         small(fixes.length ? 'larp turns these on by itself for this card. An Extra switch for one of them replaces larp’s own.' :

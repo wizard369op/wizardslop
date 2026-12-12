@@ -432,6 +432,7 @@ mod tests {
         assert!(
             off.contains(&"AB_NOOP")
                 && off.contains(&"COMPATIBILITY")
+                && off.contains(&"RX_7900_XT_TUNING")
                 && !off.contains(&"TITLE_PRIORITY_CAP")
                 && !off.contains(&"PLAIN_SAVES"),
             "{off:?}"

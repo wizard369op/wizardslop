@@ -8,19 +8,26 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Playing with LARPSLOP 0.6.1
+## Playing with LARPSLOP 0.6.2
 
 Open `larpslop.exe`, choose your game folder on the first start, and press
 **Play**. The engine applies performance settings automatically. Keep your
-shader cache when updating from 0.6.0. This hotfix reuses it.
+shader cache when updating from 0.6.0 or 0.6.1.
 
 Use **Settings → Display** to pick a frame cap, resolution, upscaler and
 frame generation. The engine leaves these choices alone.
 
-**Settings → Caches → Keep playing while compiling** is back on by default
+**Settings → Caches → Keep playing while compiling** is on by default
 to reduce pauses during play. New objects may appear up to 1.5 seconds late
 while their shaders compile. Turn it off to wait for them. The launcher
 keeps any choice you saved in a previous version.
+
+On a **20 GB Radeon RX 7900 XT**, open **Settings → Advanced** and turn on
+**RX 7900 XT optimizations** to try the XTX shader and memory optimizations.
+This experimental switch is off by default. It leaves your graphics settings
+alone. Changing it may rebuild shaders on the next launch. If you see glitches
+or crashes, turn it off. Compatibility mode pauses it without losing your choice.
+See the [hardware checks and testing tips](https://github.com/wizard369op/wizardslop/blob/larpslop-0.6.2/docs/performance.md#rx-7900-xt-optimizations).
 
 If surfaces flash, textures change unexpectedly or the game crashes, close
 the game, turn on **Settings → Advanced → Compatibility mode** and try the

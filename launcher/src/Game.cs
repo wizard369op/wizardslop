@@ -571,6 +571,8 @@ namespace LarpSlop
         public static bool KeepPlayingWhileCompiling(Store store) { return store.Flag("skip_while_compiling", true); }
         public const string Compatibility = "LARP_COMPATIBILITY";
         public static bool CompatibilityMode(Store store) { return store.Flag("compatibility_mode", false); }
+        public const string XtTuning = "LARP_RX_7900_XT_TUNING";
+        public static bool Rx7900XtTuning(Store store) { return store.Flag("rx_7900_xt_tuning", false); }
 
         public static readonly string[][] Toggles = {
             new string[] { "skip_intro", "LARP_SKIP_INTRO" },
@@ -667,6 +669,7 @@ namespace LarpSlop
             if (KeepPlayingWhileCompiling(store)) e[PipelineSkip] = PipelineSkipMs;
             bool compatibility = CompatibilityMode(store);
             if (compatibility) e[Compatibility] = "1";
+            else if (Rx7900XtTuning(store)) e[XtTuning] = "1";
             if (dred || store.Flag("dred", false)) e[Dred] = "1";
             string ds = Dstorage(store);
             if (ds != DstorageDefault) e[DstorageGb] = ds;
@@ -706,6 +709,7 @@ namespace LarpSlop
                 if (name == "LARP_DATA_DIR" || name == "LARP_CACHE_DIR" || name == "LARP_GAME_DIR" || name == "LARP_PLAIN_SAVES" ||
                     name == "LARP_LOG" || name == "LARP_PIPELINE_PROGRESS") { Add(refused, name + ": set by the launcher"); continue; }
                 if (name == Compatibility) { Add(refused, name + " is controlled by the Compatibility mode switch"); continue; }
+                if (name == XtTuning) { Add(refused, name + " is controlled by the RX 7900 XT optimizations switch"); continue; }
                 if (compatibility && (Catalog.Tuned(name) || name == "LARP_SPLIT_READINESS"))
                 { Add(refused, name + " is paused by Compatibility mode"); continue; }
                 if (name == "LARP_RELAUNCHED_FROM") { Add(refused, name + ": larp's own"); continue; }
@@ -860,6 +864,27 @@ namespace LarpSlop
             profile.Set("extra", null);
             check("clean installation needs no manual switches", profile.Text("extra", "") == "" && !defaults.ContainsKey(Compatibility) &&
                   !defaults.ContainsKey("LARP_FRAME_SAMPLES") && !defaults.ContainsKey("LARP_UPSCALER") && !defaults.ContainsKey("LARP_FRAME_GENERATION"), null);
+            check("XT tuning requires a choice on new and existing installations", !Rx7900XtTuning(profile) &&
+                  !defaults.ContainsKey(XtTuning) && profile.Raw("rx_7900_xt_tuning") == null && Catalog.Find(XtTuning).Default == "off", null);
+            profile.Set("rx_7900_xt_tuning", true);
+            Dictionary<string, string> xt = ForRun(profile, null, null, null, null);
+            bool unchanged = xt.Count == defaults.Count + 1;
+            foreach (KeyValuePair<string, string> pair in defaults) unchanged &= Get(xt, pair.Key) == pair.Value;
+            check("XT tuning sends one request without changing other options", unchanged && Get(xt, XtTuning) == "1", null);
+            profile.Set("extra", "LARP_RAW_MAX=0\nLARP_RX_7900_XT_TUNING=0");
+            xt = ForRun(profile, null, null, null, null);
+            check("the XT switch controls the request and respects individual overrides", Get(xt, XtTuning) == "1" &&
+                  Get(xt, "LARP_RAW_MAX") == "0" && Note(profile.Text("extra", "")).Contains("RX 7900 XT optimizations"), null);
+            profile.Set("compatibility_mode", true);
+            xt = ForRun(profile, null, null, null, null);
+            check("compatibility pauses the XT request and overrides without losing the choice", Rx7900XtTuning(profile) &&
+                  !xt.ContainsKey(XtTuning) && !xt.ContainsKey("LARP_RAW_MAX") && Get(xt, Compatibility) == "1", null);
+            profile.Set("compatibility_mode", false);
+            check("leaving compatibility restores XT tuning", Get(ForRun(profile, null, null, null, null), XtTuning) == "1", null);
+            profile.Set("rx_7900_xt_tuning", false);
+            profile.Set("extra", "larp_rx_7900_xt_tuning=1");
+            check("Extra cannot silently opt in to XT tuning", !ForRun(profile, null, null, null, null).ContainsKey(XtTuning), null);
+            profile.Set("extra", null);
             bool native = true;
             List<string> old = new List<string>();
             foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)

@@ -504,6 +504,8 @@ namespace LarpSlop
             set["borderless"] = store.Flag("borderless", true);
             set["skipWhileCompiling"] = Switches.KeepPlayingWhileCompiling(store);
             set["compatibilityMode"] = Switches.CompatibilityMode(store);
+            set["hasRx7900Xt"] = Compat.HasRx7900Xt(pcFacts);
+            set["rx7900XtTuning"] = Switches.Rx7900XtTuning(store);
             set["minimizeOnPlay"] = store.Flag("minimize_on_play", true);
             set["audioLock"] = store.Flag("audio_lock", false);
             set["dspConvolveOff"] = store.Flag("dsp_convolve_off", false);
@@ -732,6 +734,7 @@ namespace LarpSlop
                 case "minimizeOnPlay": store.Set("minimize_on_play", value is bool && (bool)value); break;
                 // Settings, Advanced, Troubleshooting (Switches.ForRun)
                 case "compatibilityMode": store.Set("compatibility_mode", value is bool && (bool)value); break;
+                case "rx7900XtTuning": store.Set("rx_7900_xt_tuning", value is bool && (bool)value); break;
                 case "audioLock": store.Set("audio_lock", value is bool && (bool)value); break;
                 case "dspConvolveOff": store.Set("dsp_convolve_off", value is bool && (bool)value); break;
                 case "agilitySystem": store.Set("agility_system", value is bool && (bool)value); break;

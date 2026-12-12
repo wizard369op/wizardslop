@@ -20,6 +20,35 @@ experiment. Resolution, upscaling and the frame cap stay independent.
 The startup log lists options with automatic defaults. The device log reports
 whether adapter and spare heap defaults apply.
 
+## RX 7900 XT optimizations
+
+On a PC with a **20 GB Radeon RX 7900 XT**, open **Settings → Advanced**
+and turn on **RX 7900 XT optimizations** under **Performance**. The switch
+is experimental and off by default. The launcher saves your choice.
+Compatibility mode pauses it. If the picture changes unexpectedly or the
+game becomes unstable, turn the switch off and launch again.
+
+The engine checks the card actually rendering the game. The switch has no
+effect on an XTX, a GRE or another model. It requires AMD device 744c with
+20 GiB of dedicated memory (within 512 MiB), wave sizes 32 and 64, and
+byte-offset views. The launcher sends `LARP_RX_7900_XT_TUNING=1` for this
+choice. Use the same variable for a direct engine launch. Existing overrides
+for individual performance options still take priority.
+
+The XT uses the same shader, pipeline and memory defaults as the XTX when
+eligible. It keeps the wider arithmetic for one matrix shader unless the
+driver is 32.0.32029.2010 and supports native 16-bit operations. Spare
+upload heaps and pooled copies still require 4 GiB of available system
+memory at startup. The switch leaves the normal texture checks, graphics
+quality, frame cap and frame generation settings alone.
+
+Look for `xt_requested=true` and `xt_active=true` on the performance line
+in the session log. `spare_heaps` reports memory eligibility. The separate
+native binary16 line reports whether that arithmetic was enabled.
+Changing the switch may recompile shaders. Keep your cache, let compilation
+finish and compare the same route with the same graphics settings after
+loading. Check for missing objects, flicker and pauses as well as frame rate.
+
 ## Individual tests
 
 - **Isolate a hitch.** Set `LARP_HITCH_MS=50` and compare slow frames with
