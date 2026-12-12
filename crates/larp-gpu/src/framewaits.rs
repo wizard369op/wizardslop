@@ -34,6 +34,8 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+mod threads;
+
 /// A call of the title's into the layer that its frame's threads make.
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -83,13 +85,13 @@ const SLICES: usize = 48;
 /// since the last report.
 static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] = [const { [const { AtomicU64::new(0) }; SLICES] }; 2];
 
-/// When the title's last present began, in [`now`]'s nanoseconds.
+/// When the title's last present began, in [`clock`]'s nanoseconds.
 static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds since the first look at the clock here.
-fn now() -> u64 {
+pub(crate) fn clock(at: Instant) -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
-    FIRST.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    at.saturating_duration_since(*FIRST.get_or_init(|| at)).as_nanos() as u64
 }
 
 /// `what` happens now.
@@ -97,7 +99,17 @@ pub(crate) fn happened(what: Then) {
     if !crate::cardzones::times() {
         return;
     }
-    let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
+    let ns = clock(Instant::now());
+    use crate::hitch::activity::{Event, command};
+    let event = match what {
+        Then::Draw => {
+            threads::record();
+            Event::Draw
+        }
+        Then::Execute => Event::Execute,
+    };
+    command(event, ns);
+    let ms = ns.saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
     AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
 }
 
@@ -119,6 +131,16 @@ thread_local! {
 /// A call being timed ([`call`]).
 pub(crate) struct Timed(Option<(Call, Instant)>);
 
+impl Timed {
+    /// Reuse the clock read at entry to an instrumented ExecuteCommandLists.
+    pub(crate) fn request(&self) -> Option<Instant> {
+        match self.0 {
+            Some((Call::Execute, at)) => Some(at),
+            _ => None,
+        }
+    }
+}
+
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
@@ -126,7 +148,7 @@ pub(crate) fn call(what: Call) -> Timed {
         return Timed(None);
     }
     match what {
-        Call::Present => PRESENT_AT.store(now(), Relaxed),
+        Call::Present => PRESENT_AT.store(clock(Instant::now()), Relaxed),
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
@@ -138,6 +160,7 @@ impl Drop for Timed {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
+        threads::finished(what, us);
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);
@@ -264,6 +287,9 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     }
     sleep();
     let returned = Instant::now();
+    if ms == 0 {
+        threads::yielded();
+    }
     sums[0].fetch_add(1, Relaxed);
     sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
@@ -313,6 +339,7 @@ fn sleeps(frames: f64) {
 /// Behind the report of the card's time: the sums here since the last
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
+    threads::report(frames);
     sleeps(frames);
     // A frame's count in each millisecond, as far as the last that has one.
     let by_ms = |what: Then, decimals: usize| {

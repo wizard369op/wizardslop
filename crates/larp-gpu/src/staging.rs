@@ -1,7 +1,7 @@
 //! Upload memory for bytes the CPU sends to buffers in the card's memory.
 //! A user cuts a piece of `n` bytes, writes the bytes into it, and queues a
 //! copy out of it; the submission that takes the copy marks the piece taken
-//! by its number. Pieces are cut from arenas of [`ARENA`] bytes, and an arena
+//! by its number. Pieces are cut from arenas of at most [`ARENA`] bytes, and an arena
 //! is cut from again once nothing waits in it and the highest submission
 //! that took a piece of it has finished. A piece of more than
 //! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
@@ -28,9 +28,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
+mod placement;
+
+pub(crate) use placement::Traffic;
+
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
-/// An upload of more than this gets a buffer of its own.
+/// Ordinary uploads of more than this get a buffer of their own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -61,6 +65,7 @@ struct Arena {
 /// A user's arenas.
 pub(crate) struct Staging {
     arenas: Vec<Arena>,
+    traffic: Traffic,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -77,22 +82,22 @@ unsafe impl Send for Staging {}
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
-    pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+    pub(crate) const fn new(traffic: Traffic, name: &'static str, made: fn(bool, u64)) -> Staging {
+        Staging { traffic, arenas: Vec::new(), current: None, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
+    /// over the traffic class's limit. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        let want = |own| Want { len, own, name, made, traffic: self.traffic };
+        if len > self.traffic.max_piece() {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > self.traffic.capacity()) {
             let finished = crate::host::finished();
             let current = self.current;
             let free = self
@@ -114,7 +119,7 @@ impl Staging {
     /// to the arenas, becomes the current one if that has no room for the
     /// piece, and the piece is cut from the current one. `Err(made)`, with
     /// nothing changed, where `made` cannot hold the piece (an arena for a
-    /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
+    /// piece over its limit, an undersized arena, a buffer of its own shorter than
     /// `len`): never for the `len` of the [`Want`] it was made for. The
     /// caller drops it with its lock let go.
     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
@@ -124,12 +129,12 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if len > self.traffic.max_piece() || made.len < self.traffic.capacity() {
             return Err(made);
         }
         self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > self.traffic.capacity()) {
             self.current = Some(self.arenas.len() - 1);
         }
         Ok(self.cut_current(piece))
@@ -157,8 +162,15 @@ impl Staging {
         let at = a.used;
         a.used += piece;
         a.waiting += 1;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`self.traffic.capacity()` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    /// The caller takes *all* pending pieces in this staging in one
+    /// submission, including any moved into another queue. No producer
+    /// can be between cutting a piece and publishing it at this point.
+    pub(crate) fn taken_all(&mut self, number: u64) -> usize {
+        self.arenas.iter_mut().map(|a| finish_all(&mut a.waiting, &mut a.sent_in, number)).sum()
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
@@ -173,9 +185,39 @@ impl Staging {
     }
 }
 
+fn finish_all(waiting: &mut u32, sent_in: &mut u64, number: u64) -> usize {
+    let n = std::mem::take(waiting);
+    if n != 0 {
+        *sent_in = (*sent_in).max(number);
+    }
+    n as usize
+}
+
+#[cfg(test)]
+#[test]
+fn taking_all_has_the_same_retirement_fence_as_individual_pieces() {
+    for n in [0, 1, 17, 8192] {
+        for old in [0, 9, 11, 20] {
+            let (mut pending, mut fence) = (n, old);
+            assert_eq!(finish_all(&mut pending, &mut fence, 11), n as usize);
+            assert_eq!(pending, 0);
+            assert_eq!(finish_all(&mut pending, &mut fence, 21), 0);
+            let mut serial = old;
+            for _ in 0..n {
+                serial = serial.max(11);
+            }
+            assert_eq!(fence, serial);
+            pending = 3;
+            assert_eq!(finish_all(&mut pending, &mut fence, 22), 3);
+            assert_eq!(fence, 22);
+        }
+    }
+}
+
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
 /// its own of `len` bytes.
 pub(crate) struct Want {
+    traffic: Traffic,
     len: u64,
     own: bool,
     name: &'static str,
@@ -187,8 +229,14 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let bytes = if self.own { self.len } else { self.traffic.capacity() };
+        let local = !self.own && self.traffic.try_card();
+        let pool = crate::hostmem::Pool::Upload;
+        let card = if local { host.card_mapped_buffer(pool, bytes) } else { None };
+        if local {
+            self.traffic.made(card.is_some());
+        }
+        let (buffer, data) = card.or_else(|| host.upload_buffer(pool, bytes))?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());

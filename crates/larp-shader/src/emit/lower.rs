@@ -332,6 +332,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: final packed primitive on each path when each lane owns
+    /// exactly one slot. Guarded writes are recorded in their own block.
+    corner_writes: Option<Vec<(usize, V)>>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -3017,6 +3020,7 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            corner_writes: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3810,6 +3814,15 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.settle_left()?;
+        if let Some(corner_writes) = self.corner_writes.take() {
+            // Until the first export the primitive has the original
+            // degenerate indices. Only the last write on a path survives.
+            let z = self.s.m.i32(0);
+            let flat = self.mesh_thread();
+            for (b, word) in self.s.m.at_returns(&corner_writes, z) {
+                self.packed_indices(b, flat, word);
+            }
+        }
         // A join made after the joins were filled would go out with no edge, which the host's
         // converter faults on: the program is refused instead.
         if !(self.pending_masks.is_empty()
@@ -5100,12 +5113,92 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    /// Native binary16 operations whose inputs are already half words.
+    /// On gfx1100 with precise arithmetic, a signalling NaN can leave
+    /// its quiet bit clear. Restore it without changing sign or payload.
+    /// Use only for adds, subtracts and multiplies. Keep multiply-adds
+    /// widened, as their intermediate rounding can make a difference.
+    fn native_pair(&mut self, op: Bin, a: V, b: V) -> V {
+        debug_assert!(matches!(op, Bin::Add | Bin::Sub | Bin::Mul));
+        let c = self.cur;
+        let int = self.s.m.int(16);
+        let half = self.s.m.half();
+        self.s.flags |= flags::NATIVE_HALF;
+        let a = self.s.m.cast(c, Cast::Trunc, a, int);
+        let b = self.s.m.cast(c, Cast::Trunc, b, int);
+        let a = self.s.m.cast(c, Cast::Bitcast, a, half);
+        let b = self.s.m.cast(c, Cast::Bitcast, b, half);
+        let r = self.s.m.bin(c, op, a, b);
+        let r = self.s.m.cast(c, Cast::Bitcast, r, int);
+        let r = self.s.m.cast(c, Cast::ZExt, r, self.s.t.i32);
+        let mask = self.s.m.i32(0x7fff);
+        let mag = self.s.m.bin(c, Bin::And, r, mask);
+        let inf = self.s.m.i32(0x7c00);
+        let nan = self.s.m.cmp(c, pred::IUGT, mag, inf);
+        let bit = self.s.m.i32(0x200);
+        let quiet = self.s.m.bin(c, Bin::Or, r, bit);
+        self.s.m.select(c, nan, quiet, r)
+    }
+
+    /// Round a binary32 result to binary16, nearest with ties to even.
+    /// For a magnitude below 2^-14, adding 1/2 in binary32 has spacing
+    /// 2^-24, exactly the desired subnormal unit. The low eleven bits
+    /// hold the rounded count, including a carry into the least normal.
+    /// Binary32 subnormals round to zero with either host denorm mode.
+    /// Keep this add precise. The sign and NaN payload come from the
+    /// original integer, independent of any hardware NaN handling.
+    fn half_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let (k13, k16) = (self.s.m.i32(13), self.s.m.i32(16));
+        let m = self.s.m.i32(0x7fff_ffff);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let shift = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = self.s.m.i32(0x8000);
+        let sign = self.s.m.bin(c, Bin::And, shift, m);
+
+        // The exponent adjustment is an even number of half ULPs, so
+        // the retained low bit can be taken before rebiasing.
+        let hi = self.s.m.bin(c, Bin::LShr, a, k13);
+        let one = self.s.m.i32(1);
+        let lsb = self.s.m.bin(c, Bin::And, hi, one);
+        let bias = self.s.m.i32(0xc800_0fff);
+        let up = self.s.m.bin(c, Bin::Add, a, bias);
+        let up = self.s.m.bin(c, Bin::Add, up, lsb);
+        let wide = self.s.m.bin(c, Bin::LShr, up, k13);
+        let inf = self.s.m.i32(0x7c00);
+        let overflow = self.s.m.cmp(c, pred::IUGE, wide, inf);
+        let normal = self.s.m.select(c, overflow, inf, wide);
+
+        let abs = self.as_float(a);
+        let magic = self.s.m.f32(0.5f32.to_bits());
+        let rounded = self.s.m.bin(c, Bin::Add, abs, magic);
+        let bits = self.as_int(rounded);
+        let low = self.s.m.i32(0x7ff);
+        let den = self.s.m.bin(c, Bin::And, bits, low);
+        let least = self.s.m.i32(0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, least);
+        let finite = self.s.m.select(c, small, den, normal);
+
+        let infinity = self.s.m.i32(0x7f80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let m = self.s.m.i32(0x1ff);
+        let payload = self.s.m.bin(c, Bin::And, hi, m);
+        let quiet = self.s.m.i32(0x7e00);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let result = self.s.m.select(c, is_nan, nan, finite);
+        self.s.m.bin(c, Bin::Or, result, sign)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && self.s.matrix_round {
+            return self.half_nearest(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6438,6 +6531,10 @@ impl<'a> Lower<'a> {
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
+        if super::single_mesh_export(threads, mesh.max_vertices, mesh.max_primitives) {
+            self.corner_writes = Some(Vec::new());
+            return Ok(());
+        }
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
         // past the lanes (a count of 256 with 128 lanes): lane n culls
@@ -8179,6 +8276,50 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Read the dwords of one scalar buffer instruction, either into the
+    /// destination registers or into the buffer arm of a guarded load.
+    fn scalar_raw(&mut self, h: V, addr: V, shift: Option<V>, count: u32, mut put: impl FnMut(&mut Self, u32, V)) {
+        let folded = shift.filter(|_| self.s.scalar_loads);
+        let fixed = folded.and_then(|_| self.s.m.int_value(addr));
+        let mut k = 0;
+        while k < count {
+            let b = self.cur;
+            // An offset can wrap *between* dwords. Add the word's offset
+            // first, then apply the shift and bound, in both forms.
+            let byte = if let Some(base) = fixed {
+                self.s.m.i32((base as u32).wrapping_add(4 * k))
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            let (r, words) = if let Some(s) = folded {
+                self.s.scalar_read(b, h, s, byte, count - k)
+            } else {
+                let a = match shift {
+                    Some(s) => self.s.shifted(b, byte, s),
+                    None => byte,
+                };
+                let mask = self.s.m.i8(1);
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let r = self.s.op(
+                    b,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, u, mask, al],
+                );
+                (r, 1)
+            };
+            for word in 0..words {
+                let x = self.s.m.extract(b, r, word);
+                let x = self.as_int(x);
+                put(self, k + word, x);
+            }
+            k += words;
+        }
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -8261,29 +8402,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let mut raw = Vec::with_capacity(count as usize);
+            self.scalar_raw(h, addr, shift, count, |_, _, x| raw.push((x, zero)));
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8306,27 +8426,9 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
-            }
+            self.scalar_raw(h, addr, shift, count, |lower, k, x| {
+                lower.write(inst, Reg::S(code + k as u8), x, None);
+            });
             return Ok(());
         }
         let constant = match addr {
@@ -9288,6 +9390,11 @@ impl<'a> Lower<'a> {
     fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
         let c = self.cur;
         let k = self.s.m.i32(row << 4);
+        if self.s.scalar_loads && row <= super::shader::INLINE_ROW {
+            let (r, words) = self.s.scalar_read(c, h, at, k, 4);
+            debug_assert_eq!(words, 4);
+            return r;
+        }
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
@@ -9471,25 +9578,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
-        // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
+        let r = self.s.table_read(c, super::shader::SLOT_STRIDES, slot);
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);
@@ -9541,39 +9630,9 @@ impl<'a> Lower<'a> {
     /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
     fn shift_at(&mut self, index: V) -> V {
         let c = self.cur;
-        // Inside the table whatever the index: a root view has no bounds of
-        // its own (the heap's slots all lie below its end).
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
+        let r = self.s.table_read(c, super::shader::SLOT_SHIFTS, index);
         let f = self.s.m.extract(c, r, 0);
         self.as_int(f)
-    }
-
-    /// The byte offset `off` through a raw view that begins `shift` bytes
-    /// early, in the current block: `off + shift`, or `off` itself where the
-    /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
-    /// 0), lies outside the console's view and outside the host's, and must
-    /// not wrap onto the bytes the host's view has before the console's.
-    fn shifted(&mut self, off: V, shift: V) -> V {
-        let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -9728,6 +9787,11 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::view_title_limit`], a null slot).
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
         let c = self.cur;
+        if !sampler && root == RootType::Table {
+            let r = self.s.table_read(c, super::shader::SLOT_TABLES, addr);
+            let f = self.s.m.extract(c, r, 0);
+            return self.as_int(f);
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
         if sampler {
@@ -9735,24 +9799,6 @@ impl<'a> Lower<'a> {
         }
         let i32t = self.s.t.i32;
         match root {
-            RootType::Table => {
-                let two = self.s.m.i32(2);
-                let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
-            }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
                 limit => {
@@ -11287,6 +11333,21 @@ impl<'a> Lower<'a> {
             return float_result(self, f);
         }
         if float2.contains(&name) {
+            if self.s.native_pairs && self.mode16 != Some(3) && !v.clamp && v.omod == 0 && v.abs == 0 && v.neg == 0 {
+                let op = match name {
+                    "v_add_f16" => Some(Bin::Add),
+                    "v_sub_f16" | "v_subrev_f16" => Some(Bin::Sub),
+                    "v_mul_f16" => Some(Bin::Mul),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    let a = self.half_src(inst, 0)?;
+                    let b = self.half_src(inst, 1)?;
+                    let (a, b) = if name == "v_subrev_f16" { (b, a) } else { (a, b) };
+                    let word = self.native_pair(op, a, b);
+                    return self.write_half(inst, word, guard);
+                }
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
@@ -11580,6 +11641,18 @@ impl<'a> Lower<'a> {
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
+            if self.s.native_pairs
+                && self.mode16 != Some(3)
+                && !v.clamp
+                && (if high { v.neg_hi } else { v.neg }) == 0
+                && matches!(op, "add_f16" | "mul_f16")
+            {
+                let a = self.packed_src(inst, 0, high, true)?;
+                let b = self.packed_src(inst, 1, high, true)?;
+                let op = if op == "add_f16" { Bin::Add } else { Bin::Mul };
+                halves.push(self.native_pair(op, a, b));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
@@ -13564,7 +13637,7 @@ impl<'a> Lower<'a> {
             && index.is_none()
             && let Some(shift) = self.view_shift(src)?
         {
-            off = self.shifted(off, shift);
+            off = self.s.shifted(self.cur, off, shift);
         }
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
@@ -14135,6 +14208,11 @@ impl<'a> Lower<'a> {
         };
         let at = self.begin_guarded(guard);
         let c = self.cur;
+        if let Some(corner_writes) = self.corner_writes.as_mut() {
+            corner_writes.push((c, x));
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
@@ -14165,6 +14243,23 @@ impl<'a> Lower<'a> {
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    fn packed_indices(&mut self, c: usize, flat: V, word: V) {
+        let reject = self.s.m.i32(super::mesh_invalid_bits(super::corner_index_mask()));
+        let z = self.s.m.i32(0);
+        let bad = self.s.m.bin(c, Bin::And, word, reject);
+        let ok = self.s.m.cmp(c, pred::EQ, bad, z);
+        let safe = self.s.m.select(c, ok, word, z);
+        let low = self.s.m.i32(127);
+        let mut corners = [flat, z, z, z];
+        for (i, value) in corners[1..].iter_mut().enumerate() {
+            let shift = self.s.m.i32(i as u32 * 10);
+            let shifted = self.s.m.bin(c, Bin::LShr, safe, shift);
+            *value = self.s.m.bin(c, Bin::And, shifted, low);
+        }
+        let void = self.s.t.void;
+        self.s.op(c, "emitIndices", Attr::NoUnwind, void, 169, &corners);
     }
 
     /// The per-vertex arbitrary row no mesh output entry names but one
@@ -14830,4 +14925,62 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+// Test the arithmetic used by half_nearest independently of a GPU.
+// Adjacent half values and all their midpoints are exact binary32s.
+// The value just beyond the last finite half is used only to find
+// the overflow midpoint at 65520.
+#[cfg(test)]
+mod nearest_half_tests {
+    fn compact(x: u32) -> u32 {
+        let a = x & 0x7fff_ffff;
+        let hi = a >> 13;
+        let normal = (a.wrapping_add(0xc800_0fff).wrapping_add(hi & 1) >> 13).min(0x7c00);
+        let small = (f32::from_bits(a) + 0.5).to_bits() & 0x7ff;
+        let magnitude = match a {
+            0..=0x387f_ffff => small,
+            0x3880_0000..=0x7f80_0000 => normal,
+            _ => 0x7e00 | (hi & 511),
+        };
+        ((x >> 16) & 0x8000) | magnitude
+    }
+
+    fn check(bits: u32, half: u32) {
+        assert_eq!(compact(bits), half, "positive {bits:08x}");
+        assert_eq!(compact(bits | 0x8000_0000), half | 0x8000, "negative {bits:08x}");
+    }
+
+    #[test]
+    fn both_neighbors_of_every_tie_round_in_the_correct_direction() {
+        let value = |h: u32| {
+            if h < 1024 {
+                h as f32 / 16_777_216.0
+            } else {
+                f32::from_bits(0x3800_0000 + (h << 13))
+            }
+        };
+        for h in 0..0x7c00 {
+            let a = value(h);
+            let mid = ((a + value(h + 1)) * 0.5).to_bits();
+            check(a.to_bits(), h);
+            check(mid - 1, h);
+            check(mid, h + (h & 1));
+            check(mid + 1, h + 1);
+        }
+    }
+
+    #[test]
+    fn tiny_values_overflow_and_nan_payloads() {
+        check(1, 0);
+        check(0x007f_ffff, 0);
+        check(0x0080_0000, 0);
+        check(0x7f7f_ffff, 0x7c00);
+        check(0x7f80_0000, 0x7c00);
+        for high in 0..1024 {
+            for tail in [1, 0x1fff] {
+                check(0x7f80_0000 | (high << 13) | tail, 0x7e00 | high);
+            }
+        }
+    }
 }

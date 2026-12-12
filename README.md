@@ -8,6 +8,28 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
+## Playing with LARPSLOP 0.6.0
+
+Open `larpslop.exe`, choose your game folder on the first start, and press
+**Play**. The engine applies performance settings automatically. The first
+start after an upgrade can take longer while shaders compile.
+
+Use **Settings → Display** to pick a frame cap, resolution, upscaler and
+frame generation. The engine leaves these choices alone. By default,
+new objects wait until their shaders are ready. **Keep playing while
+compiling** in **Settings → Caches** can skip them temporarily if you prefer.
+The launcher keeps an explicit choice from an earlier version.
+
+If surfaces flash, textures change unexpectedly or the game crashes, close
+the game, turn on **Settings → Advanced → Compatibility mode** and try the
+same scene again. This restores the earlier performance paths and pauses
+their overrides. Switching modes can trigger a shader rebuild. Turn the
+switch off to restore automatic tuning and your saved overrides.
+
+**Extra switches** is optional. A clean setup needs no entries. If you
+saved overrides in an older version, the launcher shows them here for
+review. Display overrides in this box still take priority.
+
 ## Credits
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
@@ -16,6 +38,9 @@ developer or publisher.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
+- [SousaTrashBin's larp RC6](https://github.com/SousaTrashBin/larp/releases/tag/v1.3.0-experimental-rc.6)
+  informed the descriptor tracking, texture copies and buffer allocation
+  changes here, including Jaxe's work on command recording and dispatches.
 
 ## LARPSLOP
 
@@ -84,13 +109,13 @@ of the game.
   the game covers the whole screen without a frame as it starts
   (`LARP_BORDERLESS=1`). Off, it opens in a window. Alt+Enter still switches
   between the two.
-- Settings, Caches, Keep playing while compiling (from 0.4.1, on from the
-  start). When something new comes into view and its pipeline isn't
-  compiled yet, the game keeps going and leaves that thing out for 1.5 s at
-  most (`LARP_PIPELINE_SKIP_MS=1500`). Before, the whole game froze until the
-  pipeline was ready. This never applies at the menu, to compute pipelines,
-  or while more than 32 pipelines are being made. Off, the game waits as
-  before.
+- **Settings → Caches → Keep playing while compiling** is off by default
+  from 0.6.0. The launcher keeps any explicit choice from an older version.
+  Normally the game waits for a new object's pipeline to finish compiling.
+  Turning this on lets the game continue without that object for up to
+  1.5 seconds (`LARP_PIPELINE_SKIP_MS=1500`). This applies only during play,
+  excludes compute pipelines and stops while more than 32 pipelines are
+  being made.
 - From 0.5 larp spends less time on the PC's side of each frame: memory comes
   from mimalloc, textures are made on the worker that unpacks them, the
   copies' fence is signalled sooner, lists sent ahead of a submission go in
@@ -132,9 +157,9 @@ of the game.
     them all to one zip that Import takes back.
   - Settings, Controls: up to three keys for an action, No key, and a search.
   - Settings, Caches: a size cap for the stream cache, and Clear.
-  - Settings, Advanced: what larp turns on by itself for your card, switches
-    to add with one click, and a note on any line in the Extra switches larp
-    does not read or reads differently.
+  - **Settings → Advanced** includes Compatibility mode, the automatic
+    settings for your card and optional Extra switches. The launcher flags
+    lines it cannot use and overrides paused by Compatibility mode.
   - After a crash: a short summary to copy into a chat or a bug report, and
     one more start with the card's crash data on (`LARP_D3D12_DRED=1`).
   - The release notes in the update dialog; an icon in the notification area
@@ -371,6 +396,24 @@ Kits, else `dxc` on the path).
 cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
+
+## High-resolution rendering
+
+Large compute passes can exceed the size of a single dispatch and leave
+part of the image unfinished. When FSR, DLSS or XeSS reports an internal
+render size above 4,000,000 pixels, the renderer automatically splits more
+of these passes into smaller dispatches. The output resolution alone
+doesn't determine whether this happens.
+
+In the launcher's **Extra switches**, use `LARP_SPLIT_UNREAD=1` to force
+this behavior at any size, including with the game's built-in renderer.
+Extra dispatches can cost GPU time. Use `LARP_SPLIT_UNREAD=0` to restore
+the previous limits or remove the switch to return to automatic selection.
+
+## Diagnostics
+
+The source tree includes frame timing, memory and image checks in
+`docs/performance.md`. Detailed frame logging is off by default.
 
 ## License
 

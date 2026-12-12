@@ -130,6 +130,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::history::History;
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;
 
@@ -143,9 +144,6 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
-/// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -574,10 +572,10 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// Changes of the host copies buffer views find by address, with the
+/// affected ranges for [`changes_in`] and [`met_since`].
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGES: Mutex<History<(u64, u64)>> = Mutex::new(History::new());
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -593,11 +591,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        SEQ.store(log.push((start, end)), SeqCst);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -707,11 +701,7 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    CHANGES.lock().unwrap_or_else(|e| e.into_inner()).between(after, upto)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -725,10 +715,9 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+/// stamp is too old to check cheaply.
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    CHANGES.lock().unwrap_or_else(|e| e.into_inner()).met_since(stamp, range)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps

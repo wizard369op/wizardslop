@@ -15,6 +15,8 @@
 use std::cell::RefCell;
 use larp_tracy::Zone;
 
+pub(crate) mod times;
+
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
@@ -40,7 +42,10 @@ pub(crate) enum Place {
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots,
     PiecesSend,
+    MipSend,
     TextureSend,
+    TextureSlots,
+    OpenObjects,
     SmallSend,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
@@ -106,7 +111,10 @@ fn of(place: Place) -> Zone {
         Place::Flush => at!("submit: flushes"),
         Place::Snapshots => at!("submit: snapshots"),
         Place::PiecesSend => at!("submit: pieces_send"),
+        Place::MipSend => at!("submit: mip handles"),
         Place::TextureSend => at!("submit: texture_send"),
+        Place::TextureSlots => at!("submit: texture slots"),
+        Place::OpenObjects => at!("submit: objects with open locks"),
         Place::SmallSend => at!("submit: small_send"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),

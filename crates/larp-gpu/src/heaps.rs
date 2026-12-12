@@ -537,7 +537,7 @@ pub(crate) fn counts() -> [u64; 5] {
 
 // ------------------------------------------------------------ heap ahead
 
-// `LARP_HEAP_AHEAD=report|1` (off by default; unset, one cached load at a
+// `LARP_HEAP_AHEAD=report|1` (automatic on tested hosts, one cached load at a
 // heap's making and at a cut that finds room).
 //
 // Long-session traces showed 35 of 56 host calls of 20 ms+ were makes of a
@@ -579,12 +579,12 @@ fn upload_bound() -> u64 {
     })
 }
 
-/// `LARP_HEAP_AHEAD_UPLOAD_HEAPS` (default 4, 0-64): upload heaps made at
+/// `LARP_HEAP_AHEAD_UPLOAD_HEAPS` (7 with spare memory on tested hosts, otherwise 4, 0-64): upload heaps made at
 /// start by the worker, before the world (`1`), within the bound.
 fn upload_stock() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("LARP_HEAP_AHEAD_UPLOAD_HEAPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4).min(64)
+        crate::tuning::value("LARP_HEAP_AHEAD_UPLOAD_HEAPS").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4).min(64)
     })
 }
 
@@ -720,9 +720,9 @@ fn making_turn(kind: Kind) -> Option<MakingGuard> {
 fn ahead_mode() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
-        let m = match std::env::var("LARP_HEAP_AHEAD").as_deref().map(str::trim) {
-            Ok("report") => 1,
-            Ok("1") => 2,
+        let m = match crate::tuning::value("LARP_HEAP_AHEAD").as_deref().map(str::trim) {
+            Some("report") => 1,
+            Some("1") => 2,
             _ => 0,
         };
         if m != 0 {
@@ -966,28 +966,52 @@ fn ahead_make(kind: Kind) -> bool {
     true
 }
 
+fn stock_needed(held: u64, want: u64, bound: u64) -> bool {
+    held / HEAP < want && bound.saturating_sub(held) >= HEAP
+}
+
+#[test]
+fn upload_stock_counts_the_heap_just_made_and_respects_the_bound() {
+    assert!(!stock_needed(0, 0, 8 * HEAP));
+    assert!(stock_needed(HEAP, 4, 8 * HEAP));
+    assert!(stock_needed(3 * HEAP, 4, 4 * HEAP));
+    assert!(!stock_needed(4 * HEAP, 4, 8 * HEAP));
+    assert!(!stock_needed(4 * HEAP, 8, 5 * HEAP - 1));
+    assert!(!stock_needed(7 * HEAP, 8, 4 * HEAP));
+}
+
 /// The worker's start (`1`): the upload kind stocked with
 /// [`upload_stock`] empty heaps, within its bound, before the world loads.
 /// Made with the kind's making held, one at a time.
 fn upload_prestock() {
     let want = upload_stock() as u64;
     let Some(host) = crate::host::host() else { return };
+    let k = Kind::Upload as usize;
     for _ in 0..want {
-        let held = {
-            let pools = pools();
-            held_bytes(&pools[Kind::Upload as usize])
-        };
-        if held / HEAP >= want || held + HEAP > upload_bound() {
-            break;
-        }
+        // The first take starts the worker, then often wins the race for
+        // the first upload heap. A busy maker means to recheck the stock
+        // after that heap arrives. Only the worker waits here and the
+        // condvar releases MAKING. Never start a second heap on timeout.
         let _making = {
             let mut m = MAKING.lock().unwrap_or_else(|e| e.into_inner());
-            if m[Kind::Upload as usize] {
+            let began = std::time::Instant::now();
+            while m[k] && began.elapsed() < std::time::Duration::from_secs(1) {
+                m = MADE_CV.wait_timeout(m, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if m[k] {
                 break;
             }
-            m[Kind::Upload as usize] = true;
-            MakingGuard(Kind::Upload as usize)
+            m[k] = true;
+            MakingGuard(k)
         };
+        {
+            let pools = pools();
+            let pool = &pools[k];
+            let held = held_bytes(pool);
+            if pool.refused || !stock_needed(held, want, upload_bound()) {
+                break;
+            }
+        }
         let desc = heap_desc(Kind::Upload);
         let mut heap: Option<ID3D12Heap> = None;
         let began = std::time::Instant::now();

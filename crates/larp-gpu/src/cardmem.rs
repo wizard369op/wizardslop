@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod heapstats;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +183,13 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// The figures of the last look, as they are: no look is made, so nothing
+/// a look resets moves (for a reader off the frame, `heapstats`' thread).
+/// `None`: no look yet, or the system reported none.
+pub(crate) fn held() -> Option<Figures> {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`

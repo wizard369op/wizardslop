@@ -183,3 +183,43 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+// One pool's figures for the heap stats line (`larp_gpu::cardmem::heapstats`), as the allocator's
+// `DetailedStatistics` gives them, every field 64 bits wide. With no pieces, `largest_piece` is 0;
+// with no free range, `largest_free` is 0.
+struct LarpPoolFigures {
+    UINT64 blocks;
+    UINT64 pieces;
+    UINT64 block_bytes;
+    UINT64 piece_bytes;
+    UINT64 free_ranges;
+    UINT64 largest_free;
+    UINT64 largest_piece;
+};
+
+// The three pools' figures, in `Heaps::pools`' order, and the allocator's heaps of the card's own
+// memory, all of them (`all`: their count, bytes and the bytes of the pieces taken, the allocator's own
+// counts, as `larp_d3d12ma_bytes`'; a texture larger than a heap is a heap of its own there). A pass
+// over every piece and free range of each pool's heaps (`Pool::CalculateStatistics`), under that
+// pool's read lock, one pool at a time: a placement in the pool waits for it. For the heap stats
+// thread, never a frame.
+extern "C" void larp_d3d12ma_pool_walk(Heaps* heaps, LarpPoolFigures* out, UINT64* all) {
+    for (int i = 0; i < 3; ++i) {
+        D3D12MA::DetailedStatistics s = {};
+        heaps->pools[i]->CalculateStatistics(&s);
+        LarpPoolFigures f = {};
+        f.blocks = s.Stats.BlockCount;
+        f.pieces = s.Stats.AllocationCount;
+        f.block_bytes = s.Stats.BlockBytes;
+        f.piece_bytes = s.Stats.AllocationBytes;
+        f.free_ranges = s.UnusedRangeCount;
+        f.largest_free = s.UnusedRangeSizeMax;
+        f.largest_piece = s.AllocationSizeMax;
+        out[i] = f;
+    }
+    D3D12MA::Budget own = {};
+    heaps->allocator->GetBudget(&own, nullptr);
+    all[0] = own.Stats.BlockCount;
+    all[1] = own.Stats.BlockBytes;
+    all[2] = own.Stats.AllocationBytes;
+}

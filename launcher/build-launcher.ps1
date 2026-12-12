@@ -140,7 +140,9 @@ foreach ($line in $rs -split "`n") {
         $entries.Add(('new Entry("LARP_{0}", "{1}", "{2}", {3})' -f $Matches[2], $Matches[3], $Matches[1], (& $cs $Matches[5] ($Matches[4] -eq 'r'))))
     } elseif ($l -match ('^value\("([A-Z0-9_]+)",\s*(r?)' + $str.Substring(2) + ',\s*(r?)' + $str.Substring(2) + '\),?$')) {
         $entries.Add(('new Entry("LARP_{0}", "Value", {1}, {2})' -f $Matches[1], (& $cs $Matches[3] ($Matches[2] -eq 'r')), (& $cs $Matches[5] ($Matches[4] -eq 'r'))))
-    } elseif ($l -match '^(off|on|value)\(') { throw "catalog.rs: a switch line not read: $l" }
+    } elseif ($l -match ('^tuned\("([A-Z0-9_]+)",\s*(\w+),\s*(?:Runtime|Adapter|Memory),\s*"[^"]+",\s*(r?)' + $str.Substring(2) + '\),?$')) {
+        $entries.Add(('new Entry("LARP_{0}", "{1}", "auto", {2}, true)' -f $Matches[1], $Matches[2], (& $cs $Matches[4] ($Matches[3] -eq 'r'))))
+    } elseif ($l -match '^(off|on|value|tuned)\(') { throw "catalog.rs: a switch line not read: $l" }
 }
 # (a change of catalog.rs's form must not ship an empty table)
 if ($entries.Count -lt 100) { throw "catalog.rs: only $($entries.Count) switches read (over 100 expected)." }

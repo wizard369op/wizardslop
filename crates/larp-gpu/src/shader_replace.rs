@@ -186,6 +186,12 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash.to_owned(), stage))
 }
 
+/// A replacement may change the interface compared with the stored
+/// title container. Exclude such programs from speculative warmup.
+pub(crate) fn available(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.

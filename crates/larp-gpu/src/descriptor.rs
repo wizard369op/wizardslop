@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+mod history;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
@@ -643,14 +644,46 @@ thread_local! {
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Try shorter searches while constructing draw and dispatch tables.
+/// This changes neither the data in a descriptor nor its readiness.
+#[inline]
+pub(crate) fn quick_binds() -> bool {
+    crate::asked!("LARP_DRAW_PREP")
+}
+
+/// Thread-local cache only. Four independent products mix the words
+/// of both descriptions. A collision costs a lookup in the ordinary
+/// shape index. Every cache hit still compares the full shape.
+#[inline]
+fn local_index((unordered, resource, view): &Shape) -> usize {
+    let mut a = u64::from(*unordered);
+    let mut b = 0_u64;
+    let mut c = 0_u64;
+    let mut d = 0_u64;
+    for i in 0..7 {
+        let j = 2 * i;
+        a = (a ^ u64::from(resource[j])).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        b = (b ^ u64::from(resource[j + 1])).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        c = (c ^ u64::from(view[j])).wrapping_mul(0x1656_67b1_9e37_79f9);
+        d = (d ^ u64::from(view[j + 1])).wrapping_mul(0x85eb_ca77_c2b2_ae63);
+    }
+    let hash = a ^ b.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(43);
+    ((hash ^ (hash >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHAPE_NUMBERS_KEPT.trailing_zeros())) as usize
+}
+
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
 fn shape_number(shape: Shape) -> Option<u32> {
+    number_at(shape, quick_binds())
+}
+
+#[inline]
+fn number_at(shape: Shape, local: bool) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let h = (!local).then(|| shape_hash(&shape));
+    let at = h.map_or_else(|| local_index(&shape), |v| v as usize % SHAPE_NUMBERS_KEPT);
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
         Some(Some((s, n))) if *s == shape => Some(*n),
         _ => None,
@@ -660,6 +693,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         had(0);
         return known;
     }
+    let h = h.unwrap_or_else(|| shape_hash(&shape));
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
             #[cfg(feature = "diagnostics")]
@@ -1356,18 +1390,11 @@ pub(crate) fn records_line(frames: f64) {
     );
 }
 
-/// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry), and in [`ENDED_COUNT`]
-/// how many there were. For what keeps, from one frame to the next, what a
-/// slot's view reads without a draw naming the slot (`crate::draw`'s pass
-/// over the buffer views shaders pick by index): it hears of a release
-/// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+/// The heap pass in `crate::draw` uses this history to find views ended
+/// by [`forget`] since the last frame. [`stage::forgot`] sees each release
+/// immediately.
+static ENDED: std::sync::Mutex<history::History<u32>> = std::sync::Mutex::new(history::History::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1381,11 +1408,7 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    ENDED.lock().unwrap_or_else(|e| e.into_inner()).between(after, upto)
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1425,11 +1448,8 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        ENDED_COUNT.store(ended.push(i), std::sync::atomic::Ordering::SeqCst);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
@@ -1888,6 +1908,28 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{normalize_placed_desc, shape_of};
+
+    #[test]
+    fn local_shape_collision_still_checks_every_word() {
+        let mut slots = [None; super::SHAPE_NUMBERS_KEPT];
+        for value in 0..=super::SHAPE_NUMBERS_KEPT as u32 {
+            let mut b = (false, [0; 14], [0; 14]);
+            b.1[4] = value;
+            b.2[6] = value;
+            let at = super::local_index(&b);
+            if let Some(a) = slots[at].replace(b) {
+                let left = super::number_at(a, false).unwrap();
+                let right = super::number_at(b, false).unwrap();
+                assert_ne!(left, right);
+                for (shape, id) in [(a, left), (b, right), (b, right), (a, left)] {
+                    assert_eq!(super::number_at(shape, true), Some(id));
+                    assert_eq!(super::shape_at(id as usize), Some(&shape));
+                }
+                return;
+            }
+        }
+        unreachable!("more shapes than buckets");
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

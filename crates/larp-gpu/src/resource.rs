@@ -11,6 +11,8 @@ use std::ptr::NonNull;
 
 use larp_formats::texture;
 
+pub(crate) mod reserve;
+
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -2384,7 +2386,8 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// memory (`crate::poolheap`). Others are committed except for the
+/// optional disjoint slots in `reserve::strip`.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2416,10 +2419,6 @@ fn host_texture(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
     // For `crate::host::note_texture`: a title's texture object, or one made
     // for a texture the title placed in memory itself.
     let what = if title.is_some() { "texture" } else { "placed texture" };
@@ -2455,28 +2454,27 @@ fn host_texture(
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
-    let desc1 = D3D12_RESOURCE_DESC1 {
-        Dimension: plain.Dimension,
-        Alignment: plain.Alignment,
-        Width: plain.Width,
-        Height: plain.Height,
-        DepthOrArraySize: plain.DepthOrArraySize,
-        MipLevels: plain.MipLevels,
-        Format: plain.Format,
-        SampleDesc: plain.SampleDesc,
-        Layout: plain.Layout,
-        Flags: plain.Flags,
-        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
-    };
-    let pooled = std::cell::Cell::new(false);
+    let accounted = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
-        let _hitch = crate::hitch::Timed::new(crate::hitch::K::Textures, crate::hitch::K::TextureUs);
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
+        // Leave alias pool members and their committed fallback alone.
+        let request = reserve::Request { plain, state, clear: clear_value, formats };
+        let track = in_pool.is_none() && reserve::on();
+        if track && let Some(ready) = reserve::take(&request) {
+            accounted.set(true);
+            return Ok(Some(ready));
+        }
+        let _hitch = crate::hitch::Timed::new(crate::hitch::K::Textures, crate::hitch::K::TextureUs);
+        if in_pool.is_none() && reserve::strip_on() && let Some(t) = reserve::strip::try_place(device, &request) {
+            accounted.set(true);
+            return Ok(Some(t));
+        }
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset, generation)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+            let desc1 = request.description();
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
@@ -2486,13 +2484,13 @@ fn host_texture(
                     &desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    (!request.formats.is_empty()).then_some(request.formats.as_slice()),
                     &mut texture,
                 )
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *generation) => {
-                    pooled.set(true);
+                    accounted.set(true);
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -2511,22 +2509,12 @@ fn host_texture(
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
-        // SAFETY: a description of the host's layout, a clear value of the
-        // same (format, then color or depth and stencil), the formats as
-        // many as given; the out pointer is ours.
-        let made = unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
-                (!formats.is_empty()).then_some(formats.as_slice()),
-                &mut texture,
-            )
-        };
-        made.map(|()| texture)
+        let start = track.then(std::time::Instant::now);
+        let made = request.committed(device);
+        if let Some(start) = start && matches!(made, Ok(Some(_))) {
+            reserve::made(request, start.elapsed());
+        }
+        made
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
@@ -2546,9 +2534,9 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+            // The alias pool counts its heap. A spare is counted at creation.
+            if !accounted.get() {
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &reserve::heap(), &t);
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

@@ -34,6 +34,9 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,9 +54,8 @@ cbuffer Record : register(b0) {
     uint stride;
     uint records;
     uint args_offset;
-    // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // Bit 0: a count buffer bounds the records. Bit 3: the check below.
+    // Bits 4 and up: number of output records for a split dispatch.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -69,7 +71,6 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -103,7 +104,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         eff_count = 0;
     }
-    bool split = (has_count & 4u) != 0;
+    uint parts = has_count >> 4u;
+    bool split = parts != 0u;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -146,7 +148,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        if (split && g.y <= 1u && g.z <= 1u && given.x <= parts * 65535u) {
             g.x = given.x;
         }
         // x * y fits 32 bits; the whole count may not.
@@ -296,7 +298,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
+            for (uint part = 0; part < parts; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
@@ -459,34 +461,64 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// The most groups of a part and the bytes between records.
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
+// RC6's threshold applies to the internal render grid. The desktop and
+// presentation sizes can both differ from it, and a reset can change it.
+static LARGE_RENDER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn render_size(width: u32, height: u32) {
+    LARGE_RENDER.store(large_render(width, height), Relaxed);
+}
+
+fn large_render(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > 4_000_000
+}
+
+fn override_split(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn split_unread() -> bool {
+    static FORCED: LazyLock<Option<bool>> =
+        LazyLock::new(|| override_split(std::env::var("LARP_SPLIT_UNREAD").ok().as_deref()));
+    FORCED.unwrap_or_else(|| LARGE_RENDER.load(Relaxed))
+}
+
+/// Eight groups per 16x16 tile take 115,200 groups at 1440p. A 4K
+/// render can take 259,200. Two parts there would leave the clamp
+/// treating the count as invalid and truncating it to one part.
+pub(crate) fn parts(wide: bool) -> u32 {
+    if wide { 4 } else { 2 }
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
-/// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
+/// (`larp_shader::emit::USER_GROUP_BASE`), into a device-local scratch
+/// buffer ([`record_clamp_at`]). The [`parts`] records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
 /// console runs 115,200 groups in one dispatch (the title's final
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, parts << PARTS_SHIFT).then_some((dst, at))
 }
 
-/// Bits of the clamp's `has_count`.
-const IN_PARTS: u32 = 4;
+/// The clamp reads the same count as the scratch allocation and execution.
+const PARTS_SHIFT: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -619,13 +651,17 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+/// Programs in [`OVER`] always split. At high render sizes split unknown
+/// writers too. Proven bounds still exempt their dispatches.
+pub(crate) fn bounded(hash: &str, split_unread: bool) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        Ok(i) => Some(BOUNDED[i].1),
+        Err(_) if split_unread => None,
+        Err(_) => Some(Bound::Unread),
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -703,7 +739,7 @@ fn clamp_into_at(
 
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
 /// with no barrier and no transition ([`record_passes`]). `how`:
-/// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
+/// part count shifted by [`PARTS_SHIFT`] for [`bound_split`], else 0. False,
 /// with nothing recorded, if the layout or the addresses do not fit the
 /// clamp.
 #[allow(clippy::too_many_arguments)]
@@ -801,6 +837,43 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 }
 
 #[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn auto_uses_internal_pixels_and_keeps_proven_bounds() {
+        assert!(!large_render(2560, 1440));
+        assert!(!large_render(2000, 2000));
+        assert!(large_render(2000, 2001));
+        assert!(large_render(3840, 2160));
+        assert!(!large_render(0, 0));
+        assert_eq!(override_split(None), None);
+        assert_eq!(override_split(Some("auto")), None);
+        assert_eq!(override_split(Some("bad")), None);
+        assert_eq!(override_split(Some(" 1 ")), Some(true));
+        assert_eq!(override_split(Some("0")), Some(false));
+        for wide in [false, true] {
+            for hash in OVER {
+                assert_eq!(bounded(hash, wide), None);
+            }
+            for &(hash, bound) in BOUNDED {
+                assert_eq!(bounded(hash, wide), Some(bound));
+            }
+        }
+        assert_eq!(bounded("unknown", false), Some(Bound::Unread));
+        assert_eq!(bounded("unknown", true), None);
+    }
+
+    #[test]
+    fn final_gather_fits_even_with_a_padded_last_tile_row() {
+        for (w, h) in [(2560u32, 1440u32), (3840, 2160), (3840, 2176)] {
+            let groups = 8 * w.div_ceil(16) * h.div_ceil(16);
+            assert_eq!(parts(large_render(w, h)), groups.div_ceil(PART));
+        }
+    }
+}
+
+#[cfg(test)]
 mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -810,7 +883,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, clamp_source, make_noting, record_clamp_at};
+    use super::{PARTS_SHIFT, SOURCE, clamp_source, make_noting, parts, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -944,15 +1017,21 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        // 2. Compute splits at 1440p and 4K.
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
-        // SAFETY: writing 3 dwords into 256-byte buffer.
+        let (wide_src, wide_src_p) = make_shared(256);
+        let (wide_dst, wide_dst_p) = make_shared(256);
+        let (wide_budget, wide_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into each 256-byte buffer.
         unsafe {
             *split_src_p.add(0) = 115_200;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
+            *wide_src_p.add(0) = 259_200;
+            *wide_src_p.add(1) = 1;
+            *wide_src_p.add(2) = 1;
         }
 
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
@@ -1033,7 +1112,17 @@ mod clamp_shader_tests {
                 (&split_src, 0),
                 None,
                 (2, 12, 1),
-                IN_PARTS,
+                parts(false) << PARTS_SHIFT,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&wide_dst, 0),
+                wide_budget.GetGPUVirtualAddress(),
+                (&wide_src, 0),
+                None,
+                (2, 12, 1),
+                parts(true) << PARTS_SHIFT,
             ));
             assert!(record_clamp_at(
                 &clamp,
@@ -1090,6 +1179,13 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+            assert_eq!(
+                std::slice::from_raw_parts(wide_dst_p, 12),
+                [65_535, 1, 1, 65_535, 1, 1, 65_535, 1, 1, 62_595, 1, 1]
+            );
+            assert_eq!(*wide_budget_p, 259_200 * 64);
+            assert_eq!(*wide_budget_p.add(5), 0);
+            assert_eq!(*wide_budget_p.add(6), 1);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));

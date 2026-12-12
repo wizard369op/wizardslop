@@ -502,7 +502,8 @@ namespace LarpSlop
             set["dred"] = store.Flag("dred", false);
             set["noTearing"] = store.Flag("no_tearing", false);
             set["borderless"] = store.Flag("borderless", true);
-            set["skipWhileCompiling"] = store.Flag("skip_while_compiling", true);
+            set["skipWhileCompiling"] = store.Flag("skip_while_compiling", false);
+            set["compatibilityMode"] = Switches.CompatibilityMode(store);
             set["minimizeOnPlay"] = store.Flag("minimize_on_play", true);
             set["audioLock"] = store.Flag("audio_lock", false);
             set["dspConvolveOff"] = store.Flag("dsp_convolve_off", false);
@@ -526,7 +527,7 @@ namespace LarpSlop
             s["shortcut"] = sc;
             s["compat"] = PcState();
             s["controls"] = ControlsState();
-            s["extraNote"] = Switches.Note(store.Text("extra", ""), CardGen());
+            s["extraNote"] = Switches.Note(store.Text("extra", ""), CardGen(), Switches.CompatibilityMode(store));
             s["setupError"] = setupError ?? "";
             s["release"] = release != null;
             s["missing"] = missing;
@@ -730,6 +731,7 @@ namespace LarpSlop
                 case "skipWhileCompiling": store.Set("skip_while_compiling", value is bool && (bool)value); break;
                 case "minimizeOnPlay": store.Set("minimize_on_play", value is bool && (bool)value); break;
                 // Settings, Advanced, Troubleshooting (Switches.ForRun)
+                case "compatibilityMode": store.Set("compatibility_mode", value is bool && (bool)value); break;
                 case "audioLock": store.Set("audio_lock", value is bool && (bool)value); break;
                 case "dspConvolveOff": store.Set("dsp_convolve_off", value is bool && (bool)value); break;
                 case "agilitySystem": store.Set("agility_system", value is bool && (bool)value); break;

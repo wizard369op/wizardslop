@@ -101,6 +101,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+pub(crate) mod refill;
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
@@ -1283,6 +1285,10 @@ impl Queue {
                 _ => return Err(Want::Arena),
             }
         } else {
+            if made.is_some() {
+                // Another worker installed a usable arena during creation.
+                refill::redundant();
+            }
             made
         };
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
@@ -1303,30 +1309,56 @@ impl Queue {
 /// then the lock is taken again, `may` decided again, and the cut made
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+/// the lock). With `LARP_UPLOAD_REFILL=1`, workers that need a new arena
+/// take turns without holding QUEUE and check for space again. A request
+/// that already fits or an oversized upload never needs that turn.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
+    let mut turn = None;
+    let want = loop {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Ok((cut, _)) => {
+                if turn.is_some() {
+                    refill::reused();
+                }
+                return Some(then(q, cut));
+            }
+            Err(Want::Arena) if turn.is_none() => {
+                drop(g);
+                turn = refill::turn();
+                if turn.is_none() {
+                    break Want::Arena;
+                }
+                // The previous maker may have supplied the space. Retry
+                // both the queue bound and the cut before allocating.
+            }
+            Err(want) => break want,
         }
     };
+    let arena = matches!(want, Want::Arena);
     let made = make_upload(want)?;
+    if arena {
+        refill::made();
+    }
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(turn);
+        if arena {
+            refill::cancelled();
+        }
         drop(made);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(turn);
     drop(spare);
     Some(r)
 }
@@ -2811,10 +2843,18 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// Snapshot all slots for a drain's distinct mip handles together.
+/// `Registry::show` puts a slot under only one address at a time.
+pub(crate) fn slots_showing(addresses: &[u64]) -> Vec<u64> {
+    with_registry(|r| {
+        let mut slots = Vec::new();
+        for address in addresses {
+            if let Some(shown) = r.by_address.get(address) {
+                slots.extend(shown.iter().map(|(slot, _)| *slot));
+            }
+        }
+        slots
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -3802,8 +3842,8 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
+        self.from.as_ref().map(|(buffer, _, _)| buffer)
     }
 
     /// The upload buffer, and per subresource of the host texture the

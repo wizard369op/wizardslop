@@ -138,7 +138,7 @@ impl<'a> Lower<'a> {
                 // every raw read through a view from a table or the heap
                 // (`shader.rs` `SLOT_SHIFTS`).
                 let byte = match self.view_shift(src)? {
-                    Some(shift) => self.shifted(byte, shift),
+                    Some(shift) => self.s.shifted(c, byte, shift),
                     None => byte,
                 };
                 NodeAt::Buffer { handle, byte }

@@ -422,6 +422,12 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+mod requests;
+
+pub(super) fn requested_priority(thread: *mut c_void, title: i32, host: i32) {
+    requests::note(thread, requests::Request::Priority(title, host));
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -437,12 +443,15 @@ pub extern "system" fn CreateThread(
     let need_bind = bound_to().is_some();
     let need_float = !start.is_null() && flush_denormals();
     if !need_bind && !need_float {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        requests::note(thread, requests::Request::Create(start as usize));
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    requests::note(thread, requests::Request::Create(start as usize));
     if need_bind {
         bind(thread, Side::Title);
     }
@@ -564,6 +573,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    requests::note(thread, requests::Request::Mask(asked.mask as u64));
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),

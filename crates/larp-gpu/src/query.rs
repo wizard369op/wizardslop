@@ -283,6 +283,7 @@ impl Queries {
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
+        list.recording.command();
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
@@ -313,6 +314,7 @@ impl Queries {
             }
         }
         self.used += 1;
+        list.recording.command();
         #[cfg(feature = "diagnostics")]
         {
             count(C_SEGMENTS, 1);

@@ -338,6 +338,14 @@ struct Name {
     first: u32,
 }
 
+impl Name {
+    /// The name as one number, for `crate::cardmem::heapstats`' table of
+    /// names dropped from the store.
+    fn stats_key(self) -> u64 {
+        crate::cardmem::heapstats::name_key(self.path, self.index, self.first)
+    }
+}
+
 /// With [`kept_check`]: a hash of the detiled bytes of each (level, slice)
 /// piece of a texture, with the kind and `shifted` of the handle whose read
 /// brought it.
@@ -444,6 +452,8 @@ unsafe impl Sync for Memory {}
 impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
+        use crate::hitch::K;
+        let _request = crate::hitch::volume(K::MipScratch, K::MipScratchNs, [(K::MipScratchBytes, len as u64)]);
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
         Arc::new(Memory { at, len })
     }
@@ -910,6 +920,15 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
 }
 
 
+/// Time execution on the storage worker, excluding queue waits and
+/// subsequent processing in `landed`. Includes failed requests. Sizes
+/// describe the request even when a cache hit avoided a read.
+pub fn storage_request(mip: bool, source: u32, target: u32) -> Option<impl Drop> {
+    use crate::hitch::K;
+    let kind = if mip { K::StorageScratch } else { K::StorageOther };
+    crate::hitch::volume(K::Storage, K::StorageNs, [(K::StorageIn, u64::from(source)), (kind, u64::from(target))])
+}
+
 /// Where a storage request's destination `[at, at + len)` lies.
 pub enum Destination {
     /// In title memory (none of this module's).
@@ -1174,7 +1193,11 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.not_given_early();
         return;
     }
-    let made = hosted.make_early();
+    let made = {
+        use crate::hitch::{K, Span};
+        let _early = Span::begin(K::EarlyCalls, K::EarlyNs);
+        hosted.make_early()
+    };
     add(
         match made {
             MadeEarly::Made => EARLY_MADE,
@@ -1403,6 +1426,8 @@ fn detile(
     hashes: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
+    use crate::hitch::K;
+    let request = crate::hitch::volume(K::MipDetile, K::MipDetileNs, [(K::MipInput, bytes.len() as u64)]);
     let mut d = Detiled {
         upload: None,
         base: std::ptr::null(),
@@ -1462,6 +1487,9 @@ fn detile(
     }
     if parts.is_empty() {
         return d;
+    }
+    if request.is_some() {
+        crate::hitch::add(K::MipUpload, total);
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -1737,8 +1765,12 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        let stats = crate::cardmem::heapstats::on();
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if stats {
+                crate::cardmem::heapstats::not_found();
+            }
             return None;
         };
         if s.key != *key {
@@ -1747,18 +1779,30 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
+            if stats {
+                crate::cardmem::heapstats::not_found();
+            }
             return None;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
+            if stats {
+                crate::cardmem::heapstats::not_found();
+            }
             return None;
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            if stats {
+                crate::cardmem::heapstats::found(true);
+            }
         } else {
             add(FROM_SHOWN, 1);
+            if stats {
+                crate::cardmem::heapstats::found(false);
+            }
         }
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
@@ -1780,6 +1824,9 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if crate::cardmem::heapstats::on() {
+            crate::cardmem::heapstats::inserted(name.stats_key());
+        }
         true
     }
 
@@ -1878,6 +1925,9 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
+        if crate::cardmem::heapstats::on() {
+            crate::cardmem::heapstats::dropped(name.stats_key(), s.bytes);
+        }
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -2162,6 +2212,11 @@ thread_local! {
 /// thread's place ([`placed_pages`]). Never 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
+    use crate::hitch::{K, Span};
+    let loading = Span::begin(K::LoadedCalls, K::LoadedNs);
+    if loading.is_some() {
+        crate::hitch::add(K::LoadedBytes, l.size);
+    }
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);

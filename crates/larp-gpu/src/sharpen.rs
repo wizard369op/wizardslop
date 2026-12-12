@@ -1,8 +1,8 @@
 //! Sharpening of the upscaled picture, one strength for whichever upscaler
 //! answers the title's (the layer's settings, [`ask`]): FSR sharpens with
-//! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
-//! has no sharpening of its own, so an NVIDIA Image Scaling pass of ours in
-//! its sharpen-only mode runs on DLSS's output, in the title's list where
+//! its own RCAS, given the strength in its dispatch (`crate::fsr`). For DLSS
+//! and XeSS an NVIDIA Image Scaling pass in sharpen-only mode runs on the
+//! upscaled output, in the title's list where
 //! the dispatch stands. With the title's own upscaler nothing is sharpened.
 //!
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
@@ -18,7 +18,7 @@
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
 //! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
+//! vkd3d-shader). NIS reads one texture and writes another; the upscaler wrote the
 //! title's output, so the output's first subresource is copied into a
 //! texture of ours (made for its size and format, again when they change)
 //! and NIS writes from that back into the output. The output stands in the
@@ -45,7 +45,7 @@
 //!
 //! A failure (the compiler, the host's objects, a format the host cannot
 //! sample or store) is said once and gives the pass up for the run: the
-//! picture stays as DLSS made it.
+//! picture stays as the upscaler made it.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -90,9 +90,8 @@ const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-/// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
-/// whether it was HDR.
-static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
+/// The upscaler that last reached `record` (0 before the first evaluation).
+static LAST_UPSCALER: AtomicU32 = AtomicU32::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
 /// Passes recorded since the last report; copies of the output made since
 /// the start.
@@ -101,7 +100,7 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run, leaving the upscaled picture unchanged: {why}");
     }
 }
 
@@ -318,7 +317,7 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool, provider: u32) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
@@ -370,7 +369,8 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            "sharpening: NVIDIA Image Scaling on {}'s picture, with a copy of the output for its size and format",
+            crate::dlss::name(provider)
         );
         *copy = Some(made.clone());
         Some(made)
@@ -391,13 +391,13 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
+/// A DLSS or XeSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
-    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool, provider: u32) {
+    LAST_UPSCALER.store(provider, Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
@@ -411,7 +411,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Some(copy) = pass.copy(&host.device, &desc, hdr, provider) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
@@ -437,9 +437,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    let zone = match provider {
+        crate::dlss::XESS => "layer: NIS sharpening of XeSS's picture",
+        _ => "layer: NIS sharpening of DLSS's picture",
+    };
+    crate::cardzones::own(list, zone);
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("{zone}, output copied and sharpened back into it"));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
@@ -473,25 +477,27 @@ pub fn status() -> String {
         return format!("NVIDIA Image Scaling failed: {why}.");
     }
     match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
-            format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
+        provider @ (crate::dlss::DLSS | crate::dlss::XESS) => {
+            let mode = match (LAST_UPSCALER.load(Relaxed) == provider, HDR.load(Relaxed)) {
+                (false, _) => "",
+                (true, true) => " (linear HDR)",
+                (true, false) => " (SDR)",
+            };
+            format!("NVIDIA Image Scaling on {}'s picture{mode}.", crate::dlss::name(provider))
         }
-        crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
-        crate::dlss::XESS => "NVIDIA Image Scaling on XeSS's picture.".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
 }
 
-/// The report's line (diagnostics builds), once DLSS has evaluated.
+/// The report's line (diagnostics builds), once DLSS or XeSS has evaluated.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if LAST_DLSS.load(Relaxed) == 0 {
+    if LAST_UPSCALER.load(Relaxed) == 0 {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
+        "  sharpening (NIS on upscaled output) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
          output made{}",
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),

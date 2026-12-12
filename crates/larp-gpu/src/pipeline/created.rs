@@ -52,6 +52,8 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::GraphicsState;
 
+pub(super) mod blend;
+
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.

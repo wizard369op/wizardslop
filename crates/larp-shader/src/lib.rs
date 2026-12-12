@@ -54,6 +54,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/probes.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -70,6 +71,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tuning.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -86,8 +88,9 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// Environment-only inputs to the whole translation cache. The three
+/// device-dependent tuning choices enter through [`emit::tuning_key`]. A switch for just
+/// one program belongs in [`emit::rules_for`] with its other rules.
 pub const SWITCHES: &[&str] = &[
     "LARP_EARLY_DEPTH",
     "LARP_HEAP_FIRST_LANE",
@@ -98,6 +101,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_RDNA_FLOAT",
+    "LARP_SCALAR_LOADS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SIZE_HANDLE",

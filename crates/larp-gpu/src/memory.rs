@@ -805,8 +805,7 @@ pub(crate) fn ready(
         }
     }
     if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+        list.keep_pair(&m.directory.0, &m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }

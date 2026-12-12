@@ -259,7 +259,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
 /// container holds it ([`Pending::named`]).
-fn entry_name(container: &[u8]) -> Option<&str> {
+pub(super) fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
     let start = container[..end]
@@ -368,14 +368,29 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+/// The quad list predates the drawn list and a save can append the
+/// former before the latter. Its entries are *base* keys and prove
+/// that a draw requested the variant. Retain only those variants,
+/// subject to the same opt-out and commit guard as other draws.
+fn include_drawn_quads(
+    drawn: &mut std::collections::HashSet<String>,
+    bases: &std::collections::HashSet<String>,
+) -> usize {
+    let before = drawn.len();
+    drawn.extend(bases.iter().map(|key| quad_key(key)));
+    drawn.len() - before
+}
+
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let mut drawn = super::created::drawn();
+            let recovered_quads = include_drawn_quads(&mut drawn, &super::created::quads());
             tracing::info!(
                 count = drawn.len(),
+                recovered_quads,
                 "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
             drawn
@@ -750,6 +765,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                key = p.key(),
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -1252,6 +1268,52 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+/// Put extra disk blobs on the ordinary startup queue after all real
+/// jobs. Keep the work detached from SHARED and from the creation
+/// list. Even a rejected guess cannot become the answer to a draw.
+fn queue_blends(list: &[super::created::Listed], stored: &mut super::created::ListedShaders<'_>) {
+    let wide = match crate::tuning::value("LARP_PIPELINE_BLEND").as_deref() {
+        Some("1") => false,
+        Some("wide") => true,
+        _ => return,
+    };
+    if !super::blobs::persistent() {
+        return;
+    }
+    let began = Instant::now();
+    let candidates = super::created::blend::plan(list, stored, crate::shader_replace::available, wide);
+    let mut seen = std::collections::HashSet::new();
+    let mut queued = 0;
+    for &(pair, state) in &candidates {
+        let shaders: Option<Vec<_>> =
+            list[pair].shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect();
+        let (Some(shaders), Some(graphics)) = (shaders, list[state].graphics()) else { continue };
+        if super::skipped_shader(&shaders).is_some() {
+            continue;
+        }
+        let p = Arc::new(Pending::new(shaders, Some(graphics)));
+        if !seen.insert(p.key.clone())
+            || SHARED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|map| map.contains_key(p.key()))
+        {
+            continue;
+        }
+        tracing::debug!(key = p.key(), pair, state, "pipelines: warming a possible blend variant");
+        queue(&p);
+        queued += 1;
+    }
+    tracing::info!(
+        candidates = candidates.len(),
+        wide,
+        queued,
+        ms = began.elapsed().as_millis() as u64,
+        "pipelines: extra mesh blend variants for the disk cache"
+    );
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1290,6 +1352,7 @@ fn listed() {
                 variants += 1;
             }
         }
+        queue_blends(&list, &mut stored);
         tracing::info!(
             listed = list.len(),
             queued,
@@ -2125,6 +2188,23 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn recover_only_requested_quad_variants_from_older_or_partial_history() {
+        use std::collections::HashSet;
+
+        let bases = HashSet::from(["first".to_owned(), "second".to_owned()]);
+        let mut drawn = HashSet::from(["other".to_owned(), "second".to_owned(), quad_key("first")]);
+        assert_eq!(include_drawn_quads(&mut drawn, &bases), 1);
+        assert_eq!(include_drawn_quads(&mut drawn, &bases), 0);
+        assert!(drawn.contains("other") && drawn.contains("second"));
+        assert!(drawn.contains(&quad_key("first")) && drawn.contains(&quad_key("second")));
+        assert!(!drawn.contains("first") && !drawn.contains(&quad_key("other")));
+        let mut empty = HashSet::new();
+        assert_eq!(include_drawn_quads(&mut empty, &bases), 2);
+        assert_eq!(include_drawn_quads(&mut empty, &HashSet::new()), 0);
+        assert_eq!(empty, HashSet::from([quad_key("first"), quad_key("second")]));
     }
 
     #[test]

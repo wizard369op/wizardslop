@@ -143,8 +143,25 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
 /// The reasons counted.
-#[cfg(feature = "diagnostics")]
 const WHYS: usize = 6;
+
+/// Separate from the diagnostics counters, which a different report
+/// drains. Count only waits actually placed on a queue, never proposals
+/// that were satisfied already. A recorded wait may cost no frame time.
+static FRAME_WAITS: [[std::sync::atomic::AtomicU64; WHYS]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; WHYS] }; 2];
+
+pub(crate) fn report_waits(frames: f64) {
+    for (queue, counts) in FRAME_WAITS.iter().enumerate() {
+        let n = counts.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let per = |why: usize| n[why] as f64 / frames;
+        tracing::info!(
+            "GPU cross-queue waits (LARP_CARD_TIMES), {} over {frames:.0} frames, waits placed per frame: \
+             title {:.3}, shared resource {:.3}, upload {:.3}, unknown access {:.3}, setup {:.3}, relay fetch {:.3}",
+            name(queue), per(WHY_TITLE), per(WHY_SHARED), per(WHY_SEND), per(WHY_UNTOLD), per(WHY_SETUP), per(WHY_FETCH)
+        );
+    }
+}
 
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
@@ -245,8 +262,9 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 pub(crate) fn waited(queue: usize, why: usize) {
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
+    if crate::cardzones::times() {
+        FRAME_WAITS[queue][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a

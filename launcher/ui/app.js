@@ -1573,11 +1573,9 @@
         (over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_PIPELINE_WORKERS=' + esc(over) + ': the game uses that instead.</span></p>' : '') +
         '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-cmp" data-set="compileThreads">' + radio('memory', 'Less memory') +
         radio('auto', 'Automatic') + radio('max', 'Maximum') + '</div></div></div>';
-      // (LARP_PIPELINE_SKIP_MS=1500, on unless turned off: in play, a draw whose pipeline is still being made is left out
-      // for at most 1.5 s instead of the frame waiting for it; never at the menu or while many are being made)
-      h += srow('Keep playing while compiling', small('When something new comes into view and its pipeline isn’t compiled yet, the game keeps going ' +
-        'and leaves it out for a moment (1.5 s at most) instead of freezing until it’s ready. Off: the game stops until it’s compiled.'),
-        togHTML(set.skipWhileCompiling !== false, 'Keep playing while compiling', 'data-act="tog" data-set="skipWhileCompiling"', 'skipWhileCompiling'));
+      // Missing draws are opt-in. The saved choice still applies after an upgrade.
+      h += srow('Keep playing while compiling', small('Normally the game waits until new objects are ready to draw. Turn this on to skip them for up to 1.5 seconds while their shaders compile.'),
+        togHTML(!!set.skipWhileCompiling, 'Keep playing while compiling', 'data-act="tog" data-set="skipWhileCompiling"', 'skipWhileCompiling'));
       // (LARP_DSTORAGE_CACHE_GB: the stream cache takes no more once it holds this much; 256 GB, larp's own, is no switch)
       const dsg = set.dstorageGb || '256', dsOver = set.dstorageGbExtra || '';
       const dsr = (v) => '<button type="button" role="radio" data-value="' + v + '" data-key="dstorageGb-' + v + '" aria-checked="' + (dsg === v) +
@@ -1595,7 +1593,14 @@
       const set = s.settings || {};
       // ---- what larp sets by itself for this card (catalog.rs: HEAP_FIRST_LANE, HEAP_NONUNIFORM, SKIP_PIPELINES, SIZE_HANDLE)
       const gen = set.cardGen || '', fixes = CARD_FIXES[gen] || [];
-      let h = '<h4 class="sgrp">Your graphics card</h4>';
+      let h = '<h4 class="sgrp">Performance</h4>';
+      const compatibility = !!set.compatibilityMode;
+      const why = compatibility
+        ? 'Automatic optimizations and their manual overrides are paused. Turn this off to restore them. Your graphics settings stay the same.'
+        : 'The engine tunes itself for your PC. Try this mode if you see flickering textures or the game crashes.';
+      h += srow('Compatibility mode', small(why + ' Switching modes may rebuild shaders at the next start.'),
+        togHTML(compatibility, 'Compatibility mode', 'data-act="tog" data-set="compatibilityMode"', 'compatibilityMode'));
+      h += '<h4 class="sgrp">Your graphics card</h4>';
       h += '<div class="srow col"><div class="sk"><span class="nm">' + esc(CARD_GEN[gen] || 'Fixes for this card') + '</span>' +
         small(fixes.length ? 'larp turns these on by itself for this card. An Extra switch for one of them replaces larp’s own.' :
           gen ? 'larp needs no fixes of its own for this card.' : 'larp needs no fixes of its own for this card, or the PC check hasn’t found it yet.') +
@@ -1622,15 +1627,17 @@
         'that one: the game may not start without it.'), togHTML(!!set.agilitySystem, 'Windows’ own DirectX 12', 'data-act="tog" data-set="agilitySystem"', 'agilitySystem'));
 
       // ---- the Extra switches (the box's text and its note are filled in by fillSettings, so typing is never cut off)
-      h += '<h4 class="sgrp">Extra switches</h4>';
+      // Keep manual overrides available without filling the page with developer controls.
+      h += '<details class="manual" id="manual-options"><summary data-key="manual-options">Extra switches' +
+        '<span id="manual-status"></span></summary>';
       const ins = set.insertable || [];
-      h += '<div class="srow col"><div class="sk"><label class="nm" for="set-extra">Extra switches</label>' +
-        small('One NAME=value per line, each name starting LARP_, for testing. They win over the settings above. They can break the game: clear the box if something goes wrong.') + '</div>' +
+      h += '<div class="srow col"><div class="sk"><label class="nm" for="set-extra">Manual overrides</label>' +
+        small('For testing only. Enter one LARP_NAME=value per line. Remove a line to restore the default. Compatibility mode pauses performance overrides.') + '</div>' +
         '<textarea class="code" id="set-extra" data-in="extra" data-key="extra" spellcheck="false" rows="4" placeholder="LARP_PIPELINE_WORKERS=1" aria-describedby="extra-note"></textarea>' +
         '<p class="snote" id="extra-note" role="status" hidden></p>' +
         (ins.length ? '<label class="ins"><span>Add a switch</span><select data-in="insert" data-key="insert" aria-label="Add a switch to the box">' +
           '<option value="">Choose one…</option>' + ins.map((i) => '<option value="' + esc(i.line) + '">' + esc(i.line) + ' — ' + esc(i.say) + '</option>').join('') +
-          '</select></label>' : '') + '</div>';
+          '</select></label>' : '') + '</div></details>';
       return h;
     },
     about: function (s) {
@@ -1994,6 +2001,9 @@
     const box = $('[data-in="extra"]', pane);
     if (box) {
       if (document.activeElement !== box && !extraTimer) box.value = set.extra || '';
+      const status = $('#manual-status', pane);
+      const lines = (set.extra || '').split('\n').filter((line) => line.trim() && !line.trim().startsWith('#'));
+      status.textContent = lines.length ? plural(lines.length, 'saved override', 'saved overrides') : 'Optional';
       const note = $('#extra-note', pane), t = s.extraNote || '';
       if (note.__t !== t) { note.__t = t; note.innerHTML = t ? icon('bang') + '<span>' + esc(t) + '</span>' : ''; note.hidden = !t; }
     }
@@ -2032,7 +2042,13 @@
       (c[0] === cat ? ' tabindex="0"' : ' tabindex="-1"') + '>' + icon(c[2]) + c[1] + '</button>').join(''));
     $('#sp-h', body).textContent = CATS.filter((c) => c[0] === cat)[0][1];
     const pane = $('.spane-in', body);
-    if (patch(pane, PANES[cat](s))) requestAnimationFrame(() => fitPaths(pane));
+    const before = $('#manual-options', pane);
+    const expanded = before ? before.open : !!((s.settings || {}).extra || '').trim();
+    if (patch(pane, PANES[cat](s))) {
+      const manual = $('#manual-options', pane);
+      if (manual) manual.open = expanded;
+      requestAnimationFrame(() => fitPaths(pane));
+    }
     fillSettings(pane, s);
   }
   function showCat(id, focus) {
@@ -2957,7 +2973,7 @@
 
   // Tab and Shift+Tab stay inside a drawer or the dialog
   function trap(e, box) {
-    const f = $$('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])', box)
+    const f = $$('button, summary, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])', box)
       .filter((x) => !x.disabled && !x.hidden && x.offsetParent !== null);
     if (!f.length) return;
     const i = f.indexOf(document.activeElement);

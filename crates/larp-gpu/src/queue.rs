@@ -228,7 +228,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], timed: &crate::framewaits::Timed) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -244,7 +244,7 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
             .iter()
-            .map(|&l| match crate::list::host_list(l) {
+            .map(|&l| match crate::list::current_part(l) {
                 Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
                 None => format!("title {l:?}"),
             })
@@ -260,6 +260,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        // Only the part going straight to the host can be attributed to this
+        // request. Work released later by a fence gets no request timestamp.
+        let _request = timed.request().map(|at| crate::cardzones::requested(at, &taken));
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
@@ -411,6 +414,7 @@ fn drain_held(all: bool) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
+                            let _release = crate::cardzones::times().then(crate::cardzones::released);
                             host.execute_late(lists, order, crate::queues::for_kind(kind), after);
                         } else {
                             let _ = after;
@@ -690,7 +694,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -703,7 +707,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut(this, lists, &timed);
             return;
         }
         let kept = hold(this, || {
@@ -718,7 +722,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             // The lists as the frame's other lines name them (their host sides).
             let named: Vec<String> = lists
                 .iter()
-                .map(|&l| match crate::list::host_list(l) {
+                .map(|&l| match crate::list::current_part(l) {
                     Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
                     None => format!("title {l:?}"),
                 })

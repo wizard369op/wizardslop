@@ -13,7 +13,11 @@ namespace LarpSlop
         public sealed class Entry
         {
             public readonly string Name, Reads, Default, Text;
-            public Entry(string name, string reads, string def, string text) { Name = name; Reads = reads; Default = def; Text = text; }
+            public readonly bool Tuned;
+            public Entry(string name, string reads, string def, string text, bool tuned = false)
+            {
+                Name = name; Reads = reads; Default = def; Text = text; Tuned = tuned;
+            }
         }
 
         static Dictionary<string, Entry> byName;
@@ -33,6 +37,9 @@ namespace LarpSlop
         // Read as on whenever it is set, `0` too (Reads::Set): only taking the line out turns it off.
         public static bool SetOnly(string name) { Entry e = Find(name); return e != null && e.Reads == "Set"; }
 
+        // An engine optimization that Compatibility mode puts aside, including any manual value.
+        public static bool Tuned(string name) { Entry e = Find(name); return e != null && e.Tuned; }
+
         // A value that says off, for a switch read as on with 1, or as on whenever set.
         public static bool SaysOff(string value)
         {
@@ -46,6 +53,10 @@ namespace LarpSlop
             int passed = 0, count = 0;
             Action<string, bool> check = delegate (string name, bool ok) { count++; if (ok) passed++; else failures.Add("catalog " + name); };
             check("read whole (over 100 switches)", All.Length > 100);
+            int tuned = 0;
+            foreach (Entry entry in All) if (entry.Tuned) tuned++;
+            check("native performance options", tuned == 18 && Tuned("LARP_TITLE_PRIORITY_CAP") && Tuned("larp_raw_max") &&
+                  Tuned("LARP_HEAP_AHEAD_UPLOAD_HEAPS") && !Tuned("LARP_RESOLUTION") && !Tuned("LARP_FRAME_SAMPLES") && !Tuned(null));
             check("crash data is on whenever set", SetOnly("LARP_D3D12_DRED") && SetOnly("larp_d3d12_dred"));
             check("a value switch", Find("LARP_FRAME_RATE") != null && Find("LARP_FRAME_RATE").Reads == "Value" && !SetOnly("LARP_FRAME_RATE"));
             check("one read as 1", Find("LARP_SKIP_INTRO") != null && Find("LARP_SKIP_INTRO").Default == "off");

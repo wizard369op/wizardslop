@@ -81,6 +81,8 @@ use crate::finals::{Class, Ended};
 /// ([`creating`]), and what was taken inside it.
 #[derive(Clone, Copy)]
 struct Creating {
+    /// From the entry of the title's create until the end of our handling.
+    began: Option<std::time::Instant>,
     bind: u16,
     mem_flags: u16,
     /// The creation allocates the memory (from the heap for cpu_kind 0/1).
@@ -176,6 +178,7 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
     let object_ring = ring && OBJECT_RING_DEPTH.with(Cell::get) > 0;
     CREATING.with(|c| {
         c.set(Some(Creating {
+            began: crate::hitch::on().then(std::time::Instant::now),
             bind,
             mem_flags,
             allocates,
@@ -348,6 +351,8 @@ pub fn create_ended(ok: bool) {
     // release takes its entry out.
     OBJECT.with(|o| o.borrow_mut().take());
     let Some(c) = CREATING.with(Cell::take) else { return };
+    use crate::hitch::{K, Span};
+    let _time = Span::started(K::TitleCreations, K::TitleCreateNs, c.began);
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
     }
@@ -641,6 +646,65 @@ struct Open {
 
 static OPEN: Mutex<BTreeMap<usize, Open>> = Mutex::new(BTreeMap::new());
 
+/// Sizes requested at write-lock close, before staging, coalescing or dropping
+/// covered writes. A small lock is a reason to investigate the other bytes.
+/// It does not prove the title left those bytes unchanged.
+#[derive(Default)]
+struct LockTraffic {
+    closes: u64,
+    whole: u64,
+    declared: u64,
+    partial: u64,
+    uncertain: u64,
+}
+
+impl LockTraffic {
+    fn add(&mut self, lock: Lock, base: usize, len: usize, seen: bool) {
+        let start = lock.ptr.max(base);
+        let end = lock.ptr.saturating_add(lock.size).min(base.saturating_add(len));
+        let bytes = end.saturating_sub(start) as u64;
+        self.closes += 1;
+        self.whole += len as u64;
+        self.declared += bytes;
+        if !seen || bytes == 0 {
+            self.uncertain += 1;
+        } else if bytes < len as u64 {
+            self.partial += 1;
+        }
+    }
+}
+
+static LOCK_TRAFFIC: Mutex<[LockTraffic; 2]> = Mutex::new([const {
+    LockTraffic { closes: 0, whole: 0, declared: 0, partial: 0, uncertain: 0 }
+}; 2]);
+
+pub(crate) fn report_locks(frames: f64) {
+    let counts = std::mem::take(&mut *LOCK_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner()));
+    for (kind, c) in ["buffer objects", "taken buffers"].into_iter().zip(counts) {
+        if c.closes > 0 {
+            tracing::info!(
+                "write locks (LARP_CARD_TIMES), {kind} over {frames:.0} frames: {} closes requesting whole uploads, \
+                 {} partial with opening seen, {} unseen or outside, {:.3} MiB/frame requested, {:.3} MiB/frame inside locks",
+                c.closes, c.partial, c.uncertain, c.whole as f64 / frames / 1048576.0, c.declared as f64 / frames / 1048576.0
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod traffic_tests {
+    use super::{Lock, LockTraffic};
+
+    #[test]
+    fn intersections_are_clipped_and_unseen_closes_are_separate() {
+        let mut c = LockTraffic::default();
+        for (ptr, size, seen) in [(4, 8, true), (8, 16, true), (9, 3, false), (14, usize::MAX, true), (16, 1, true)] {
+            c.add(Lock { ptr, size, mode: 2, resource: None }, 8, 8, seen);
+        }
+        assert_eq!((c.closes, c.whole, c.declared, c.partial, c.uncertain), (5, 40, 17, 2, 2));
+    }
+}
+
 fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -762,9 +826,12 @@ pub fn unlocking(lock: Lock) {
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {
-        crate::bufobj::lock_closing(&object);
+        let seen = crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
+        if matches!(how, crate::bufobj::Closed::Sent) && crate::cardzones::times() {
+            LOCK_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner())[0].add(lock, object.start, object.len, seen);
+        }
         return;
     }
     let Some(resource) = lock.resource else { return };
@@ -789,6 +856,9 @@ pub fn unlocking(lock: Lock) {
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
+        if now == Some(true) && crate::cardzones::times() {
+            LOCK_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner())[1].add(lock, resource.memory, resource.len, true);
+        }
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
@@ -799,8 +869,6 @@ pub fn unlocking(lock: Lock) {
         check::now(resource.memory);
         #[cfg(feature = "diagnostics")]
         counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = now;
         return;
     }
     let (start, end) = (

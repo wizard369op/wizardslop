@@ -211,19 +211,39 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
-    let value = match s.target {
+    match env_value(s, &text) {
+        Some(v) => Some((text.trim().to_owned(), v)),
+        None => {
+            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            None
+        }
+    }
+}
+
+fn env_value(s: &Setting, text: &str) -> Option<f64> {
+    match s.target {
         // One of the option's own values, by its text (as the catalog
         // says), or a part from 0.33 to 1.
         Target::UpscalerScale => match s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())) {
             Some(c) => Some(c.value),
             None => text.trim().parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)),
         },
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        // The workload experiments each allow one choice. Keep the
+        // file and menu's full choice lists independent of those limits.
+        Target::Field { .. } => match s.env? {
+            "LARP_LOD_SCALE" => text.trim().parse::<f64>().ok().filter(|&v| v == 0.75),
+            "LARP_REFLECTION_QUALITY" | "LARP_GI_QUALITY" | "LARP_SUN_SHADOW_QUALITY"
+            | "LARP_LOCAL_SHADOW_QUALITY" | "LARP_VOLUMETRIC_LIGHTING" if text.trim().eq_ignore_ascii_case("low") => {
+                s.choices.iter().find(|c| c.text == "low").map(|c| c.value)
+            }
+            "LARP_FRAME_RATE" => text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|r| (1..=1000).contains(r))
+                .map(f64::from),
+            _ => None,
+        },
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -252,7 +272,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
+            let key = output_size_alias(text);
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -280,14 +300,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text, or upstream larp's
         // other names for them.
-        Target::ButtonPrompts => larp_game::prompts::Choice::parse(&text).map(|c| c.value()),
-    };
-    match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
-        None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
-            None
-        }
+        Target::ButtonPrompts => larp_game::prompts::Choice::parse(text).map(|c| c.value()),
     }
 }
 
@@ -829,12 +842,19 @@ pub unsafe fn applying(block: *mut u8) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
+    let mut workload = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        let value = effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa);
+        if first && larp_gpu::cardzones::times() && o.def.env.is_some() && matches!(o.def.target, Target::Field { .. }) {
+            let applied = value.unwrap_or(was);
+            let change = if applied == was { String::new() } else { format!(" (was {})", o.number(was)) };
+            workload.push(format!("{} {}{change}", o.def.key, o.number(applied)));
+        }
+        match value {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -859,6 +879,9 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
+        if !workload.is_empty() {
+            println!("settings       workload at first apply (LARP_CARD_TIMES), {}", workload.join(", "));
+        }
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -989,9 +1012,88 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use larp_game::settings::{SETTINGS, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Target, When, size_of};
 
-    use super::{effective_block_value, parse};
+    use super::{Opt, effective_block_value, env_value, parse, put};
+
+    fn setting(key: &str) -> &'static larp_game::settings::Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect(key)
+    }
+
+    #[test]
+    fn trial_values_are_specific_to_their_fields() {
+        let lod = setting("lod_scale");
+        let reflections = setting("reflection_quality");
+        for good in ["0.75", " .75 ", "0.750"] {
+            assert_eq!(env_value(lod, good), Some(0.75));
+        }
+        assert_eq!(env_value(reflections, " LOW "), Some(0.0));
+        for bad in ["", "0", "1", "high", "0.5", "NaN", "inf", "default"] {
+            assert_eq!(env_value(lod, bad), None, "{bad:?}");
+            assert_eq!(env_value(reflections, bad), None, "{bad:?}");
+        }
+        assert_eq!(env_value(lod, "low"), None);
+        assert_eq!(env_value(reflections, "0.75"), None);
+        assert_eq!(env_value(setting("frame_rate"), "60"), Some(60.0));
+        assert_eq!(env_value(setting("frame_rate"), "0.75"), None);
+        assert_eq!(env_value(setting("upscaler_mode"), "performance"), Some(0.5));
+    }
+
+    #[test]
+    fn workload_trials_write_only_the_selected_reset_field() {
+        for (key, var, at) in [
+            ("directional_shadow_quality", "LARP_SUN_SHADOW_QUALITY", 0x4a0),
+            ("global_illumination_quality", "LARP_GI_QUALITY", 0x4a8),
+            ("local_shadow_quality", "LARP_LOCAL_SHADOW_QUALITY", 0x4b8),
+            ("reflection_quality", "LARP_REFLECTION_QUALITY", 0x4c4),
+            ("volumetrics_lighting_quality", "LARP_VOLUMETRIC_LIGHTING", 0x5e0),
+        ] {
+            let s = setting(key);
+            assert_eq!(s.env, Some(var));
+            assert_eq!(SETTINGS.iter().filter(|o| o.env == s.env).count(), 1);
+            assert_eq!(s.when, When::Reset);
+            assert_eq!(s.target, Target::Field { at, kind: Kind::I32 });
+            assert_eq!(env_value(s, " Low "), Some(0.0));
+            for wrong in ["", "0", "off", "medium", "high", "ultra", "NaN", "0.75"] {
+                assert_eq!(env_value(s, wrong), None);
+            }
+            let mut block = [0x55u8; BLOCK_SIZE];
+            let mut expected = block;
+            expected[at..at + 4].fill(0);
+            for _ in 0..2 {
+                // SAFETY: this test owns a whole settings block.
+                unsafe { put(block.as_mut_ptr(), s.target, env_value(s, "low").unwrap()) };
+                assert_eq!(block, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn trials_override_the_written_value_and_preserve_the_file_choice() {
+        for (key, file, trial, value) in [
+            ("lod_scale", "1", "0.75", 0.75),
+            ("directional_shadow_quality", "high", "low", 0.0),
+            ("global_illumination_quality", "ultra", "low", 0.0),
+            ("local_shadow_quality", "medium", "low", 0.0),
+            ("volumetrics_lighting_quality", "high", "low", 0.0),
+            ("reflection_quality", "high", "low", 0.0),
+        ] {
+            let def = setting(key);
+            let wanted = parse(def, file).unwrap().unwrap();
+            let mut opt = Opt {
+                def,
+                wanted: Some(wanted),
+                running: Some(wanted),
+                queued: None,
+                title: None,
+                env: env_value(def, trial).map(|v| (trial.to_owned(), v)),
+            };
+            assert_eq!(opt.written(), Some(value));
+            assert_eq!(opt.wanted, Some(wanted));
+            opt.env = None;
+            assert_eq!(opt.written(), Some(def.choices[wanted].value));
+        }
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

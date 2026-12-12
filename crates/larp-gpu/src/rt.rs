@@ -551,7 +551,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -560,7 +559,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.list7.BuildRaytracingAccelerationStructure(&desc, None);
     }
     list.keep(&scratch);
     list.close();
@@ -589,6 +588,9 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         return Some(made);
     }
     crate::made::at(what, size);
+    if crate::hitch::on() {
+        crate::hitch::add(crate::hitch::K::RtCommitted, 1);
+    }
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2082,6 +2084,7 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    let start = crate::hitch::on().then(std::time::Instant::now);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2115,7 +2118,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             jobs.push(job);
         }
     }
+    let count = jobs.len();
+    let recording = start.map(|_| std::time::Instant::now());
     record(list, jobs, false);
+    if let Some((start, recording)) = start.zip(recording) {
+        crate::hitch::batch::recorded(start, recording, false, count);
+    }
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -2199,6 +2207,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    let start = crate::hitch::on().then(std::time::Instant::now);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -2224,7 +2233,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             jobs.push(job);
         }
     }
+    let count = jobs.len();
+    let recording = start.map(|_| std::time::Instant::now());
     record(list, jobs, true);
+    if let Some((start, recording)) = start.zip(recording) {
+        crate::hitch::batch::recorded(start, recording, true, count);
+    }
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -2299,10 +2313,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
@@ -2321,10 +2331,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        crate::cardzones::own(l, "layer: ray-tracing structure copies");
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            l.list7.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l.list7.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -2346,13 +2357,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
             if from_range.is_some() && range.is_some() {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                l.list7.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
             } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                l.list7.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
-        l.keep(&from_resource);
-        l.keep(&resource);
+        l.keep_pair(&from_resource, &resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
         put(
@@ -3035,7 +3045,6 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3057,6 +3066,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
+        crate::cardzones::own(l, "layer: ray-tracing inputs decoded (indices, positions)");
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -3136,6 +3146,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        crate::cardzones::own(l, "layer: ray-tracing instance copies");
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -3450,20 +3461,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe { l.list7.ResourceBarrier(&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        for ((desc, k, slot), at) in descs.iter_mut().zip(&scratch_at) {
+            // The card's time by kind of build (`LARP_CARD_TIMES`; a mark where the kind
+            // changes). The builds of a call run without a barrier between them, so where
+            // they overlap on the card a stretch holds some of its neighbours' time.
+            // A requested update without a standing structure became a full build.
+            crate::cardzones::own(l, build_zone(rehydrate, jobs[*k].top, desc.Inputs.Flags.0 as u32));
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -3472,9 +3487,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            l.list7.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        l.list7.ResourceBarrier(&[uav_barrier()]);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3485,6 +3500,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The `LARP_CARD_TIMES` zone of a build: a rehydrate's, a top level's, an update's (the
+/// submitted PERFORM_UPDATE flag, 0x20), or a bottom level's full build.
+fn build_zone(rehydrate: bool, top: bool, flags: u32) -> &'static str {
+    if rehydrate {
+        "layer: ray-tracing builds: rehydrates"
+    } else if top {
+        "layer: ray-tracing builds: top levels"
+    } else if flags & 0x20 != 0 {
+        "layer: ray-tracing builds: bottom-level updates"
+    } else {
+        "layer: ray-tracing builds: bottom levels in full"
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5119,6 +5148,19 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod build_zone_tests {
+    use super::build_zone;
+
+    #[test]
+    fn builds_are_timed_by_kind() {
+        assert_eq!(build_zone(true, false, 0x20), "layer: ray-tracing builds: rehydrates", "a rehydrate first");
+        assert_eq!(build_zone(false, true, 0x20), "layer: ray-tracing builds: top levels");
+        assert_eq!(build_zone(false, false, 0x24), "layer: ray-tracing builds: bottom-level updates");
+        assert_eq!(build_zone(false, false, 0x4), "layer: ray-tracing builds: bottom levels in full");
     }
 }
 

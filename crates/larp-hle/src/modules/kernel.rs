@@ -504,12 +504,10 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// `LARP_TITLE_PRIORITY_CAP=1` (off until measured on larp): the title's
-/// "above normal" and "highest" threads run at normal. On our AMD VIctory fork,
-/// whose own list threads run beside the title's, it is the default (spin
-/// -3.5 ms, p90 -14 ms; driving -1.5 ms at equal draws); larp translates on
-/// the title's threads, so its effect here is not known. "Time critical"
-/// (the title's audio) is left as asked.
+/// The title's "above normal" and "highest" threads normally run at
+/// normal priority so the other work needed for a frame gets CPU time.
+/// Compatibility mode or `LARP_TITLE_PRIORITY_CAP=0` restores the requested
+/// priorities. "Time critical" (the title's audio) is always left as asked.
 ///
 /// Asked at every call, so that `LARP_AB` naming it (diagnostics builds)
 /// turns it while the title runs; the threads that have their priority
@@ -518,22 +516,47 @@ fn title_capped() -> bool {
     larp_gpu::asked!("LARP_TITLE_PRIORITY_CAP")
 }
 
-/// `priority` with "above normal" (1) and "highest" (2) made normal when `cap`.
+/// The two optional measurements separate the title's requests for
+/// "highest" from the ones for "above normal". They have no effect when
+/// the cap is off, including in the uncapped phase of a diagnostics A/B.
+#[derive(Clone, Copy)]
+enum PriorityTrial {
+    None,
+    Highest,
+    Below,
+}
+
+fn limit_priority(priority: i32, cap: bool, trial: PriorityTrial) -> i32 {
+    match (cap, priority, trial) {
+        (true, 1, PriorityTrial::Highest) => 1,
+        (true, 2, PriorityTrial::Below) => -1,
+        (true, 1..=2, _) => 0,
+        _ => priority,
+    }
+}
+
 fn capped(priority: i32, cap: bool) -> i32 {
-    const NORMAL: i32 = 0;
-    const HIGHEST: i32 = 2;
-    if cap && (1..=HIGHEST).contains(&priority) { NORMAL } else { priority }
+    static MODE: std::sync::OnceLock<PriorityTrial> = std::sync::OnceLock::new();
+    let trial = *MODE.get_or_init(|| match std::env::var("LARP_PRIORITY_TRIAL").as_deref() {
+        Ok("highest") => PriorityTrial::Highest,
+        Ok("below") => PriorityTrial::Below,
+        _ => PriorityTrial::None,
+    });
+    limit_priority(priority, cap, trial)
 }
 
 /// [`title_priority`], and [`capped`] over it.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let asked = priority;
     let priority = if as_set { priority } else { title_priority(priority) };
     #[cfg(feature = "diagnostics")]
     keep_priority(thread, priority);
+    let effective = capped(priority, title_capped());
+    super::placement::requested_priority(thread, asked, effective);
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, capped(priority, title_capped())) }
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, effective) }
 }
 
 /// The threads the title gave a priority, while `LARP_AB` names the cap: a
@@ -831,15 +854,25 @@ mod crash_report_file_tests {
 
 #[cfg(test)]
 mod title_priority_tests {
-    use super::{capped, title_priority};
+    use super::{PriorityTrial, limit_priority, title_priority};
 
     /// The cap makes "above normal" and "highest" normal and nothing else;
     /// without it every priority is as asked.
     #[test]
     fn the_cap_takes_above_normal_and_highest_to_normal() {
         let asked = [-15, -2, -1, 0, 1, 2, 15];
-        assert_eq!(asked.map(|p| capped(p, true)), [-15, -2, -1, 0, 0, 0, 15]);
-        assert_eq!(asked.map(|p| capped(p, false)), asked);
+        assert_eq!(asked.map(|p| limit_priority(p, true, PriorityTrial::None)), [-15, -2, -1, 0, 0, 0, 15]);
+        assert_eq!(asked.map(|p| limit_priority(p, false, PriorityTrial::None)), asked);
+    }
+
+    #[test]
+    fn trials_change_only_the_specified_requests_while_capped() {
+        let asked = [-15, -2, -1, 0, 1, 2, 15];
+        assert_eq!(asked.map(|p| limit_priority(p, true, PriorityTrial::Highest)), [-15, -2, -1, 0, 1, 0, 15]);
+        assert_eq!(asked.map(|p| limit_priority(p, true, PriorityTrial::Below)), [-15, -2, -1, 0, 0, -1, 15]);
+        for trial in [PriorityTrial::Highest, PriorityTrial::Below] {
+            assert_eq!(asked.map(|p| limit_priority(p, false, trial)), asked);
+        }
     }
 
     #[test]

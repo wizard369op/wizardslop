@@ -1,7 +1,8 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size by default or at output resolution with `LARP_CAPTURE_FULL=1`.
+//! The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -258,23 +259,23 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let full = *FULL.get_or_init(|| std::env::var("LARP_CAPTURE_FULL").is_ok_and(|v| v == "1"));
+    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows, full);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+/// PNG scanlines with filter byte 0. Row padding and alpha are never
+/// part of the RGB picture. At half size retain the original even samples.
+fn scanlines(width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], full: bool) -> (u32, u32, Vec<u8>) {
+    let step = if full { 1 } else { 2 };
+    let (w, h) = ((width / step).max(1), (height / step).max(1));
+    let stride = step as usize;
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[stride * y * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[stride * x * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -282,6 +283,35 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
+    (w, h, raw)
+}
+
+// Full-size captures need four times the storage per frame. Avoid a
+// backlog if PNG encoding cannot keep up. An overflow frame is encoded
+// synchronously, never discarded. The default capture path is unchanged.
+struct FullEncoder(&'static std::sync::atomic::AtomicUsize);
+
+impl FullEncoder {
+    fn take(active: &'static std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        active.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).ok().map(|_| Self(active))
+    }
+}
+
+impl Drop for FullEncoder {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`. Take the rows here,
+/// then compress and write on a worker. Target dumps stay at half size.
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], full: bool) {
+    let Some(folder) = folder() else { return };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let (w, h, raw) = scanlines(width, height, pitch, bgra, rows, full);
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -300,7 +330,17 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
     };
-    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let permit = if full {
+        let Some(permit) = FullEncoder::take(&ACTIVE) else { return write() };
+        Some(permit)
+    } else {
+        None
+    };
+    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(move || {
+        let _permit = permit;
+        write();
+    }) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
     }
 }
@@ -432,7 +472,8 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        // The final row needs no trailing pitch padding in the footprint.
+        let len = f.RowPitch as usize * f.Height.saturating_sub(1) as usize + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -1202,7 +1243,7 @@ fn dump_one(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba, false);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
@@ -1605,4 +1646,43 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FullEncoder, scanlines};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[test]
+    fn full_rgb_preserves_the_last_column_and_row_without_padding() {
+        let rows = [
+            1, 2, 3, 90, 4, 5, 6, 90, 7, 8, 9, 90, 99, 99, 99, 99,
+            10, 11, 12, 90, 13, 14, 15, 90, 16, 17, 18, 90,
+        ];
+        let (w, h, rgb) = scanlines(3, 2, 16, false, &rows, true);
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(rgb, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    }
+
+    #[test]
+    fn bgra_is_reordered_and_half_size_keeps_the_even_samples() {
+        let rows: Vec<u8> = (0..25).flat_map(|n| [n, 41, 42, 99]).collect();
+        let (w, h, half) = scanlines(5, 5, 20, true, &rows, false);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(half, [0, 42, 41, 0, 42, 41, 2, 0, 42, 41, 10, 42, 41, 12]);
+        for full in [false, true] {
+            assert_eq!(scanlines(1, 1, 4, true, &rows, full), (1, 1, vec![0, 42, 41, 0]));
+        }
+    }
+
+    #[test]
+    fn full_size_encoders_release_their_slots() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let mut active = (0..4).map(|_| FullEncoder::take(&COUNT).unwrap()).collect::<Vec<_>>();
+        assert!(FullEncoder::take(&COUNT).is_none());
+        active.pop();
+        assert!(FullEncoder::take(&COUNT).is_some());
+        drop(active);
+        assert_eq!(COUNT.load(Relaxed), 0);
+    }
 }

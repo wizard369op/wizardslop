@@ -485,7 +485,14 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = {
+            let _storage = larp_gpu::mips::storage_request(
+                matches!(job.into.as_ref(), Some(Destination::Buffer(_))),
+                job.request.source_size,
+                job.request.destination_size,
+            );
+            execute(&job.request, job.into.as_ref())
+        };
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written

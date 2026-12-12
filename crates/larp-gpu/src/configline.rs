@@ -134,12 +134,17 @@ fn lines(env: &[(String, String)], build: &Build, catalog: &[(&str, &About)]) ->
     // is on whatever it holds (`LARP_D3D12_DEBUG=0` is the debug layer on):
     // the line says `on`, not what the value seems to say.
     let (mut default_off, mut default_on, mut set) = (Vec::new(), Vec::new(), Vec::new());
+    let mut automatic = Vec::new();
     for (name, about) in catalog {
         let variable = format!("LARP_{name}");
         match env
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(&variable))
         {
+            Some((_, value)) if about.tuning.is_some() => {
+                set.push(format!("{variable}={value} default=auto (ignored in compatibility mode)"));
+            }
+            None if about.tuning.is_some() => automatic.push((*name).to_owned()),
             Some((_, value)) => set.push(match is_on(about.reads, value) {
                 Some(on) => format!(
                     "{variable}={value} default={} now={} {}",
@@ -185,6 +190,7 @@ fn lines(env: &[(String, String)], build: &Build, catalog: &[(&str, &About)]) ->
     // Each switch's default, so a name that is not in `set` is known to be at it.
     lines.extend(chunked("config: catalog default off", &default_off));
     lines.extend(chunked("config: catalog default on", &default_on));
+    lines.extend(chunked("config: catalog automatic", &automatic));
     lines
 }
 
@@ -229,6 +235,7 @@ mod tests {
     const fn about(default: &'static str, reads: Reads) -> About {
         About {
             text: "",
+            tuning: None,
             default,
             reads,
         }
@@ -424,10 +431,18 @@ mod tests {
             .collect();
         assert!(
             off.contains(&"AB_NOOP")
-                && off.contains(&"TITLE_PRIORITY_CAP")
+                && off.contains(&"COMPATIBILITY")
+                && !off.contains(&"TITLE_PRIORITY_CAP")
                 && !off.contains(&"PLAIN_SAVES"),
             "{off:?}"
         );
+        let automatic: Vec<&str> = example
+            .iter()
+            .filter_map(|line| line.strip_prefix("config: catalog automatic "))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(automatic.len(), 18);
+        assert!(automatic.contains(&"TITLE_PRIORITY_CAP") && automatic.contains(&"RAW_MAX"));
         let on = example
             .iter()
             .find(|line| line.starts_with("config: catalog default on"))

@@ -40,7 +40,10 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -59,6 +62,22 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_pool_walk(heaps: *mut c_void, out: *mut PoolFigures, all: *mut u64);
+}
+
+/// One pool's figures (`d3d12ma/shim.cpp` `LarpPoolFigures`): its heaps and
+/// their bytes, its pieces and their bytes, its free ranges, the largest
+/// of them (0: none) and the largest piece (0: none).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PoolFigures {
+    pub(crate) blocks: u64,
+    pub(crate) pieces: u64,
+    pub(crate) block_bytes: u64,
+    pub(crate) piece_bytes: u64,
+    pub(crate) free_ranges: u64,
+    pub(crate) largest_free: u64,
+    pub(crate) largest_piece: u64,
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -117,10 +136,13 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    use crate::hitch::{K, Span};
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
+    let stats = crate::cardmem::heapstats::on();
+    let placing = Span::begin(K::PlacedCalls, K::PlacedNs);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -136,7 +158,14 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if placing.is_some() && made.is_ok() && !texture.is_null() {
+        crate::hitch::add(K::PlacedBytes, bytes);
+    }
+    drop(placing);
     if made.is_err() || texture.is_null() {
+        if stats {
+            crate::cardmem::heapstats::not_placed();
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -156,6 +185,13 @@ pub(crate) fn texture(
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    if stats {
+        // SAFETY: the caller's whole description, read above by the shim.
+        let target = unsafe { (*desc).Flags }.0
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)
+            != 0;
+        crate::cardmem::heapstats::placed(how, target, grow, bytes);
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
@@ -188,4 +224,22 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// The three pools' figures (non-targets at 64 KiB, targets, the textures
+/// placed on 4 KiB: `d3d12ma/shim.cpp` `Heaps::pools`); all the allocator's
+/// heaps on the card, their count, bytes and the bytes of the pieces taken
+/// (those beyond the pools' are heaps of one texture); and the time the walk
+/// took. `None` before the first texture. A walk over every piece of every
+/// heap, each pool under its read lock (a placement in it waits): for the
+/// heap stats thread (`crate::cardmem::heapstats`), never a frame.
+pub(crate) fn pool_walk() -> Option<([PoolFigures; 3], [u64; 3], std::time::Duration)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut pools = [PoolFigures::default(); 3];
+    let mut all = [0u64; 3];
+    let start = std::time::Instant::now();
+    // SAFETY: the allocator is live for the run; `pools` holds the three
+    // figures and `all` the three counts the shim writes.
+    unsafe { larp_d3d12ma_pool_walk(allocator.0, pools.as_mut_ptr(), all.as_mut_ptr()) };
+    Some((pools, all, start.elapsed()))
 }

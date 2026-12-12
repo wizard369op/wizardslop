@@ -1,9 +1,10 @@
 //! `LARP_*` switches that are on or off, and may change while the title
 //! runs (ported from our AMD VIctory fork's `asked!` and `asked_on!`).
 //!
-//! A switch read with [`asked!`](crate::asked) is off unless its variable is
-//! `1`; one read with [`asked_on!`](crate::asked_on) is on unless its
-//! variable is `0`. Either is read once, where it is first asked. In a build
+//! A switch read with [`asked!`](crate::asked) is off unless its resolved
+//! value is `1`. One read with [`asked_on!`](crate::asked_on) is on unless
+//! its value is `0`. The catalog supplies automatic values for selected
+//! switches. Either is read once, where it is first asked. In a build
 //! with the `diagnostics` feature `LARP_AB` may name it (`crate::ab`): then
 //! it does not go by its own variable any more, and is on and off by the
 //! A/B's phases, read at every ask. So the code that asks must ask where it
@@ -24,7 +25,7 @@ pub struct Switch {
     /// The switch's number among `LARP_AB`'s, if that names it.
     #[cfg(feature = "diagnostics")]
     bit: OnceLock<Option<u32>>,
-    /// What its own variable says.
+    /// Its explicit value or native default, resolved once.
     own: OnceLock<bool>,
 }
 
@@ -50,7 +51,7 @@ impl Switch {
         }
         *self
             .own
-            .get_or_init(|| value_is_on(self.default_on, std::env::var_os(self.name).as_deref()))
+            .get_or_init(|| value_is_on(self.default_on, crate::tuning::value_os(self.name).as_deref()))
     }
 }
 
@@ -64,7 +65,7 @@ fn value_is_on(default_on: bool, value: Option<&std::ffi::OsStr>) -> bool {
     }
 }
 
-/// A switch that is off unless its variable is `1`, read once; with
+/// A switch that is off unless its resolved value is `1`, read once. With
 /// `LARP_AB` naming it (diagnostics builds, `crate::ab`), on and off while
 /// the title runs.
 #[macro_export]

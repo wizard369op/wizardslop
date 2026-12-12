@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 pub mod opt;
 mod pairs;
+mod probes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -24,6 +25,7 @@ enum TypeDef {
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
     Func(Ty, Vec<Ty>),
+    Half,
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -234,6 +236,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -476,6 +481,41 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    /// Piecewise value assigned in a block's body, as seen at each exit.
+    /// Build one phi per merge including any back-edge. Single-predecessor
+    /// blocks see that predecessor's result directly in reverse postorder.
+    pub(super) fn at_returns(&mut self, assignments: &[(usize, V)], initial: V) -> Vec<(usize, V)> {
+        let (order, pred, _) = self.analyze();
+        let ty = self.type_of(initial);
+        let mut out = vec![None; self.blocks.len()];
+        for &(b, x) in assignments {
+            out[b] = Some(x);
+        }
+        let mut joins = Vec::new();
+        let mut answers = Vec::new();
+        for b in order {
+            let value = if let Some(x) = out[b] {
+                x
+            } else if b == 0 {
+                initial
+            } else if let [p] = pred[b][..] {
+                out[p].expect("a sole predecessor dominates")
+            } else {
+                let phi = self.phi(b, ty);
+                joins.push((b, phi));
+                phi
+            };
+            out[b] = Some(value);
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                answers.push((b, value));
+            }
+        }
+        for (b, v) in joins {
+            self.set_phi(v, pred[b].iter().map(|&p| (out[p].unwrap(), p)).collect());
+        }
+        answers
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -819,6 +859,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
@@ -1307,6 +1348,150 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Evaluate the address and mask actually emitted for a scalar read.
+    // The two phis stand for arbitrary values supplied by a caller.
+    fn scalar_address(m: &Module, v: V, vars: [(V, u32); 2]) -> u32 {
+        if let Some(x) = m.int_value(v) {
+            return x as u32;
+        }
+        if let Some((_, x)) = vars.iter().find(|&&(key, _)| key == v) {
+            return *x;
+        }
+        let V::Inst(i) = v else { panic!() };
+        let get = |v| scalar_address(m, v, vars);
+        match &m.insts[i as usize].op {
+            Op::Bin(Bin::Add, x, y) => get(*x).wrapping_add(get(*y)),
+            Op::Bin(Bin::Sub, x, y) => get(*x).wrapping_sub(get(*y)),
+            Op::Bin(Bin::LShr, x, y) => get(*x) >> get(*y),
+            Op::Bin(Bin::Shl, x, y) => get(*x) << get(*y),
+            Op::Cmp(pred::IULT, x, y) => u32::from(get(*x) < get(*y)),
+            Op::Select(c, t, f) => if get(*c) != 0 { get(*t) } else { get(*f) },
+            Op::Call(_, args) if m.int_value(args[0]) == Some(39) => get(args[1]).max(get(args[2])),
+            Op::Call(_, args) if m.int_value(args[0]) == Some(40) => get(args[1]).min(get(args[2])),
+            op => panic!("unexpected address calculation {op:?}"),
+        }
+    }
+
+    #[test]
+    fn table_offsets_keep_the_slot_limit_and_the_same_byte_for_every_kind() {
+        use crate::emit::shader::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, Shader};
+        for enabled in [false, true] {
+            let mut s = Shader::new(false);
+            s.table_offsets = enabled;
+            let x = s.m.phi(s.entry, s.t.i32);
+            for slot in [SLOT_TABLES, SLOT_STRIDES, SLOT_SHIFTS] {
+                let V::Inst(i) = s.table_read(s.entry, slot, x) else { panic!() };
+                let Op::Call(_, args) = &s.m.insts[i as usize].op else { panic!() };
+                assert_eq!(s.m.int_value(args[0]), Some(139));
+                assert_eq!(s.m.int_value(args[4]), Some(1));
+                assert_eq!(s.m.int_value(args[5]), Some(4));
+                let last = SLOT_STRIDES_COUNT - 1;
+                for input in [0, 1, 31, 32, 33, last - 1, last, last + 1, 0x8000_0000, u32::MAX] {
+                    let index = if slot == SLOT_TABLES { input >> 5 } else { input.min(last) };
+                    let byte = scalar_address(&s.m, args[2], [(x, input); 2]);
+                    assert_eq!(byte, index * 4);
+                    assert!(byte <= 0x7fff_ffc0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_shift_select_and_max_agree_before_clamping() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let x = s.m.phi(s.entry, s.t.i32);
+        let y = s.m.phi(s.entry, s.t.i32);
+        s.raw_max = false;
+        let select = s.shifted(s.entry, x, y);
+        s.raw_max = true;
+        let max = s.shifted(s.entry, x, y);
+        let check = |off: u32, shift: u32| {
+            let wanted = off.checked_add(shift).unwrap_or(off);
+            for emitted in [select, max] {
+                assert_eq!(scalar_address(&s.m, emitted, [(x, off), (y, shift)]), wanted);
+            }
+        };
+        for shift in [0u32, 1, 4, 8, 12, 15, 16, 0x7fff_0000, 0x8000_0000, u32::MAX] {
+            let last = u32::MAX - shift;
+            for off in [0, 1, 0x7fff_ffbf, 0x7fff_ffc0, 0x7fff_ffc1, last, last.wrapping_add(1), u32::MAX] {
+                check(off, shift);
+            }
+        }
+        let mut x = 0x9721_3ae3u32;
+        for _ in 0..20_000 {
+            let step = |v: u32| v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let y = step(x);
+            check(x, y);
+            x = step(y);
+        }
+    }
+
+    #[test]
+    fn scalar_load_matches_each_bounded_dword() {
+        use crate::emit::shader::{CONSTANTS_REACH, Shader};
+        let reach = CONSTANTS_REACH as u32;
+        let last = 0x7fff_ffc0;
+        let mut s = Shader::new(false);
+        let h = s.m.undef(s.t.handle);
+        let bias = s.m.phi(s.entry, s.t.i32);
+        let offset = s.m.phi(s.entry, s.t.i32);
+        for k in [0, 3, 4, 0xffb4, 0xffb8, 0xffc0, 0xffc4, last, 0x8000_0004, u32::MAX - 3, u32::MAX] {
+            for addr in [s.m.i32(k), offset] {
+                for left in [1, 2, 3, 4, 8, 16] {
+                    let (load, n) = s.scalar_read(s.entry, h, bias, addr, left);
+                    let V::Inst(i) = load else { panic!() };
+                    let Op::Call(_, args) = &s.m.insts[i as usize].op else { panic!() };
+                    assert_eq!(s.m.int_value(args[0]), Some(139));
+                    assert_eq!(args[1], h);
+                    assert_eq!(s.m.int_value(args[4]), Some((1 << n) - 1));
+                    assert_eq!(s.m.int_value(args[5]), Some(4));
+                    let packed = addr != offset && k % 4 == 0 && k <= 0xffb4;
+                    assert_eq!(n, if packed { left.min(4) } else { 1 });
+                    for shift in [0, 4, 12, 16, reach / 2, reach - 16, reach, u32::MAX] {
+                        let base = scalar_address(&s.m, args[2], [(bias, shift), (offset, k)]);
+                        for j in 0..n {
+                            let at = base + 4 * j;
+                            assert!(at <= last);
+                            if shift <= reach {
+                                let word = k.wrapping_add(4 * j);
+                                let old = word.checked_add(shift).unwrap_or(word).min(last);
+                                assert_eq!(at, old, "offset {k}, shift {shift}, word {j}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn last_output_value_at_each_return_includes_the_unwritten_and_loop_paths() {
+        let mut m = Module::default();
+        let [start, early, branch, write, join, back, exit, unreachable] = std::array::from_fn(|_| m.new_block());
+        let (empty, first, last, next) = (m.i32(0), m.i32(3), m.i32(4), m.i32(5));
+        let c = m.cmp(start, pred::EQ, empty, first);
+        m.terminate(start, Term::CondBr(c, early, branch));
+        m.terminate(early, Term::Ret);
+        m.terminate(branch, Term::CondBr(c, write, join));
+        m.terminate(write, Term::Br(join));
+        m.terminate(join, Term::CondBr(c, back, exit));
+        m.terminate(back, Term::Br(join));
+        m.terminate(exit, Term::Ret);
+        m.terminate(unreachable, Term::Ret);
+        let exports = [(write, first), (write, last), (back, next), (unreachable, first)];
+        let mut values = m.at_returns(&exports, empty);
+        values.sort_by_key(|x| x.0);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0], (early, empty));
+        assert_eq!(values[1].0, exit);
+        let V::Inst(i) = values[1].1 else { panic!() };
+        let Op::Phi(arms) = &m.insts[i as usize].op else { panic!() };
+        assert_eq!(arms.len(), 3);
+        for edge in [(empty, branch), (last, write), (next, back)] {
+            assert!(arms.contains(&edge));
+        }
+    }
 
     #[test]
     fn empty_edge_blocks_are_left_out() {

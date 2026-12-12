@@ -23,6 +23,24 @@
 //! wait our threads note ([`crate::stall::doing`]). Without it: a relaxed
 //! add at the counted events (pipeline waits, textures and host lists made)
 //! and nothing per frame.
+//!
+//! With the switch set, two more things ride on it (each its own line, so
+//! the hitch line and the 5 s present line read as before):
+//! - every host buffer creation is timed by place and kind
+//!   ([`crate::made::times`]): a long frame's slowest places follow its
+//!   hitch line ("hitch buffers: ..."), and every frame's counts go to the
+//!   session's totals, long frames and the others apart ("buffer times
+//!   ..."). Two clock reads and a short lock per creation, a pass over the
+//!   places in use per present.
+//! - every time between presents goes to a fixed histogram
+//!   ([`presents`]): "present intervals ..." every 60 s of presents and at
+//!   exit, with the last 60 s, the session after a 30 s warmup and the
+//!   warmup.
+
+pub(crate) mod activity;
+pub(crate) mod batch;
+mod presents;
+mod streaming;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -63,9 +81,65 @@ pub(crate) enum K {
     WaitReadingUs,
     WaitChangeUs,
     GuardHandlerUs,
+    /// The write-combined heap's commits and decommits (`crate::wcdemand`):
+    /// bytes of the page ranges that succeeded (a page two allocations share
+    /// is in each one's range), nanoseconds in `VirtualAlloc` and
+    /// `VirtualFree`, and nanoseconds waiting for its live allocations' lock
+    /// to allocate and to free. Added only with the line on.
+    WcCommitBytes,
+    WcCommitNs,
+    WcDecommitBytes,
+    WcDecommitNs,
+    WcAllocLockNs,
+    WcFreeLockNs,
+    /// New objects with a 64 KiB allocation, from planning through staging
+    /// their bytes, including the buffer creation timed separately in made.
+    First64,
+    First64Ns,
+    /// Portion of that interval after the copy was published, still
+    /// holding the upload queue, reading and appending the initial data.
+    First64UploadNs,
+    /// Whole calls, including any lookups and first uses counted above.
+    TitleCreations,
+    TitleCreateNs,
+    BufferSrvs,
+    BufferSrvNs,
+    /// Streamed textures and two other sources of "other host objects".
+    /// Early preparation can include placement, on a separate thread.
+    /// Count the placement bytes only when placement succeeds.
+    PlacedCalls,
+    PlacedNs,
+    PlacedBytes,
+    EarlyCalls,
+    EarlyNs,
+    LoadedCalls,
+    LoadedNs,
+    LoadedBytes,
+    CommandAllocators,
+    /// Counts and sizes of requests crossing the title, storage and
+    /// texture layers. The measured intervals can overlap.
+    MipScratch,
+    MipScratchNs,
+    MipScratchBytes,
+    MipDetile,
+    MipDetileNs,
+    MipInput,
+    MipUpload,
+    Storage,
+    StorageNs,
+    StorageIn,
+    StorageScratch,
+    StorageOther,
+    MapPages,
+    MapPagesNs,
+    PageMap,
+    PageClear,
+    ViewChange,
+    ViewBytes,
+    RtCommitted,
 }
 
-const OURS: usize = K::GuardHandlerUs as usize + 1;
+const OURS: usize = K::RtCommitted as usize + 1;
 static COUNT: [AtomicU64; OURS] = [const { AtomicU64::new(0) }; OURS];
 
 /// What each column is called in the line: ours ([`K`]), then the ones read
@@ -91,6 +165,47 @@ const NAMES: [&str; COLUMNS] = [
     "µs reading while a mapping changed",
     "µs changing a mapping while reads ran",
     "µs in guard faults",
+    "write-combined bytes committed",
+    "ns in VirtualAlloc committing them",
+    "write-combined bytes decommitted",
+    "ns in VirtualFree decommitting them",
+    "ns waiting for the write-combined heap's lock to allocate",
+    "ns waiting for it to free",
+    "new objects in 64 KiB buffers",
+    "ns making and staging them",
+    "ns of that reading and queuing bytes",
+    "title buffer creates",
+    "ns in those creates",
+    "buffer SRVs made or tried",
+    "ns in those attempts",
+    "streamed texture placement calls",
+    "ns in streamed texture placement",
+    "streamed texture bytes placed",
+    "texture preparations on the streaming thread",
+    "ns in those preparations",
+    "loaded texture handouts",
+    "ns in those handouts",
+    "bytes in those handouts",
+    "command allocator requests",
+    "mip scratch allocations",
+    "ns allocating mip scratch",
+    "zeroed mip scratch bytes",
+    "mip detile attempts",
+    "ns detiling mips",
+    "mip detile source bytes",
+    "mip footprint bytes requested",
+    "storage jobs",
+    "ns executing storage jobs",
+    "storage source bytes requested",
+    "storage destination bytes in mip scratch",
+    "other storage destination bytes requested",
+    "physical page change requests",
+    "ns in physical page change requests",
+    "64 KiB pages requested mapped",
+    "64 KiB pages requested cleared",
+    "views mapped or unmapped",
+    "bytes in those views",
+    "committed RT requests",
     // (Read from elsewhere.)
     "pipelines made or loaded",
     "pipelines made on title threads",
@@ -105,6 +220,51 @@ const COLUMNS: usize = OURS + 6;
 #[inline]
 pub(crate) fn add(k: K, n: u64) {
     COUNT[k as usize].fetch_add(n, Relaxed);
+}
+
+/// A whole call, regardless of early returns. These intervals may
+/// contain each other. Keep nanoseconds for frequent short calls.
+pub(crate) struct Span {
+    count: K,
+    ns: K,
+    start: Instant,
+}
+
+impl Span {
+    pub(crate) fn begin(count: K, ns: K) -> Option<Self> {
+        Self::started(count, ns, on().then(Instant::now))
+    }
+
+    pub(crate) fn started(count: K, ns: K, start: Option<Instant>) -> Option<Self> {
+        start.map(|start| Self { count, ns, start })
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let ns = self.start.elapsed().as_nanos() as u64;
+        add(self.count, 1);
+        add(self.ns, ns);
+    }
+}
+
+/// Record the request sizes near the end of the timed call. A long
+/// allocation can straddle a present. Charging bytes at entry and time
+/// at exit would put them in different frames. These are requests, not
+/// counts of pages actually faulted or bytes successfully transferred.
+pub(crate) fn volume<const N: usize>(count: K, ns: K, sizes: [(K, u64); N]) -> Option<impl Drop> {
+    struct Volume<const N: usize> {
+        _timer: Span,
+        sizes: [(K, u64); N],
+    }
+    impl<const N: usize> Drop for Volume<N> {
+        fn drop(&mut self) {
+            for (k, n) in self.sizes {
+                add(k, n);
+            }
+        }
+    }
+    Span::begin(count, ns).map(|timer| Volume { _timer: timer, sizes })
 }
 
 /// Adds one to `count` and the microseconds until it is dropped to `us`.
@@ -175,6 +335,9 @@ const LEAST: usize = 30;
 struct Frame {
     ms: f32,
     values: [u64; COLUMNS],
+    /// Buffer creations timed in it, and their µs summed over threads
+    /// ([`crate::made::times`]).
+    buffers: [u64; 2],
 }
 
 struct State {
@@ -183,6 +346,11 @@ struct State {
     /// Frames logged, and frames at or over the threshold.
     said: u64,
     over: u64,
+    /// Buffer creation times, the frame's and the session's.
+    buffers: crate::made::times::Session,
+    /// Every time between presents.
+    presents: presents::Presents,
+    streaming: streaming::Windows,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -238,23 +406,36 @@ fn median(values: &mut [u64]) -> u64 {
 }
 
 /// A frame was presented `us` after the one before.
-pub(crate) fn frame(us: u32) {
+pub(crate) fn frame(us: u32, end: Instant) {
     let Some(at) = threshold() else { return };
     let ms = us as f32 / 1000.0;
     let now = snapshot();
+    crate::made::times::mark_presenter();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.get_or_insert_with(|| State {
-        last: now,
-        ring: VecDeque::with_capacity(RING + 1),
-        said: 0,
-        over: 0,
+    let state = guard.get_or_insert_with(|| {
+        crate::stall::on_exit(exit_lines);
+        State {
+            last: now,
+            ring: VecDeque::with_capacity(RING + 1),
+            said: 0,
+            over: 0,
+            buffers: crate::made::times::Session::new(),
+            presents: presents::Presents::new(),
+            streaming: streaming::Windows::default(),
+        }
     });
     // (Private bytes and the working set may fall: a fall is a change of 0.)
     let values: [u64; COLUMNS] = std::array::from_fn(|i| now[i].saturating_sub(state.last[i]));
     state.last = now;
+    if crate::cardzones::times() {
+        state.streaming.add(us, &values);
+    }
+    let buffers = state.buffers.take(&crate::made::times::TABLE);
     let frames = state.ring.len();
+    batch::end(ms >= at && frames >= LEAST);
     if ms >= at && frames >= LEAST {
         state.over += 1;
+        crate::cardzones::episodes::note(state.over, us, end);
         let mut times: Vec<u64> = state.ring.iter().map(|f| f.ms as u64).collect();
         let middle = median(&mut times);
         // Only the columns this frame or the ring moved: the rest are 0 in both.
@@ -279,10 +460,62 @@ pub(crate) fn frame(us: u32) {
             working >> 20,
             free_physical() >> 20,
         );
+        let usual: [u64; 2] = std::array::from_fn(|k| {
+            let mut column: Vec<u64> = state.ring.iter().map(|f| f.buffers[k]).collect();
+            median(&mut column)
+        });
+        tracing::warn!(
+            target: "larp_gpu::hitch",
+            nth = state.over,
+            "{}",
+            state.buffers.frame_line(&crate::made::times::TABLE, usual)
+        );
+        activity::report(end, us);
     }
-    state.ring.push_back(Frame { ms, values });
+    state.buffers.close(ms >= at);
+    if state.presents.add(us) {
+        say_session(state, at, "every 60 s of presents");
+        state.presents.roll();
+    }
+    state.ring.push_back(Frame { ms, values, buffers });
     if state.ring.len() > RING {
         state.ring.pop_front();
+    }
+}
+
+/// Take exactly the frames since the previous card report, including
+/// those that would never appear as individual hitches.
+pub(crate) fn streaming_window() {
+    if !on() {
+        return;
+    }
+    let window = {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else { return };
+        std::mem::take(&mut state.streaming)
+    };
+    window.report();
+}
+
+/// The session's lines so far: present intervals and buffer times.
+fn say_session(state: &State, at: f32, scope: &str) {
+    tracing::info!(target: "larp_gpu::hitch", "{}", state.presents.line(scope));
+    for line in state.buffers.summary(&crate::made::times::TABLE, at, scope) {
+        tracing::info!(target: "larp_gpu::hitch", "{line}");
+    }
+}
+
+/// At exit: the session's lines once more (skipped if a present holds the
+/// state).
+fn exit_lines() {
+    let Some(at) = threshold() else { return };
+    let guard = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(state) = guard.as_ref() {
+        say_session(state, at, "at exit");
     }
 }
 
@@ -301,7 +534,26 @@ mod tests {
     #[test]
     fn every_column_has_a_name() {
         assert_eq!(NAMES.len(), COLUMNS);
-        assert_eq!(OURS, 20);
+        assert_eq!(OURS, 61);
+        assert_eq!(NAMES[K::MapPagesNs as usize], "ns in physical page change requests");
+        assert_eq!(NAMES[K::MipScratchBytes as usize], "zeroed mip scratch bytes");
+        assert_eq!(NAMES[K::StorageScratch as usize], "storage destination bytes in mip scratch");
+        assert_eq!(NAMES[K::PlacedNs as usize], "ns in streamed texture placement");
+        assert_eq!(NAMES[K::EarlyCalls as usize], "texture preparations on the streaming thread");
+        assert_eq!(NAMES[K::LoadedBytes as usize], "bytes in those handouts");
+    }
+
+    #[test]
+    fn the_write_combined_columns_are_ours_and_named() {
+        let wc =
+            [K::WcCommitBytes, K::WcCommitNs, K::WcDecommitBytes, K::WcDecommitNs, K::WcAllocLockNs, K::WcFreeLockNs];
+        for (n, k) in wc.into_iter().enumerate() {
+            assert_eq!(k as usize, K::GuardHandlerUs as usize + 1 + n);
+            assert!(k as usize >= 20 && (k as usize) < OURS);
+        }
+        assert!(NAMES[K::WcCommitBytes as usize].contains("committed"));
+        assert!(NAMES[K::WcDecommitNs as usize].contains("VirtualFree"));
+        assert_eq!(NAMES[OURS], "pipelines made or loaded");
     }
 
     #[test]

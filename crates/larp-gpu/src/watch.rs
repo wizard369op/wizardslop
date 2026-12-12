@@ -1521,6 +1521,11 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    if crate::hitch::on() {
+        use crate::hitch::{K, add};
+        add(K::ViewChange, 1);
+        add(K::ViewBytes, len as u64);
+    }
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);

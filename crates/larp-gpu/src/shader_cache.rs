@@ -46,7 +46,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// global translation switch, `larp_shader::SWITCHES`). Switches that
+/// apply to one program enter its key through `rules_for` instead.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -88,6 +89,9 @@ fn build() -> &'static [u8; 32] {
         // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
         // the environment says.
         hash.update(&[u8::from(larp_shader::emit::loop_exit()), u8::from(larp_shader::emit::join_edges())]);
+        // Native tuning is selected by the actual adapter. Use the resolved
+        // bits, so the same options via manual overrides share translations.
+        hash.update(&larp_shader::emit::tuning_key());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

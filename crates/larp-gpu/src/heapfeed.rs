@@ -60,6 +60,10 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod fast;
+mod stripes;
+mod timing;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -183,13 +187,22 @@ pub struct Region {
     pub to: usize,
 }
 
+/// The staging owner of a queued range. Independent sources never share
+/// arena indices. The host retains a standalone buffer explicitly.
+#[derive(Clone, Copy)]
+enum Source {
+    Alone,
+    Shared(usize),
+    Stripe { lane: u8, arena: usize },
+}
+
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
+/// from the staging area indicated by `source`), to offset `at` of the card
 /// buffer.
 pub(crate) struct Queued {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
-    pub(crate) arena: Option<usize>,
+    source: Source,
     pub(crate) at: u64,
     pub(crate) len: u64,
 }
@@ -203,9 +216,11 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
+/// The central path and synchronization point. An announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// bytes were taken, whatever threads announce. With `stripes` enabled
+/// disjoint write-backs may take bytes in parallel. Each central writer
+/// first locks all stripes and joins their copies to the central queue.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -215,6 +230,8 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    spare: Vec<Queued>,
+    handoff: stripes::Handoff<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,7 +252,9 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    spare: Vec::new(),
+    handoff: stripes::Handoff::new(),
+    staging: Staging::new(crate::staging::Traffic::Feed, "upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -328,6 +347,7 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let source = arena.map_or(Source::Alone, Source::Shared);
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -337,12 +357,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, source, at: (from - start) as u64, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, source, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -497,7 +517,19 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let profile = crate::cardzones::times();
+    // RANGE is published once. Only a completely published range can
+    // bypass the central lock. A partial load racing fill takes that lock.
+    if event == Event::WriteBack
+        && start != 0
+        && stop > start
+        && stripes::write(start, address.max(start), end.min(stop), profile)
+    {
+        return;
+    }
+    let fast = fast::enabled();
     loop {
+        let started = profile.then(std::time::Instant::now);
         let mut feed = feed();
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
@@ -508,12 +540,22 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let lanes = stripes::join_write(&mut feed.queued, from, to);
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // Most writes do not cross a card-owned range. Avoid a heap
+            // allocation for that one-piece result while holding FEED.
+            let single = [(from, to)];
+            let split;
+            let pieces: &[(usize, usize)] = if fast && fast::whole(from, to, &feed.cards_own) {
+                &single
+            } else {
+                split = outside(from, to, &feed.cards_own);
+                &split
+            };
             let mut kept = 0;
-            for (a, b) in pieces {
+            for &(a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -541,8 +583,13 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        drop(lanes);
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let end = std::time::Instant::now();
+        count(HELD_US, end.duration_since(held).as_micros() as u64);
+        if let Some(start) = started {
+            timing::note(event, start, held, end);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -583,7 +630,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    stripes::exclude(&joined);
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1527,6 +1576,10 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    if crate::cardzones::times() {
+        timing::report(frames);
+        stripes::report(frames);
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1607,11 +1660,19 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
+        let Feed { queued, spare, staging, handoff, .. } = &mut *feed;
+        if !handoff.take(queued, staging, number) {
+            let mut lanes = stripes::join(queued);
+            QUEUED.store(false, Ordering::Release);
+            for q in queued.iter() {
+                match q.source {
+                    Source::Alone => {}
+                    Source::Shared(i) => staging.taken(Some(i), number),
+                    Source::Stripe { lane, arena } => stripes::taken(&mut lanes, lane, arena, number),
+                }
+            }
         }
+        let queued = std::mem::replace(queued, std::mem::take(spare));
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1624,27 +1685,37 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
+/// A submission has finished recording the copies it took. Standalone
+/// buffers pass to its retirement list. Only an empty vector may go back
+/// to producers. Drop all resource references with the feed lock released.
+pub(crate) fn recorded(mut queued: Vec<Queued>, mut standalone: impl FnMut(Queued)) {
+    if !fast::enabled() || queued.capacity() > fast::MAX_KEEP {
+        for q in queued {
+            if matches!(q.source, Source::Alone) {
+                standalone(q);
+            }
+        }
+        return;
+    }
+    for q in queued.drain(..) {
+        if matches!(q.source, Source::Alone) {
+            standalone(q);
+        }
+    }
+    let mut feed = feed();
+    if feed.queued.is_empty() && feed.queued.capacity() < queued.capacity() {
+        std::mem::swap(&mut feed.queued, &mut queued);
+    } else if feed.spare.capacity() < queued.capacity() {
+        std::mem::swap(&mut feed.spare, &mut queued);
+    }
+}
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let Some((queued, buffer)) = take_for_send(number) else { return };
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
@@ -1659,9 +1730,5 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
-        }
-    }
+    recorded(queued, |q| crate::host::retire(q.buffer));
 }

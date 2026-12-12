@@ -112,6 +112,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod tuning;
+pub use tuning::{configure_tuning, tuning_key};
 pub mod validator;
 mod wave;
 #[cfg(test)]
@@ -292,6 +294,99 @@ pub fn loop_exit() -> bool {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
+/// `LARP_SCALAR_LOADS=1` tries sharing the address bound across the scalar
+/// reads of a raw view and reading adjacent dwords together. The switch
+/// participates in the translation cache key ([`crate::SWITCHES`]).
+fn scalar_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SCALAR_LOADS").is_ok_and(|v| v == "1"))
+}
+
+/// Only change this program's rules key if the shorter conversion
+/// is actually used. The wider test covers a small set of compute
+/// programs with repeated binary16 rounding in the recorded scenes.
+fn matrix_round(hash: u64) -> bool {
+    const ALIGNED: u64 = 0xf842_5d3c_03df_62a0;
+    const OTHER: &[u64] = &[
+        0x0a5d_4f90_47b3_dce4,
+        0x0ea6_fac3_8d09_6770,
+        0x17e7_3620_4a05_a105,
+        0x3499_2f2b_65a7_89a5,
+        0x3d00_2bca_5106_9e01,
+        0x3d65_925d_7cd4_a39a,
+        0x5ed7_7e9e_8f08_4dea,
+        0x7188_3e40_620a_567a,
+        0x78c0_4f8d_197a_2904,
+        0x7de0_f9db_96dd_d295,
+        0xb22a_16a1_7897_6e1b,
+        0xe24d_ff38_7942_41ab,
+        0xf753_697c_1c03_772b,
+    ];
+    let mode = tuning::options().matrix_round;
+    mode != 0 && (hash == ALIGNED || (mode == 2 && OTHER.contains(&hash))) && host_rdna_float() != 0
+}
+
+static HOST_NATIVE_PAIRS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host checked native 16-bit operations on the tested device.
+/// Set before translating or looking up a program.
+pub fn set_host_native_pairs(on: bool) {
+    HOST_NATIVE_PAIRS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn pair_rule(hash: u64, supported: bool, requested: bool) -> bool {
+    hash == 0xf842_5d3c_03df_62a0 && supported && requested
+}
+
+fn native_pairs(hash: u64) -> bool {
+    pair_rule(
+        hash,
+        HOST_NATIVE_PAIRS.load(std::sync::atomic::Ordering::Relaxed),
+        tuning::options().half_pairs,
+    )
+}
+
+#[test]
+fn native_half_requires_the_exact_program_host_and_request() {
+    let h = 0xf842_5d3c_03df_62a0;
+    for supported in [false, true] {
+        for requested in [false, true] {
+            assert_eq!(pair_rule(h, supported, requested), supported && requested);
+            assert!(!pair_rule(h ^ 1, supported, requested));
+            assert!(!pair_rule(0, supported, requested));
+        }
+    }
+}
+
+/// The general raw limit cannot be reached by these three table reads.
+fn table_offsets() -> bool {
+    tuning::options().table_offsets
+}
+
+/// Try UMax for raw view address overflow. This keeps the clamp and
+/// saves many lane-to-scalar moves on gfx1100. Preserve the old form
+/// for the probe program, whose scratch accesses increase instead.
+fn raw_max(hash: u64) -> bool {
+    hash != PROBE_RAYS && host_rdna_float() != 0 && tuning::options().raw_max
+}
+
+/// Screen probe ray activation. The shorter address calculation nearly
+/// doubles the scratch instructions of this one program on gfx1100.
+const PROBE_RAYS: u64 = 0x39f0_e9ae_b156_a61c;
+
+/// A separate experiment for the very large decision trees of one
+/// compute shader. Keep the ordinary translation on other hosts and
+/// with a different set of clean-up passes. The cache looks up this
+/// same predicate before translation, without a current program.
+fn probe_joins(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == PROBE_RAYS
+        && host_rdna_float() != 0
+        && join_edges()
+        && shader_opt() == bitcode::opt::ALL
+        && *ON.get_or_init(|| std::env::var("LARP_PROBE_JOINS").is_ok_and(|v| v == "1"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1081,6 +1176,48 @@ fn widen(
             return r;
         }
         wide.extend(more);
+    }
+}
+
+/// With exactly one primitive and one vertex per thread, each thread
+/// alone owns its index word. Defer that word to the exit of its path.
+/// The original decoder checks each index against the same bound, 128.
+fn single_mesh_export(threads: u32, vertices: u32, primitives: u32) -> bool {
+    (threads, vertices, primitives) == (128, 128, 128)
+        && host_rdna_float() != 0
+        && tuning::options().mesh_export_once
+}
+
+/// Bit 31 culls a triangle. Any bit above the seventh within a decoded
+/// index also culls it. Bit 30 never belongs to a corner.
+fn mesh_invalid_bits(mask: u32) -> u32 {
+    let high = mask & !127;
+    0x8000_0000 | high | (high << 10) | (high << 20)
+}
+
+#[test]
+fn invalid_primitive_test_matches_three_separate_bounds() {
+    for mask in [0x1ff, 0x3ff] {
+        let check = |word: u32| {
+            let mut expected = [0, 10, 20].map(|s| word >> s & mask);
+            if word >> 31 != 0 || expected.iter().any(|&i| i >= 128) {
+                expected = [0; 3];
+            }
+            let filtered = if word & mesh_invalid_bits(mask) == 0 { word } else { 0 };
+            assert_eq!([0, 10, 20].map(|s| (filtered >> s) & 127), expected);
+        };
+        for shift in [0, 10, 20] {
+            for index in 0..1024 {
+                for flags in 0..4 {
+                    check((flags << 30) | (index << shift));
+                }
+            }
+        }
+        let mut word = 0x2345_6789u32;
+        for _ in 0..100_000 {
+            word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            check(word);
+        }
     }
 }
 

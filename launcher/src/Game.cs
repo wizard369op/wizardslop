@@ -514,6 +514,7 @@ namespace LarpSlop
             new string[] { "LARP_PIPELINE_WORKERS=2", "Fewer threads compile the pipelines: slower, far less memory" },
             new string[] { "LARP_PIPELINE_LET_GO_S=60", "Stop holding the game for a pipeline the driver takes over a minute on" },
             new string[] { "LARP_UPSCALER_SCALE=0.75", "The upscaler draws at three quarters of the size" },
+            new string[] { "LARP_SPLIT_UNREAD=1", "Force the 4K fix for smearing at the bottom of the screen" },
             new string[] { "LARP_SKIP_BINK=1", "The logos and intro movies are skipped" },
             new string[] { "LARP_BORDERLESS_EXACT=1", "The borderless window is the screen’s whole height" },
             new string[] { "LARP_REFLEX=boost", "NVIDIA Reflex with boost (NVIDIA cards)" },
@@ -562,11 +563,13 @@ namespace LarpSlop
         //                  the settings file sets taa itself (crates\larp-hle\src\settings.rs, effective_block_value)
         // A line for one of them in the Extra switches wins, as for every switch.
         public const string Borderless = "LARP_BORDERLESS";
-        // Settings, Caches, Keep playing while compiling (on unless turned off, 0.4.1): in play, a draw whose graphics
+        // Settings, Caches, Keep playing while compiling (opt-in): in play, a draw whose graphics
         // pipeline is still being made is left out for at most this long instead of the frame waiting for it
         // (crates\larp-gpu\src\pipeline\make.rs, skips); never for compute, at the menu, or with more than 32 being made
         public const string PipelineSkip = "LARP_PIPELINE_SKIP_MS";
         public const string PipelineSkipMs = "1500";
+        public const string Compatibility = "LARP_COMPATIBILITY";
+        public static bool CompatibilityMode(Store store) { return store.Flag("compatibility_mode", false); }
 
         public static readonly string[][] Toggles = {
             new string[] { "skip_intro", "LARP_SKIP_INTRO" },
@@ -593,9 +596,10 @@ namespace LarpSlop
 
         // Part of the shader translations (catalog.rs), so of the cache's key: a change makes the next start compile
         // every pipeline again.
-        public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_HEAP_FIRST_LANE", "LARP_HEAP_NONUNIFORM", "LARP_LOOP_LIMIT_KEEP",
-                                                     "LARP_LOOP_REPORT", "LARP_MESH_EDGE_FLAGS", "LARP_RDNA_FLOAT", "LARP_SHADER_LOOP_LIMIT",
-                                                     "LARP_SHADER_OPT", "LARP_SIZE_HANDLE", "LARP_HOST_MAX_WAVE" };
+        public static readonly string[] CacheKey = { "LARP_EARLY_DEPTH", "LARP_HEAP_FIRST_LANE", "LARP_HEAP_NONUNIFORM", "LARP_JOIN_EDGES",
+                                                     "LARP_LOOP_EXIT", "LARP_LOOP_LIMIT_KEEP", "LARP_LOOP_REPORT", "LARP_MESH_EDGE_FLAGS",
+                                                     "LARP_RDNA_FLOAT", "LARP_SCALAR_LOADS", "LARP_SHADER_LOOP_LIMIT", "LARP_SHADER_OPT",
+                                                     "LARP_SIZE_HANDLE", "LARP_HOST_MAX_WAVE", "LARP_MESH_EXPORT_ONCE", "LARP_RAW_MAX", "LARP_TABLE_OFFSETS" };
         public const string CacheKeyNote = "changes the shader cache: the next start compiles every pipeline again (about 15 min)";
 
         // What the Extra switches box says under it: the lines not passed on, and the switches that change the shader
@@ -606,10 +610,10 @@ namespace LarpSlop
         // passed on and the cache's: the switches this larp.exe does not read (Catalog: no effect), those read as on
         // whenever set given an off value, values in quotes (passed on with them), and on an RX 7000 or RX 9000 a
         // LARP_SKIP_PIPELINES without the pipeline larp leaves out on those cards by default.
-        public static string Note(string extra, string gen)
+        public static string Note(string extra, string gen, bool compatibility = false)
         {
             List<string> refused = new List<string>(), warned = new List<string>();
-            List<KeyValuePair<string, string>> passed = Further(extra, refused, warned);
+            List<KeyValuePair<string, string>> passed = Further(extra, refused, warned, compatibility);
             List<string> say = new List<string>(), unknown = new List<string>(), setOff = new List<string>(), quoted = new List<string>();
             string skip = null;
             foreach (KeyValuePair<string, string> p in passed)
@@ -659,7 +663,10 @@ namespace LarpSlop
             // Settings, Display, Borderless full screen (on unless turned off): the game's window starts borderless over
             // its monitor (crates\larp-gpu\src\host.rs); Alt+Enter still switches it
             if (store.Flag("borderless", true)) e[Borderless] = "1";
-            if (store.Flag("skip_while_compiling", true)) e[PipelineSkip] = PipelineSkipMs;
+            // Keep all draws by default. Respect the player's existing explicit choice.
+            if (store.Flag("skip_while_compiling", false)) e[PipelineSkip] = PipelineSkipMs;
+            bool compatibility = CompatibilityMode(store);
+            if (compatibility) e[Compatibility] = "1";
             if (dred || store.Flag("dred", false)) e[Dred] = "1";
             string ds = Dstorage(store);
             if (ds != DstorageDefault) e[DstorageGb] = ds;
@@ -672,7 +679,7 @@ namespace LarpSlop
             string gain = store.Text("dsp_gain", "");
             if (Array.IndexOf(DspGains, gain) >= 0) e["LARP_DSP_GAIN"] = gain;
             if (store.Flag("agility_system", false)) e["LARP_AGILITY"] = "system";
-            foreach (KeyValuePair<string, string> p in Further(store.Text("extra", ""), refused, warned)) e[p.Key] = p.Value;
+            foreach (KeyValuePair<string, string> p in Further(store.Text("extra", ""), refused, warned, compatibility)) e[p.Key] = p.Value;
             return e;
         }
 
@@ -682,7 +689,7 @@ namespace LarpSlop
         // when the title gets its input, the frame lines); larp's own relaunch handle; and a frame rate that is not a
         // whole number from 1 to 60 (larp takes whole numbers only, crates\larp-game\src\settings.rs; 60 is the highest
         // cap the title offers). A frame rate passed on is written as a plain number ("060" is 60).
-        public static List<KeyValuePair<string, string>> Further(string text, List<string> refused, List<string> warned)
+        public static List<KeyValuePair<string, string>> Further(string text, List<string> refused, List<string> warned, bool compatibility = false)
         {
             List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
             foreach (string raw in (text ?? "").Split('\n'))
@@ -698,6 +705,9 @@ namespace LarpSlop
                 if (eq <= 0 || !Regex.IsMatch(name, "^LARP_[A-Z0-9_]+$")) { Add(refused, line + ": not a NAME=value line for a LARP_ switch"); continue; }
                 if (name == "LARP_DATA_DIR" || name == "LARP_CACHE_DIR" || name == "LARP_GAME_DIR" || name == "LARP_PLAIN_SAVES" ||
                     name == "LARP_LOG" || name == "LARP_PIPELINE_PROGRESS") { Add(refused, name + ": set by the launcher"); continue; }
+                if (name == Compatibility) { Add(refused, name + " is controlled by the Compatibility mode switch"); continue; }
+                if (compatibility && (Catalog.Tuned(name) || name == "LARP_SPLIT_READINESS"))
+                { Add(refused, name + " is paused by Compatibility mode"); continue; }
                 if (name == "LARP_RELAUNCHED_FROM") { Add(refused, name + ": larp's own"); continue; }
                 if (name == "LARP_FRAME_RATE")
                 {
@@ -762,6 +772,9 @@ namespace LarpSlop
             check("warned: cache key", warned.Count == 2 && warned[0] == "LARP_EARLY_DEPTH" && warned[1] == "LARP_SHADER_OPT", string.Join(" | ", warned.ToArray()));
             string note = Note("LARP_SHADER_OPT=3");
             check("note: one", note == "LARP_SHADER_OPT changes the shader cache: the next start compiles every pipeline again (about 15 min).", note);
+            foreach (string name in new string[] { "LARP_JOIN_EDGES", "LARP_LOOP_EXIT", "LARP_SCALAR_LOADS", "LARP_MESH_EXPORT_ONCE", "LARP_RAW_MAX", "LARP_TABLE_OFFSETS" })
+                check("note for " + name, Note(name + "=1") == name + " " + CacheKeyNote + ".", Note(name + "=1"));
+            check("probe joins changes a single program", Note("LARP_PROBE_JOINS=1") == "", Note("LARP_PROBE_JOINS=1"));
             note = Note("LARP_DATA_DIR=D:\\x\nLARP_EARLY_DEPTH=0\nLARP_SHADER_OPT=3");
             check("note: refused and two", note == "Not passed on: LARP_DATA_DIR: set by the launcher. LARP_EARLY_DEPTH, LARP_SHADER_OPT change the shader cache: " +
                   "the next start compiles every pipeline again (about 15 min).", note);
@@ -824,11 +837,61 @@ namespace LarpSlop
             s.Set("borderless", false);
             check("borderless: off", !ForRun(s, knows, null, null, null).ContainsKey(Borderless), null);
             s.Set("borderless", null);
-            // Keep playing while compiling: on unless turned off, and larp reads it (catalog.rs)
-            check("keep playing while compiling: on by default", Get(ForRun(s, knows, null, null, null), PipelineSkip) == PipelineSkipMs && Catalog.Find(PipelineSkip) != null, null);
+            check("wait for complete draws by default", !ForRun(s, knows, null, null, null).ContainsKey(PipelineSkip) && Catalog.Find(PipelineSkip) != null, null);
+            s.Set("skip_while_compiling", true);
+            check("keep playing while compiling: on", Get(ForRun(s, knows, null, null, null), PipelineSkip) == PipelineSkipMs, null);
             s.Set("skip_while_compiling", false);
             check("keep playing while compiling: off", !ForRun(s, knows, null, null, null).ContainsKey(PipelineSkip), null);
             s.Set("skip_while_compiling", null);
+
+            Store profile = new Store();
+            Dictionary<string, string> defaults = ForRun(profile, null, null, null, null);
+            check("clean installation needs no manual switches", profile.Text("extra", "") == "" && !defaults.ContainsKey(Compatibility) &&
+                  !defaults.ContainsKey("LARP_FRAME_SAMPLES") && !defaults.ContainsKey("LARP_UPSCALER") && !defaults.ContainsKey("LARP_FRAME_GENERATION"), null);
+            bool native = true;
+            List<string> old = new List<string>();
+            foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)
+            {
+                native &= !defaults.ContainsKey(entry.Name);
+                old.Add(entry.Name + "=1");
+            }
+            check("automatic options live in the engine", native, null);
+            string saved = "# personal choices\nLARP_UPSCALER=xess\nLARP_FRAME_GENERATION=off\nLARP_FRAME_RATE=50\nLARP_D3D12_DRED=1\n" +
+                           string.Join("\n", old.ToArray());
+            profile.Set("extra", saved);
+            profile.Set("resolution", "2560x1440");
+            profile.Set("keep_game_taa", true);
+            profile.Set("skip_while_compiling", true);
+            Dictionary<string, string> manual = ForRun(profile, null, null, null, null);
+            profile.Set("compatibility_mode", true);
+            List<string> paused = new List<string>(), changes = new List<string>();
+            Dictionary<string, string> fallback = ForRun(profile, null, null, paused, changes);
+            bool restore = true;
+            foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)
+                restore &= Get(manual, entry.Name) == "1" && !fallback.ContainsKey(entry.Name);
+            check("compatibility ignores stale tuning settings", restore && paused.Count == old.Count && changes.Count == 0 &&
+                  Get(fallback, Compatibility) == "1" && !manual.ContainsKey(Compatibility), string.Join(", ", paused.ToArray()));
+            bool same = true;
+            foreach (KeyValuePair<string, string> pair in manual)
+                if (!Catalog.Tuned(pair.Key)) same &= Get(fallback, pair.Key) == pair.Value;
+            check("compatibility preserves graphics, diagnostics and player preferences", same && Get(fallback, "LARP_UPSCALER") == "xess" &&
+                  Get(fallback, "LARP_FRAME_RATE") == "50" && Get(fallback, "LARP_RESOLUTION") == "2560x1440" && Get(fallback, PipelineSkip) == PipelineSkipMs, null);
+            check("compatibility warns about paused values", Note("LARP_RAW_MAX=1", null, true).Contains("Compatibility mode") &&
+                  !Note("LARP_RAW_MAX=1", null, true).Contains(CacheKeyNote), null);
+            profile.Set("compatibility_mode", false);
+            Dictionary<string, string> again = ForRun(profile, null, null, null, null);
+            check("compatibility is reversible", !again.ContainsKey(Compatibility) && Get(again, "LARP_RAW_MAX") == "1" && profile.Text("extra", "") == saved, null);
+            profile.Set("extra", "larp_compatibility=1");
+            check("use the compatibility toggle", !ForRun(profile, null, null, null, null).ContainsKey(Compatibility), null);
+            profile.Set("compatibility_mode", true);
+            profile.Set("extra", "LARP_COMPATIBILITY=0");
+            check("Extra cannot silently clear compatibility", Get(ForRun(profile, null, null, null, null), Compatibility) == "1", null);
+            profile.Set("extra", "LARP_SPLIT_READINESS=1");
+            check("compatibility keeps the stable texture path", !ForRun(profile, null, null, null, null).ContainsKey("LARP_SPLIT_READINESS") &&
+                  Note("LARP_SPLIT_READINESS=1", null, true).Contains("Compatibility mode"), null);
+            profile.Set("compatibility_mode", false);
+            check("the manual texture experiment is preserved", Get(ForRun(profile, null, null, null, null), "LARP_SPLIT_READINESS") == "1", null);
+
             // the Extra switches' notes (Catalog)
             note = Note("$env:LARP_HDR = '1'");
             check("note: PowerShell's form", note == "Not passed on: $env:LARP_HDR = '1': PowerShell’s form; write LARP_HDR=1 here.", note);

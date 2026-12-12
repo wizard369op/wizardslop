@@ -285,7 +285,25 @@ pub(crate) fn runtime_held(pool: Pool, bytes: u64, held: bool) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_with_book(object, pool, place, bytes, None);
+}
+
+/// The slab limit covers heaps still held by submitted resources. Refuse
+/// placement if the heap cannot carry its share of that limit.
+pub(crate) fn copy_heap(pool: Pool, heap: &ID3D12Heap, book: &std::sync::Arc<crate::ownedslab::Book>) -> bool {
+    // SAFETY: a plain query of a live heap.
+    let desc = unsafe { heap.GetDesc() };
+    tag_with_book(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, Some(book.clone()))
+}
+
+fn tag_with_book(
+    object: &ID3D12Object,
+    pool: Pool,
+    place: Place,
+    bytes: u64,
+    book: Option<std::sync::Arc<crate::ownedslab::Book>>,
+) -> bool {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, book }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -298,7 +316,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
         if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }
+        return false;
     }
+    true
 }
 
 /// A counted object's pool, place and bytes: private data of the object, a
@@ -311,6 +331,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    book: Option<std::sync::Arc<crate::ownedslab::Book>>,
 }
 
 #[repr(C)]
@@ -440,6 +461,9 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    if crate::cardmem::heapstats::on() {
+        crate::cardmem::heapstats::start();
+    }
     let start = *START.get_or_init(Instant::now);
     let ms = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
@@ -452,6 +476,11 @@ pub(crate) fn second() {
     WRITTEN.store(ms, Ordering::Relaxed);
     let a = now();
     tracing::info!("{}", short_line(groups, &a, crate::cardmem::figures().map(|f| f.budget), crate::pipeline::host_counts()));
+    if let Some(line) = crate::copyslab::line() {
+        tracing::info!("{line}");
+    }
+    crate::texevents::refill::report();
+    crate::resource::reserve::report();
     if tracing::enabled!(tracing::Level::DEBUG) {
         line(groups, passed);
     }

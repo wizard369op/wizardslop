@@ -118,7 +118,7 @@ fn ready(upscaler: u32) -> bool {
     }
 }
 
-fn name(upscaler: u32) -> &'static str {
+pub(crate) fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
         FSR => "FSR",
@@ -276,6 +276,10 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if upscaler_of(asked) == OWN {
+        // The external render-size callback will no longer be called.
+        crate::indirect::render_size(0, 0);
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -300,7 +304,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let size = (side(width), side(height));
+    crate::indirect::render_size(size.0 as u32, size.1 as u32);
+    size
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1616,7 +1622,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             code = FFX_OK;
             if let Some(out) = crate::resource::host_resource(out) {
-                crate::sharpen::record(list, state, out.as_raw(), ctx.flags & FFX_HDR != 0);
+                crate::sharpen::record(list, state, out.as_raw(), ctx.flags & FFX_HDR != 0, XESS);
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -1765,7 +1771,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0, DLSS);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

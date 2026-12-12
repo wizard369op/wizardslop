@@ -81,6 +81,21 @@ pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
+/// Largest raw byte offset admitted by `op`. A view can start as far
+/// into its backing buffer as `CONSTANTS_REACH`. A small immediate at
+/// that start still fits, including the last dword of a four-word read.
+const RAW_LIMIT: u32 = 0x7fff_ffc0;
+const INLINE_END: u32 = RAW_LIMIT - CONSTANTS_REACH as u32;
+pub(super) const INLINE_ROW: u32 = (INLINE_END - 12) / 16;
+
+fn scalar_words(offset: Option<u32>, left: u32) -> u32 {
+    if offset.is_some_and(|k| k.is_multiple_of(4) && k <= INLINE_END - 12) {
+        left.min(4)
+    } else {
+        1
+    }
+}
+
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the
@@ -182,6 +197,8 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// DXIL uses both the low-precision and native low-precision bits.
+    pub const NATIVE_HALF: u64 = (1 << 5) | (1 << 23);
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -265,6 +282,11 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    pub scalar_loads: bool,
+    pub raw_max: bool,
+    pub table_offsets: bool,
+    pub matrix_round: bool,
+    pub native_pairs: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -364,6 +386,11 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            scalar_loads: super::scalar_loads() && super::by_hash::current_hash() != super::PROBE_RAYS,
+            raw_max: super::raw_max(super::by_hash::current_hash()),
+            table_offsets: super::table_offsets(),
+            matrix_round: super::matrix_round(super::by_hash::current_hash()),
+            native_pairs: super::native_pairs(super::by_hash::current_hash()),
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -451,7 +478,7 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_LIMIT };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
@@ -466,6 +493,112 @@ impl Shader {
             }
             _ => args,
         };
+        self.call_dx(block, name, attr, ret, opcode, args)
+    }
+
+    /// One dword of the descriptor list, raw view shifts or strides.
+    /// Take the original descriptor byte address for a list and a slot
+    /// for the other two. Each has an exact upper bound before scaling.
+    pub fn table_read(&mut self, block: usize, slot: u8, input: V) -> V {
+        use super::bitcode::Bin;
+        const {
+            assert!((u32::MAX >> 5) <= RAW_LIMIT / 4);
+            assert!(SLOT_STRIDES_COUNT - 1 <= RAW_LIMIT / 4);
+        }
+        let index = match slot {
+            SLOT_TABLES => {
+                // One list word per 32-byte descriptor. The descriptor
+                // table SRV still bounds the read to its scratch chunk.
+                let five = self.m.i32(5);
+                self.m.bin(block, Bin::LShr, input, five)
+            }
+            SLOT_STRIDES | SLOT_SHIFTS => {
+                // Root views have no hardware bounds. Keep the slot
+                // limit even for lanes which are not active.
+                let last = self.m.i32(SLOT_STRIDES_COUNT - 1);
+                self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[input, last])
+            }
+            _ => unreachable!(),
+        };
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, Bin::Shl, index, two);
+        let h = self.root_srv_handle(slot);
+        let iu = self.m.undef(self.t.i32);
+        let mask = self.m.i8(1);
+        let align = self.m.i32(4);
+        let args = &[h, byte, iu, mask, align];
+        if self.table_offsets {
+            // As proved above, applying RAW_LIMIT a second time
+            // cannot affect any of these three byte offsets.
+            self.call_dx(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, args)
+        } else {
+            self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, args)
+        }
+    }
+
+    /// The byte offset `off` through a raw view that begins `shift` bytes
+    /// early, in the current block: `off + shift`, or `off` itself where the
+    /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
+    /// 0), lies outside the console's view and outside the host's, and must
+    /// not wrap onto the bytes the host's view has before the console's.
+    pub fn shifted(&mut self, c: usize, off: V, shift: V) -> V {
+        use super::bitcode::{Bin, pred};
+        let biased = self.m.bin(c, Bin::Add, off, shift);
+        if self.raw_max {
+            // Without a carry, biased >= off. With a carry, biased
+            // is strictly below *both* summands. UMax thus returns
+            // exactly the same bits as the select, for every shift.
+            // The caller still applies the ordinary raw address limit.
+            return self.op(c, "binary.i32", Attr::ReadNone, self.t.i32, 39, &[off, biased]);
+        }
+        let wrapped = self.m.cmp(c, pred::IULT, biased, shift);
+        self.m.select(c, wrapped, off, biased)
+    }
+
+    /// A scalar read through a descriptor with a known bound on its
+    /// starting byte. Returns the raw result and how many words it holds.
+    /// The host gives us a prefix of fewer than 16 bytes or an offset in
+    /// its heap view. Clamp that prefix here too, even for a bad descriptor.
+    ///
+    /// Write M = RAW_LIMIT and s = the prefix. Self::shifted followed by
+    /// the raw clamp is exactly s + min(k, M - s). If s + k would wrap,
+    /// k >= 2^32 - s > M, so both give M. Otherwise this is ordinary
+    /// saturation. For a small immediate the min disappears entirely.
+    /// The driver can share the bound and add the immediate without a
+    /// per-lane carry, select and read-back to a scalar register.
+    pub fn scalar_read(&mut self, block: usize, h: V, shift: V, byte: V, left: u32) -> (V, u32) {
+        use super::bitcode::Bin;
+        let fixed = self.m.int_value(byte).map(|v| v as u32);
+        let n = scalar_words(fixed, left);
+        let reach = self.m.i32(CONSTANTS_REACH as u32);
+        let start = self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[shift, reach]);
+        let delta = if fixed.is_some_and(|k| k <= INLINE_END) {
+            byte
+        } else {
+            let last = self.m.i32(RAW_LIMIT);
+            let room = self.m.bin(block, Bin::Sub, last, start);
+            self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[byte, room])
+        };
+        let at = self.m.bin(block, Bin::Add, start, delta);
+        // Only consecutive aligned immediates can share a read. The mask
+        // requests exactly those dwords. A partial read past an SRV's
+        // end returns zero independently for each out-of-view dword.
+        let u = self.m.undef(self.t.i32);
+        let mask = self.m.i8((1 << n) - 1);
+        let align = self.m.i32(4);
+        let result = self.call_dx(
+            block,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.t.res_ret,
+            139,
+            &[h, at, u, mask, align],
+        );
+        (result, n)
+    }
+
+    /// Emit after `op`, `scalar_read` or `table_read` has bounded the address.
+    fn call_dx(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -783,6 +916,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_HALF, used.half),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1107,6 +1241,9 @@ impl Shader {
         // to one join, as DXC writes them; before the latches are made one)
         if super::join_edges() {
             self.m.skip_empty_edges();
+            if super::probe_joins(super::by_hash::current_hash()) {
+                self.m.probe_joins();
+            }
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
@@ -1139,6 +1276,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE_HALF != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;

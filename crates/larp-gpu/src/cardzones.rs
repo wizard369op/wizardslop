@@ -42,7 +42,9 @@
 //! copies' pieces, frame generation's), and every list of a submission
 //! that was waited for at once, which lands nothing.
 //!
-//! The copy queue's lists take none. Its timestamps are a query heap of
+//! Normally the copy queue takes none. A separate native-only measurement
+//! (`LARP_DMA_TIMES`, see [`dma`]) is explicitly opt-in. Its timestamps
+//! need a query heap of
 //! their own kind, and under vkd3d-proton the copy queue is the card's
 //! transfer-only queue family where it has one (`device.c`,
 //! `VKD3D_QUEUE_FAMILY_TRANSFER`), while the runtime resets and reads a
@@ -89,6 +91,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -98,13 +101,19 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+mod before;
+pub(crate) mod dma;
+pub(crate) mod episodes;
+mod programs;
+use before::{Before, Origin};
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
@@ -164,10 +173,10 @@ pub(crate) fn title_phase() -> Option<&'static str> {
 }
 
 /// Whether the title's render phases are wanted named
-/// ([`title_records`]): for the profiler's zones, or for the markers
+/// ([`title_records`]): for the clock report, the profiler's zones or the markers
 /// (`LARP_MARKERS`, or device-removed data on).
 pub fn phases_wanted() -> bool {
-    larp_tracy::ON || crate::markers::on()
+    on() || crate::markers::on()
 }
 
 /// The timestamps of a list and where they are read.
@@ -213,10 +222,18 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// CPU clock at the end of the host close, zero if unobserved.
+    closed_ns: AtomicU64,
     marks: Mutex<Marks>,
 }
 
 impl OnList {
+    pub(crate) fn closed(&self) {
+        if times() {
+            self.closed_ns.store(crate::framewaits::clock(Instant::now()), Ordering::Relaxed);
+        }
+    }
+
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -227,6 +244,7 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.closed_ns.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -237,6 +255,10 @@ impl OnList {
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
 fn stamps(count: u32) -> Option<Stamps> {
+    typed_stamps(count, D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
+}
+
+fn typed_stamps(count: u32, kind: windows::Win32::Graphics::Direct3D12::D3D12_QUERY_HEAP_TYPE) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
@@ -256,7 +278,7 @@ fn stamps(count: u32) -> Option<Stamps> {
     unsafe {
         device
             .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: kind, Count: count, NodeMask: 0 },
                 &mut heap,
             )
             .ok()?;
@@ -294,6 +316,9 @@ fn timed(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if name != START {
+        list.recording.command();
+    }
     // (the start of a list is the title's work: no pass of the layer's)
     crate::markers::at(list, (name != START).then_some(name));
     timed(list, name.as_ptr() as u64, || Cow::Borrowed(name));
@@ -506,16 +531,37 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    copy_signal: u64,
+    /// What led to this send, on the queue's clock.
+    origin: Origin,
+}
+
+/// Age on the CPU clock just before the existing queue calibration.
+/// The calibration call itself limits the precision of this estimate.
+fn request_clock(age: Duration, (now, hz): (u64, u64)) -> Option<u64> {
+    if hz == 0 {
+        return None;
+    }
+    let elapsed = age.as_nanos().checked_mul(u128::from(hz))? / 1_000_000_000;
+    now.checked_sub(u64::try_from(elapsed).ok()?)
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let origin = match REQUEST.get() {
+            Origin::Unknown => Origin::Unknown,
+            _ => REQUEST.replace(Origin::Further),
+        };
+        let now = crate::framewaits::clock(Instant::now());
+        let clock = host.queue_clock(queue);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock: clock.map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            copy_signal: dma::signal(queue),
+            origin: clock.map(|clock| origin.on_queue(now, clock)).unwrap_or_default(),
         }
     }
 }
@@ -523,7 +569,34 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, copy_signal: 0, origin: Origin::Unknown }) };
+    static REQUEST: Cell<Origin> = const { Cell::new(Origin::Unknown) };
+}
+
+/// If no lists go out, the next submission must not inherit this start.
+fn entering(origin: Origin) -> impl Drop {
+    struct Restore(Origin);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST.set(self.0);
+        }
+    }
+    Restore(REQUEST.replace(origin))
+}
+
+/// The title's request and the last close of the lists it submits now.
+/// Copy only timestamps so that the host can take ownership of the lists.
+pub(crate) fn requested(at: Instant, lists: &[crate::list::Detached]) -> impl Drop + use<> {
+    let closes = lists.iter().map(|l| l.host().zones.closed_ns.load(Ordering::Relaxed));
+    entering(Origin::title(crate::framewaits::clock(at), closes))
+}
+
+pub(crate) fn released() -> impl Drop {
+    entering(Origin::Released(crate::framewaits::clock(Instant::now())))
+}
+
+pub(crate) fn presenting() -> impl Drop {
+    entering(Origin::Present(crate::framewaits::clock(Instant::now())))
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -668,7 +741,14 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
         }
-        SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
+        let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let parts = if queue == 0 && crate::hitch::on() {
+            episodes::record(&mut spans.parts, &m.marks, t)
+        } else {
+            0..0
+        };
+        spans.spans.push(Span {
+            parts,
             start: t[0],
             end,
             sent,
@@ -709,23 +789,44 @@ struct Sum {
     longest: u64,
 }
 
-/// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+/// Two breakdowns of the same timestamps. Take both together at a
+/// report boundary, even when a list lands during the report.
+#[derive(Default)]
+struct Sums {
+    names: std::collections::HashMap<String, Sum>,
+    phases: std::collections::HashMap<Option<&'static str>, u64>,
+}
+
+impl Sums {
+    fn add(&mut self, marks: &[Mark], t: &[u64]) {
+        // Consecutive marks normally share a phase. Charge its time with
+        // one lookup per stretch, even on a list with thousands of marks.
+        let mut k = 0;
+        for group in marks.chunk_by(|a, b| a.scope == b.scope) {
+            let mut elapsed = 0;
+            for mark in group {
+                let ticks = t[k + 1].saturating_sub(t[k]);
+                k += 1;
+                let s = match self.names.get_mut(mark.name.as_ref()) {
+                    Some(s) => s,
+                    None => self.names.entry(mark.name.as_ref().to_owned()).or_default(),
+                };
+                s.stretches += 1;
+                s.ticks += ticks;
+                s.longest = s.longest.max(ticks);
+                elapsed += ticks;
+            }
+            *self.phases.entry(group[0].scope).or_default() += elapsed;
+        }
+    }
+}
+
+static SUMS: [Mutex<Option<Sums>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
-        };
-        s.stretches += 1;
-        s.ticks += ticks;
-        s.longest = s.longest.max(ticks);
-    }
+    sums.get_or_insert_with(Default::default).add(marks, t);
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
@@ -734,6 +835,7 @@ const BETWEEN: &str = "between lists";
 /// A list landed on a host queue: its first and last timestamp, how it was
 /// sent, and the name of its last mark.
 struct Span {
+    parts: std::ops::Range<usize>,
     start: u64,
     end: u64,
     sent: Sending,
@@ -744,6 +846,7 @@ struct Span {
 /// the one that reached furthest: its last timestamp, its last mark and
 /// its submission.
 struct Spans {
+    parts: Vec<episodes::Part>,
     spans: Vec<Span>,
     reach: u64,
     last: Cow<'static, str>,
@@ -751,8 +854,9 @@ struct Spans {
 }
 
 /// [`Spans`] per host queue.
-static SPANS: [Mutex<Spans>; 2] =
-    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 }) }; 2];
+static SPANS: [Mutex<Spans>; 2] = [const {
+    Mutex::new(Spans { parts: Vec::new(), spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 })
+}; 2];
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
@@ -764,10 +868,14 @@ struct Gaps {
     /// Before a submission's first list, until the submission was sent:
     /// the queue had nothing to run.
     unsent: Sum,
+    /// Disjoint portions of unsent time. Held and layer-only submissions
+    /// lack an immediate matching title call.
+    before: Before,
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
     sent_behind: [Sum; 8],
+    copy: dma::Dependency,
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
@@ -779,6 +887,13 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+}
+
+impl Gaps {
+    fn until_send(&mut self, prev_end: u64, cut: u64, origin: Origin) {
+        self.unsent.add(cut - prev_end);
+        self.before.add(prev_end, cut, origin);
+    }
 }
 
 impl Sum {
@@ -803,10 +918,14 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, late: u64, copies: Option<&dma::Snapshot>) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
+    if queue == 0 && crate::hitch::on() {
+        episodes::landed(spans.reach, spans.submission, &landed, &spans.parts, copies);
+    }
+    spans.parts.clear();
     let mut gaps = Gaps::default();
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
@@ -820,10 +939,13 @@ fn between(queue: usize, late: u64) -> Gaps {
                 0
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
-                gaps.unsent.add(cut - spans.reach);
+                gaps.until_send(spans.reach, cut, s.sent.origin);
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
+                if s.sent.behind & WAIT_COPY != 0 && s.start > cut && let Some(snapshot) = copies {
+                    gaps.copy.add(cut, s.start, snapshot.last(queue, s.sent.copy_signal));
+                }
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
@@ -845,6 +967,70 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
+/// Mutually exclusive groups of the stretches already timed by the card.
+/// Keep the tail of small programs that do not appear in the top forty.
+/// A mark names the work following it, including any intervening barriers.
+#[derive(Default)]
+struct Work {
+    draws: u64,
+    dispatches: u64,
+    upscale: u64,
+    structures: u64,
+    uploads: u64,
+    start: u64,
+    other: u64,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Group {
+    Draws,
+    Dispatches,
+    Upscale,
+    Structures,
+    Uploads,
+    Start,
+    Other,
+}
+
+impl Group {
+    fn of(name: &str) -> Self {
+        match name {
+            START => Self::Start,
+            "draws" => Self::Draws,
+            s if s.starts_with(DRAWS) => Self::Draws,
+            s if s.starts_with("layer: upscaler (") || s.starts_with("layer: NIS sharpening") => Self::Upscale,
+            s if s.starts_with("layer: ray-tracing ") || s == "layer: position copies for the builds" => Self::Structures,
+            "layer: texture uploads" | "layer: uploads into texture objects" | "layer: mip handles' copies" => Self::Uploads,
+            "dispatches" => Self::Dispatches,
+            s if s.starts_with("compute ") || s.contains(" [compute ") => Self::Dispatches,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Work {
+    fn add(&mut self, name: &str, ticks: u64) {
+        self.credit(Group::of(name), ticks);
+    }
+
+    fn credit(&mut self, kind: Group, ticks: u64) {
+        let count = match kind {
+            Group::Draws => &mut self.draws,
+            Group::Dispatches => &mut self.dispatches,
+            Group::Upscale => &mut self.upscale,
+            Group::Structures => &mut self.structures,
+            Group::Uploads => &mut self.uploads,
+            Group::Start => &mut self.start,
+            Group::Other => &mut self.other,
+        };
+        *count += ticks;
+    }
+
+    fn total(&self) -> u64 {
+        self.draws + self.dispatches + self.upscale + self.structures + self.uploads + self.start + self.other
+    }
+}
+
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -861,6 +1047,11 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    crate::hitch::streaming_window();
+    crate::queues::report_waits(frames);
+    crate::wcheap::report_locks(frames);
+    crate::submitzones::times::report(frames);
+    let copies = dma::snapshot(frames);
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -870,22 +1061,67 @@ pub(crate) fn report() {
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), copies.as_ref());
+        let Some(Sums { names: sums, phases }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
         let Some(hz) = hz else {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
-        queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        let mut work = Work::default();
         for (name, s) in &sums {
+            work.add(name, s.ticks);
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let per_frame = |ticks| ms(ticks) / frames;
+        queues[queue] = (per_frame(work.total()), sums.len());
+        if copies.is_some() {
+            gaps.copy.report(queue, frames, hz);
+        }
+        // The top-forty cutoff can hide small parts of a gap. Report the
+        // whole partition independently, each tick in just one column.
+        let b = &gaps.before;
+        tracing::info!(
+            "GPU gaps (LARP_CARD_TIMES), {} over {frames:.0} frames, ms/frame: before request {:.3}, request to send {:.3}, \
+             own or unknown {:.3}, after send {:.3}, within batch {:.3}, uncalibrated {:.3}",
+            if queue == crate::queues::GRAPHICS { "graphics" } else { "compute" },
+            per_frame(b.before_request()), per_frame(b.call_to_send), per_frame(b.no_request()),
+            per_frame(gaps.sent.ticks), per_frame(gaps.inside.ticks), per_frame(gaps.unknown.ticks)
+        );
+        tracing::info!(
+            "GPU unsent (LARP_CARD_TIMES), {} over {frames:.0} frames, ms/frame: until last list closed {:.3}, \
+             closed to request {:.3}, close unknown {:.3}, request to send {:.3}, before release {:.3}, \
+             release to send {:.3}, before present copy {:.3}, present copy to send {:.3}, further sends {:.3}, unknown {:.3}",
+            if queue == crate::queues::GRAPHICS { "graphics" } else { "compute" },
+            per_frame(b.to_close), per_frame(b.closed_to_call), per_frame(b.missing_close), per_frame(b.call_to_send),
+            per_frame(b.to_release), per_frame(b.release_to_send), per_frame(b.to_present), per_frame(b.present_to_send),
+            per_frame(b.further), per_frame(b.unknown)
+        );
+        let mut rows: Vec<_> = phases.into_iter().collect();
+        rows.sort_unstable_by_key(|&(name, ticks)| (std::cmp::Reverse(ticks), name));
+        let parts: Vec<_> = rows.iter().map(|&(name, ticks)| {
+            format!("{} {:.3}", name.unwrap_or("unscoped"), per_frame(ticks))
+        }).collect();
+        tracing::info!(
+            "GPU phases (LARP_CARD_TIMES), {} over {frames:.0} frames, ms/frame by recording phase, including barriers, {}",
+            if queue == crate::queues::GRAPHICS { "graphics" } else { "compute" },
+            parts.join(", ")
+        );
+        tracing::info!(
+            "GPU groups (LARP_CARD_TIMES), {} over {frames:.0} frames, ms/frame in lists {:.3} across {} marks by name: \
+             draws {:.3}, dispatches {:.3}, external upscale with sharpening {:.3}, ray-tracing preparation and builds {:.3}, \
+             texture transfers {:.3}, list start {:.3}, other {:.3}. Gaps between lists separately {:.3} ms/frame",
+            if queue == crate::queues::GRAPHICS { "graphics" } else { "compute" },
+            queues[queue].0, sums.len(), per_frame(work.draws), per_frame(work.dispatches),
+            per_frame(work.upscale), per_frame(work.structures), per_frame(work.uploads),
+            per_frame(work.start), per_frame(work.other), per_frame(gaps.all.ticks)
+        );
+        programs::report(queue, frames as u64, hz, &sums);
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
@@ -1003,5 +1239,88 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_time_uses_the_queue_frequency_and_rejects_invalid_readings() {
+        assert_eq!(request_clock(Duration::from_micros(321), (50_000, 100_000_000)), Some(17_900));
+        assert_eq!(request_clock(Duration::from_nanos(19), (50, 100_000_000)), Some(49));
+        assert_eq!(request_clock(Duration::ZERO, (50, 0)), None);
+        assert_eq!(request_clock(Duration::from_secs(1), (3, 4)), None);
+        assert_eq!(request_clock(Duration::MAX, (u64::MAX, u64::MAX)), None);
+    }
+
+    #[test]
+    fn a_request_with_no_send_cannot_leak_into_an_unrelated_submission() {
+        let outer = Origin::Title { call: 42, closed: None };
+        let first = entering(outer);
+        {
+            let _empty = entering(Origin::Released(45));
+            assert_eq!(REQUEST.get(), Origin::Released(45));
+        }
+        assert_eq!(REQUEST.replace(Origin::Further), outer);
+        assert_eq!(REQUEST.get(), Origin::Further);
+        drop(first);
+        assert_eq!(REQUEST.get(), Origin::Unknown);
+    }
+
+    #[test]
+    fn requests_split_only_the_unsent_part_of_a_gap() {
+        let mut g = Gaps::default();
+        for call in [8, 13, 24] {
+            g.until_send(10, 20, Origin::Title { call, closed: None });
+        }
+        g.until_send(10, 20, Origin::Unknown);
+        g.until_send(21, 21, Origin::Released(20));
+        assert_eq!(g.unsent.ticks, 40);
+        assert_eq!((g.before.before_request(), g.before.call_to_send, g.before.no_request()), (13, 17, 10));
+    }
+
+    #[test]
+    fn phases_and_programs_partition_the_same_intervals() {
+        let zone = |scope, name| Mark { scope, name: Cow::Borrowed(name) };
+        let a = Some("indirect lighting");
+        let b = Some("shadows");
+        let mut s = Sums::default();
+        s.add(&[], &[]);
+        s.add(&[
+            zone(None, START), zone(a, "a"), zone(a, "b"), zone(b, "a"), zone(None, "c"), zone(a, "a"),
+        ], &[2, 4, 7, 9, 16, 17, 22]);
+        // A bad timestamp is treated the same by both breakdowns.
+        s.add(&[zone(a, "b"), zone(a, "b"), zone(None, START)], &[11, 10, 14, 18]);
+        assert_eq!((s.phases[&None], s.phases[&a], s.phases[&b]), (7, 14, 7));
+        assert_eq!(s.names.values().map(|s| s.ticks).sum::<u64>(), 28);
+        let a = s.names["a"];
+        assert_eq!((a.stretches, a.ticks, a.longest), (3, 15, 7));
+    }
+
+    #[test]
+    fn groups_count_each_mark_once_including_small_and_named_programs() {
+        let mut work = Work::default();
+        for i in 0..90 {
+            work.add(&format!("draws: mesh {i} + pixel 123"), 1);
+        }
+        work.add("draws", 1);
+        work.add("compute abcd", 2);
+        work.add("named shader [compute abcd]", 3);
+        work.add("layer: upscaler (XeSS)", 4);
+        work.add("layer: NIS sharpening of XeSS's picture", 2);
+        work.add("layer: ray-tracing inputs decoded (indices, positions)", 3);
+        work.add("layer: ray-tracing builds: bottom-level updates", 4);
+        work.add("layer: ray-tracing instance copies", 5);
+        work.add("layer: ray-tracing structure copies", 6);
+        work.add("layer: ray-tracing structure builds", 5);
+        work.add("layer: position copies for the builds", 6);
+        work.add("layer: mip handles' copies", 7);
+        work.add(START, 8);
+        work.add("unclassified", 9);
+        assert_eq!((work.draws, work.dispatches, work.upscale), (91, 5, 6));
+        assert_eq!((work.structures, work.uploads, work.start, work.other), (29, 7, 8, 9));
+        assert_eq!(work.total(), 155);
     }
 }

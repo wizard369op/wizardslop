@@ -523,6 +523,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // Only this program's translation depends on the probe experiment.
+    // Use the same host, optimization and switch checks as the emitter.
+    if super::probe_joins(h) {
+        f.u64(8);
+        any = true;
+    }
+    if super::matrix_round(h) {
+        f.u64(9);
+        any = true;
+    }
+    if super::native_pairs(h) {
+        f.u64(10);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

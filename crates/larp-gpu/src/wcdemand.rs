@@ -97,22 +97,29 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
-    let mut live = live();
-    live.insert(at, len);
-    let started = std::time::Instant::now();
-    // SAFETY: pages of the heap's reservation; committing a committed page
-    // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
-        COUNTS[3].fetch_add(1, Relaxed);
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-        return;
-    }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-    COUNTS[1].fetch_max(now, Relaxed);
+    let asking = crate::hitch::on().then(std::time::Instant::now);
+    let noted = 'locked: {
+        let mut live = live();
+        let waited = asking.map(|asked| asked.elapsed().as_nanos() as u64);
+        live.insert(at, len);
+        let started = std::time::Instant::now();
+        // SAFETY: pages of the heap's reservation; committing a committed page
+        // leaves it as it is.
+        let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+        let error = done.is_null().then(std::io::Error::last_os_error);
+        let ns = started.elapsed().as_nanos() as u64;
+        COUNTS[COMMIT_NS].fetch_add(ns, Relaxed);
+        COUNTS[COMMITS].fetch_add(1, Relaxed);
+        if let Some(error) = error {
+            COUNTS[3].fetch_add(1, Relaxed);
+            tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+            break 'locked Noted { waited, ns, bytes: 0 };
+        }
+        let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+        COUNTS[1].fetch_max(now, Relaxed);
+        Noted { waited, ns, bytes: (to - from) as u64 }
+    };
+    noted.to_hitch(false);
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -121,26 +128,74 @@ pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let Some(len) = live.remove(&at) else {
-        return;
+    let asking = crate::hitch::on().then(std::time::Instant::now);
+    let noted = 'locked: {
+        let mut live = live();
+        let waited = asking.map(|asked| asked.elapsed().as_nanos() as u64);
+        let Some(len) = live.remove(&at) else {
+            break 'locked Noted { waited, ns: 0, bytes: 0 };
+        };
+        let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+        let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
+        let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
+        let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
+        // What the commit counted and this does not give back stays counted
+        // with the neighbours that share it: the figure is pages, not bytes
+        // asked for, and a page two allocations share was counted by each.
+        COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+        if from < to {
+            let started = std::time::Instant::now();
+            // SAFETY: whole pages of the heap's reservation that no live
+            // allocation reaches; the allocator has not freed the range yet,
+            // so none is handed it meanwhile.
+            let freed = unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) } != 0;
+            let ns = started.elapsed().as_nanos() as u64;
+            COUNTS[DECOMMIT_NS].fetch_add(ns, Relaxed);
+            COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+            break 'locked Noted { waited, ns, bytes: if freed { (to - from) as u64 } else { 0 } };
+        }
+        Noted { waited, ns: 0, bytes: 0 }
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
-    let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
-    let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
-    // What the commit counted and this does not give back stays counted
-    // with the neighbours that share it: the figure is pages, not bytes
-    // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
-    if from < to {
-        let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches; the allocator has not freed the range yet,
-        // so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    noted.to_hitch(true);
+}
+
+/// One commit's or decommit's share of the hitch line (`LARP_HITCH_MS`):
+/// nanoseconds waiting for the live allocations' lock (`None`: the line is
+/// off, and nothing is added), nanoseconds in `VirtualAlloc` or
+/// `VirtualFree` (the clock the memory line reads), and the bytes of the
+/// page range the call was asked for if it succeeded (a page two
+/// allocations share is in each one's range). Added after the lock is let
+/// go, to the hitch line's own counters: the memory line's are not touched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Noted {
+    waited: Option<u64>,
+    ns: u64,
+    bytes: u64,
+}
+
+impl Noted {
+    /// The hitch counters this adds to, and by how much (`free`: a
+    /// decommit); empty while the line is off.
+    fn columns(self, free: bool) -> Option<[(crate::hitch::K, u64); 3]> {
+        use crate::hitch::K;
+        let waited = self.waited?;
+        Some(if free {
+            [(K::WcFreeLockNs, waited), (K::WcDecommitNs, self.ns), (K::WcDecommitBytes, self.bytes)]
+        } else {
+            [(K::WcAllocLockNs, waited), (K::WcCommitNs, self.ns), (K::WcCommitBytes, self.bytes)]
+        })
+    }
+
+    fn to_hitch(self, free: bool) {
+        if self.waited.is_some() && self.bytes > 0 {
+            use crate::hitch::activity::{Event, mark};
+            mark(if free { Event::Decommit } else { Event::Commit }, std::time::Instant::now);
+        }
+        for (k, n) in self.columns(free).into_iter().flatten() {
+            if n != 0 {
+                crate::hitch::add(k, n);
+            }
+        }
     }
 }
 
@@ -203,4 +258,31 @@ fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(outside));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hitch::K;
+
+    #[test]
+    fn the_hitch_columns_are_added_only_with_the_line_on() {
+        let off = Noted { waited: None, ns: 9, bytes: 4096 };
+        assert!(off.columns(false).is_none());
+        assert!(off.columns(true).is_none());
+    }
+
+    #[test]
+    fn a_commit_and_a_decommit_go_to_their_own_columns() {
+        let n = Noted { waited: Some(3), ns: 5, bytes: 8192 };
+        let ks = |c: [(K, u64); 3]| c.map(|(k, v)| (k as usize, v));
+        assert_eq!(
+            ks(n.columns(false).unwrap()),
+            [(K::WcAllocLockNs as usize, 3), (K::WcCommitNs as usize, 5), (K::WcCommitBytes as usize, 8192)]
+        );
+        assert_eq!(
+            ks(n.columns(true).unwrap()),
+            [(K::WcFreeLockNs as usize, 3), (K::WcDecommitNs as usize, 5), (K::WcDecommitBytes as usize, 8192)]
+        );
+    }
 }

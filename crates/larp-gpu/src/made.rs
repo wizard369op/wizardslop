@@ -11,6 +11,11 @@
 //! vkd3d-proton they are pieces of larger Vulkan allocations and cost
 //! nothing there. So what a frame makes is said by its maker, to be kept
 //! and used again instead.
+//!
+//! How long each buffer took, by the same places, is [`times`]'s (with the
+//! hitch line, `LARP_HITCH_MS`).
+
+pub(crate) mod times;
 
 use std::collections::HashMap;
 use std::panic::Location;

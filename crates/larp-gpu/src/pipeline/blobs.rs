@@ -179,6 +179,11 @@ fn store() -> Option<&'static Store> {
     }))
 }
 
+/// Extra startup jobs only help when the driver blob can be reused.
+pub(super) fn persistent() -> bool {
+    store().is_some_and(|s| s.entries.is_some())
+}
+
 /// Whether compiled pipelines are kept on disk and loaded from there
 /// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
 /// without a blob and none is kept, while the lists of the title's

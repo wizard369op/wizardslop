@@ -25,6 +25,10 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! The original pool counts heaps until the last copy and allocator
+//! reference go away. The experimental `crate::copyslab` pools also hold
+//! the book in a host memory tag until the driver releases the heap.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -35,30 +39,104 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 /// The bytes of a heap.
-const HEAP: u64 = 16 << 20;
+pub(crate) const HEAP: u64 = 16 << 20;
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
-const ALIGN: u64 = 1 << 16;
+pub(crate) const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
-/// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
-#[derive(Default)]
-struct Counts {
-    live: AtomicU64,
-    kept: AtomicU64,
+/// What a set of slabs places and how much it may keep.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rules {
+    /// The fewest and most bytes of a copy placed, on [`ALIGN`]: another
+    /// is committed on its own.
+    pub(crate) least: u64,
+    pub(crate) most: u64,
+    /// What the heaps kept may hold past twice the copies alive.
+    pub(crate) slack: u64,
+    /// The most bytes of heaps kept at once, however many copies are alive.
+    pub(crate) cap: u64,
+    /// After a heap that could not be made, how many asks are committed on
+    /// their own before a heap is tried again (0: tried at the next ask).
+    pub(crate) rest: u32,
 }
 
-static COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
+/// The rules of the copies of memory the GPU owns (`crate::shadow`
+/// `owned_copy`): any size up to [`LARGEST`], kept within twice the copies
+/// alive and [`SLACK`], a heap tried again at each ask.
+const OWNED: Rules = Rules {
+    least: 1,
+    most: LARGEST,
+    slack: SLACK,
+    cap: u64::MAX,
+    rest: 0,
 };
+
+/// What [`Counts::asks`] counts, by its index.
+pub(crate) mod ask {
+    /// Copies placed.
+    pub(crate) const PLACED: usize = 0;
+    /// Heaps made.
+    pub(crate) const HEAPS: usize = 1;
+    /// Copies committed on their own: a size the rules leave out.
+    pub(crate) const SIZE: usize = 2;
+    /// Copies committed on their own: the heaps kept at their bound.
+    pub(crate) const BOUND: usize = 3;
+    /// Copies committed on their own: their heap could not be made.
+    pub(crate) const UNMADE: usize = 4;
+    /// Copies committed on their own while resting after that ([`Rules::rest`]).
+    pub(crate) const RESTING: usize = 5;
+    pub(crate) const COUNT: usize = 6;
+}
+
+/// The bytes of copies placed and alive, and of the heaps that hold them
+/// (with the one placed in now); and what became of the asks ([`ask`]).
+#[derive(Default)]
+pub(crate) struct Counts {
+    live: AtomicU64,
+    kept: AtomicU64,
+    asks: Option<[AtomicU64; ask::COUNT]>,
+}
+
+impl Counts {
+    pub(crate) const fn new() -> Counts {
+        Counts {
+            live: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            asks: Some([const { AtomicU64::new(0) }; ask::COUNT]),
+        }
+    }
+
+    /// The bytes of copies placed and alive.
+    pub(crate) fn live(&self) -> u64 {
+        self.live.load(Relaxed)
+    }
+
+    /// The bytes of heaps kept (with the one placed in now).
+    pub(crate) fn kept(&self) -> u64 {
+        self.kept.load(Relaxed)
+    }
+
+    /// What became of the asks, by [`ask`]'s indices.
+    pub(crate) fn asks(&self) -> [u64; ask::COUNT] {
+        self.asks.as_ref().map_or([0; ask::COUNT], |a| std::array::from_fn(|i| a[i].load(Relaxed)))
+    }
+
+    pub(crate) fn count(&self, what: usize) {
+        if let Some(a) = &self.asks {
+            a[what].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+// Only the experimental pools need a breakdown of placement outcomes.
+static COUNTS: Counts = Counts { asks: None, ..Counts::new() };
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
-struct Book {
+pub(crate) struct Book {
     counts: &'static Counts,
 }
 
@@ -91,13 +169,15 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+/// `live` bytes of copies alive and `kept` bytes of heaps kept, by `rules`.
+fn may_grow(rules: &Rules, live: u64, kept: u64, size: u64) -> bool {
+    let grown = kept.saturating_add(HEAP);
+    grown <= rules.cap
+        && grown
+            <= live
+                .saturating_add(size)
+                .saturating_mul(2)
+                .saturating_add(rules.slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -109,68 +189,151 @@ struct Now<H> {
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
 /// tests).
-struct Slabs<H> {
+pub(crate) struct Slabs<H> {
     counts: &'static Counts,
-    now: Option<Now<H>>,
+    rules: Rules,
+    cursor: Mutex<Cursor<H>>,
+    // Only a request that cannot use the current heap waits here. Take
+    // this without the cursor lock, then check for room again.
+    refill: Mutex<()>,
 }
 
-impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
-        let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return Some((n.heap.clone(), at, placed));
-        }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
-        }
-        let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
-        counts.live.fetch_add(bytes, Relaxed);
-        let placed = Placed {
-            book: book.clone(),
-            bytes,
-        };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        Some((heap, at, placed))
+struct Cursor<H> {
+    now: Option<Now<H>>,
+    /// Asks left to commit on their own before a heap is tried again.
+    resting: u32,
+    disabled: bool,
+}
+
+impl<H: Clone> Now<H> {
+    fn take(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
+        let (at, end) = fit(self.next, bytes)?;
+        self.next = end;
+        self.book.counts.live.fetch_add(bytes, Relaxed);
+        self.book.counts.count(ask::PLACED);
+        Some((self.heap.clone(), at, Placed { book: self.book.clone(), bytes }))
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
-    now: None,
-});
+impl<H: Clone> Slabs<H> {
+    pub(crate) const fn new(counts: &'static Counts, rules: Rules) -> Slabs<H> {
+        Slabs {
+            counts,
+            rules,
+            cursor: Mutex::new(Cursor { now: None, resting: 0, disabled: false }),
+            refill: Mutex::new(()),
+        }
+    }
+
+    fn cursor(&self) -> std::sync::MutexGuard<'_, Cursor<H>> {
+        self.cursor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Retire only the heap that failed unless its first placement failed,
+    /// which disables the pool. Return true on the first such failure.
+    pub(crate) fn failed(&self, heap: &H, first: bool) -> bool
+    where
+        H: PartialEq,
+    {
+        let mut cursor = self.cursor();
+        let disabled = first && !cursor.disabled;
+        cursor.disabled |= first;
+        if disabled || cursor.now.as_ref().is_some_and(|n| &n.heap == heap) {
+            cursor.resting = self.rules.rest;
+            let retired = cursor.now.take();
+            drop(cursor);
+            drop(retired);
+        }
+        disabled
+    }
+
+    /// A fresh offset, or `None` to commit a separate buffer.
+    pub(crate) fn place(&self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_tracked(size, |_| make())
+    }
+
+    /// A heap can outlive the last Shadow if a host list still holds a
+    /// resource. The heap's own destruction tag can retain this book too.
+    pub(crate) fn place_tracked(
+        &self,
+        size: u64,
+        make: impl FnOnce(&Arc<Book>) -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
+        let counts = self.counts;
+        let Some(bytes) = size.checked_next_multiple_of(ALIGN) else {
+            counts.count(ask::SIZE);
+            return None;
+        };
+        if size == 0 || bytes < self.rules.least || bytes > self.rules.most || bytes > HEAP {
+            counts.count(ask::SIZE);
+            return None;
+        }
+
+        // Only one worker makes a heap per pool. During CreateHeap, a
+        // smaller request can still use the tail of the previous heap.
+        let mut refill = None;
+        let mut cursor = loop {
+            let mut cursor = self.cursor();
+            if cursor.disabled || cursor.resting > 0 {
+                cursor.resting = cursor.resting.saturating_sub(1);
+                counts.count(ask::RESTING);
+                return None;
+            }
+            if let Some(place) = cursor.now.as_mut().and_then(|n| n.take(bytes)) {
+                return Some(place);
+            }
+            if refill.is_some() {
+                break cursor;
+            }
+            drop(cursor);
+            refill = Some(self.refill.lock().unwrap_or_else(|e| e.into_inner()));
+        };
+        // Release a spent heap before checking the cap. A live heap
+        // with usable space stays available even if growth is refused.
+        let retired = if cursor.now.as_ref().is_some_and(|n| {
+            n.next == HEAP || Arc::strong_count(&n.book) == 1
+        }) {
+            cursor.now.take()
+        } else {
+            None
+        };
+        drop(cursor);
+        drop(retired);
+        if !may_grow(&self.rules, counts.live(), counts.kept(), bytes) {
+            counts.count(ask::BOUND);
+            return None;
+        }
+        counts.kept.fetch_add(HEAP, Relaxed);
+        let book = Arc::new(Book { counts });
+        let Some(heap) = make(&book) else {
+            self.cursor().resting = self.rules.rest;
+            counts.count(ask::UNMADE);
+            return None;
+        };
+        counts.count(ask::HEAPS);
+        let mut cursor = self.cursor();
+        // A concurrent first placement in the old heap may have failed.
+        if cursor.disabled {
+            counts.count(ask::RESTING);
+            return None;
+        }
+        let mut next = Now { heap, next: 0, book };
+        let place = next.take(bytes);
+        let retired = cursor.now.replace(next);
+        drop(cursor);
+        drop(refill);
+        drop(retired);
+        place
+    }
+}
+
+static SLABS: Slabs<ID3D12Heap> = Slabs::new(&COUNTS, OWNED);
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+    SLABS.place(size, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -198,7 +361,7 @@ fn make() -> Option<ID3D12Heap> {
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = COUNTS.kept.load(Relaxed) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -236,10 +399,7 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
+        let slabs = Slabs::<u32>::new(c, OWNED);
         let a = slabs.place(1, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
@@ -252,8 +412,64 @@ mod tests {
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        drop(slabs);
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// Leave one slot free and pin the heap with one live placement.
+    fn almost_full(slabs: &Slabs<u32>) -> Placed {
+        let (_, _, pin) = slabs.place(ALIGN, || Some(1)).unwrap();
+        for _ in 1..HEAP / ALIGN - 1 {
+            drop(slabs.place(ALIGN, || unreachable!()).unwrap());
+        }
+        pin
+    }
+
+    #[test]
+    fn a_shorter_copy_can_use_the_tail_during_refill() {
+        let c = counts();
+        let slabs = Slabs::new(c, OWNED);
+        let pin = almost_full(&slabs);
+        let next = slabs.place(2 * ALIGN, || {
+            assert!(slabs.cursor.try_lock().is_ok());
+            assert!(slabs.refill.try_lock().is_err());
+            let tail = slabs.place(ALIGN, || unreachable!()).unwrap();
+            assert_eq!((tail.0, tail.1), (1, HEAP - ALIGN));
+            Some(2)
+        }).unwrap();
+        assert_eq!((next.0, next.1), (2, 0));
+        assert_eq!((c.live(), c.kept()), (3 * ALIGN, 2 * HEAP));
+        drop((pin, next, slabs));
+        assert_eq!((c.live(), c.kept()), (0, 0));
+    }
+
+    #[test]
+    fn a_capped_refill_keeps_the_tail_and_releases_a_spent_heap() {
+        let c = counts();
+        let slabs = Slabs::new(c, Rules { cap: HEAP, ..OWNED });
+        let pin = almost_full(&slabs);
+        assert!(slabs.place(2 * ALIGN, || unreachable!()).is_none());
+        let tail = slabs.place(ALIGN, || unreachable!()).unwrap();
+        assert_eq!((tail.0, tail.1), (1, HEAP - ALIGN));
+        drop((pin, tail));
+        let fresh = slabs.place(2 * ALIGN, || Some(2)).unwrap();
+        assert_eq!((fresh.0, fresh.1, c.kept()), (2, 0, HEAP));
+    }
+
+    #[test]
+    fn disabling_a_pool_during_refill_does_not_install_another_heap() {
+        let c = counts();
+        let slabs = Slabs::new(c, OWNED);
+        let pin = almost_full(&slabs);
+        let next = slabs.place(2 * ALIGN, || {
+            assert!(slabs.failed(&1, true));
+            Some(2)
+        });
+        assert!(next.is_none());
+        assert!(!slabs.failed(&1, true));
+        assert!(slabs.place(ALIGN, || unreachable!()).is_none());
+        drop(pin);
+        assert_eq!((c.live(), c.kept()), (0, 0));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
@@ -263,10 +479,7 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
+        let slabs = Slabs::<u32>::new(c, OWNED);
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);

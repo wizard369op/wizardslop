@@ -22,6 +22,7 @@ pub mod framewaits;
 mod ab;
 /// Every `LARP_*` variable the layer reads, with its default.
 mod catalog;
+mod tuning;
 /// The start of a run's `config:` lines: the build and the `LARP_*` variables given.
 mod configline;
 /// The switches read where they act (`asked!`, `asked_on!`).
@@ -46,6 +47,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -85,6 +87,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod emptylists;
 mod perf_flags;
 mod foldsends;
 pub mod dxgi;
@@ -163,6 +166,14 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+/// Time a whole physical mapping request including the lock, ranges
+/// already shown and all calls needed to remap part of a larger view.
+/// A scatter operation sends one such request per remaining run.
+pub fn physical_request(map: bool, pages: usize) -> Option<impl Drop> {
+    use hitch::K;
+    let kind = if map { K::PageMap } else { K::PageClear };
+    hitch::volume(K::MapPages, K::MapPagesNs, [(kind, pages as u64)])
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

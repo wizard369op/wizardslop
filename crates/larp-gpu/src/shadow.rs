@@ -136,7 +136,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
-    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    /// Its place in a heap shared with other copies (`crate::ownedslab`,
+    /// `crate::copyslab`).
     slab: Option<crate::ownedslab::Placed>,
 }
 
@@ -2188,11 +2189,27 @@ impl Shadow {
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
+    /// apart from the copies of memory the GPU owns. With
+    /// `LARP_COPY_SLAB=card` or `both`, one of 64 KiB is placed in a heap
+    /// shared with others, in a range never placed before
+    /// (`crate::copyslab`), else committed.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+        use crate::made::times;
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let mut clock = times::begin();
+        let (buffer, slab) = match crate::copyslab::card_buffer(size) {
+            Some((buffer, placed)) => {
+                times::end(clock, times::Class::CardSlab, size, true);
+                (buffer, Some(placed))
+            }
+            None => {
+                if clock.is_some() && crate::copyslab::eligible(crate::copyslab::Kind::Card, size) {
+                    times::declined(&mut clock);
+                }
+                (host()?.uav_buffer_timed(crate::hostmem::Pool::Copies, size, clock)?, None)
+            }
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2200,6 +2217,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3802,7 +3820,11 @@ struct Sends {
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
-    staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    staging: crate::staging::Staging::new(
+        crate::staging::Traffic::Objects,
+        "upload memory of buffer objects and taken buffers",
+        crate::bufobj::upload_memory,
+    ),
 });
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3960,6 +3982,8 @@ fn owned_upload_held(
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+    crate::hitch::activity::mark(crate::hitch::activity::Event::Upload, std::time::Instant::now);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4512,6 +4536,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // Keep the hit path free of clock reads. This interval covers
+        // creation through publication and the first queued upload.
+        let first_clock = (matches!(&plan, Plan::Uploaded(obj) if (1..=65536).contains(&obj.len))
+            && crate::hitch::on())
+            .then(std::time::Instant::now);
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -4586,7 +4615,18 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => {
+                    let read = first_clock.map(|_| std::time::Instant::now());
+                    owned_upload_held(sends, piece, &copy, Upload::First);
+                    if let Some((start, read)) = first_clock.zip(read) {
+                        use crate::hitch::{K, add};
+                        let now = std::time::Instant::now();
+                        crate::hitch::batch::first(now, bytes);
+                        add(K::First64, 1);
+                        add(K::First64Ns, now.duration_since(start).as_nanos() as u64);
+                        add(K::First64UploadNs, now.duration_since(read).as_nanos() as u64);
+                    }
+                }
                 None if first => no_upload(&copy),
                 None => {}
             }
@@ -4656,9 +4696,26 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
+/// With `LARP_COPY_SLAB=mapped` or `both`, one of 64 KiB is placed in a
+/// heap in the PC's memory shared with others, in a range never placed
+/// before (`crate::copyslab`), else committed.
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
+    use crate::made::times;
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let mut clock = times::begin();
+    let (buffer, data, slab) = match crate::copyslab::mapped_buffer(size, &mut clock) {
+        Some((buffer, data, placed)) => {
+            times::end(clock, times::Class::MappedSlab, size, true);
+            (buffer, data, Some(placed))
+        }
+        None => {
+            if clock.is_some() && crate::copyslab::eligible(crate::copyslab::Kind::Mapped, size) {
+                times::declined(&mut clock);
+            }
+            let (buffer, data) = host()?.shared_buffer_timed(crate::hostmem::Pool::Copies, size, clock)?;
+            (buffer, data, None)
+        }
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -4688,6 +4745,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
+    shadow.slab = slab;
     Some(shadow)
 }
 
