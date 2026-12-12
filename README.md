@@ -8,17 +8,19 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Playing with LARPSLOP 0.6.0
+## Playing with LARPSLOP 0.6.1
 
 Open `larpslop.exe`, choose your game folder on the first start, and press
-**Play**. The engine applies performance settings automatically. The first
-start after an upgrade can take longer while shaders compile.
+**Play**. The engine applies performance settings automatically. Keep your
+shader cache when updating from 0.6.0. This hotfix reuses it.
 
 Use **Settings → Display** to pick a frame cap, resolution, upscaler and
-frame generation. The engine leaves these choices alone. By default,
-new objects wait until their shaders are ready. **Keep playing while
-compiling** in **Settings → Caches** can skip them temporarily if you prefer.
-The launcher keeps an explicit choice from an earlier version.
+frame generation. The engine leaves these choices alone.
+
+**Settings → Caches → Keep playing while compiling** is back on by default
+to reduce pauses during play. New objects may appear up to 1.5 seconds late
+while their shaders compile. Turn it off to wait for them. The launcher
+keeps any choice you saved in a previous version.
 
 If surfaces flash, textures change unexpectedly or the game crashes, close
 the game, turn on **Settings → Advanced → Compatibility mode** and try the
@@ -109,13 +111,11 @@ of the game.
   the game covers the whole screen without a frame as it starts
   (`LARP_BORDERLESS=1`). Off, it opens in a window. Alt+Enter still switches
   between the two.
-- **Settings → Caches → Keep playing while compiling** is off by default
-  from 0.6.0. The launcher keeps any explicit choice from an older version.
-  Normally the game waits for a new object's pipeline to finish compiling.
-  Turning this on lets the game continue without that object for up to
-  1.5 seconds (`LARP_PIPELINE_SKIP_MS=1500`). This applies only during play,
-  excludes compute pipelines and stops while more than 32 pipelines are
-  being made.
+- **Settings → Caches → Keep playing while compiling** is on by default
+  again in 0.6.1. The launcher keeps your saved choice. During play, it can
+  skip a draw for up to 1.5 seconds while its graphics pipeline compiles
+  (`LARP_PIPELINE_SKIP_MS=1500`). The game still waits for compute pipelines
+  and when more than 32 pipelines are being made at once.
 - From 0.5 larp spends less time on the PC's side of each frame: memory comes
   from mimalloc, textures are made on the worker that unpacks them, the
   copies' fence is signalled sooner, lists sent ahead of a submission go in

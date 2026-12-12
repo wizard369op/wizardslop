@@ -1573,8 +1573,7 @@
         (over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_PIPELINE_WORKERS=' + esc(over) + ': the game uses that instead.</span></p>' : '') +
         '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-cmp" data-set="compileThreads">' + radio('memory', 'Less memory') +
         radio('auto', 'Automatic') + radio('max', 'Maximum') + '</div></div></div>';
-      // Missing draws are opt-in. The saved choice still applies after an upgrade.
-      h += srow('Keep playing while compiling', small('Normally the game waits until new objects are ready to draw. Turn this on to skip them for up to 1.5 seconds while their shaders compile.'),
+      h += srow('Keep playing while compiling', small('This can reduce pauses during play. New objects may appear up to 1.5 seconds late while their shaders compile. Turn this off to wait for them.'),
         togHTML(!!set.skipWhileCompiling, 'Keep playing while compiling', 'data-act="tog" data-set="skipWhileCompiling"', 'skipWhileCompiling'));
       // (LARP_DSTORAGE_CACHE_GB: the stream cache takes no more once it holds this much; 256 GB, larp's own, is no switch)
       const dsg = set.dstorageGb || '256', dsOver = set.dstorageGbExtra || '';

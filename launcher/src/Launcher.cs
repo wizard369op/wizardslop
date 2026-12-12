@@ -502,7 +502,7 @@ namespace LarpSlop
             set["dred"] = store.Flag("dred", false);
             set["noTearing"] = store.Flag("no_tearing", false);
             set["borderless"] = store.Flag("borderless", true);
-            set["skipWhileCompiling"] = store.Flag("skip_while_compiling", false);
+            set["skipWhileCompiling"] = Switches.KeepPlayingWhileCompiling(store);
             set["compatibilityMode"] = Switches.CompatibilityMode(store);
             set["minimizeOnPlay"] = store.Flag("minimize_on_play", true);
             set["audioLock"] = store.Flag("audio_lock", false);

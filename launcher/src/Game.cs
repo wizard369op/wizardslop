@@ -563,11 +563,12 @@ namespace LarpSlop
         //                  the settings file sets taa itself (crates\larp-hle\src\settings.rs, effective_block_value)
         // A line for one of them in the Extra switches wins, as for every switch.
         public const string Borderless = "LARP_BORDERLESS";
-        // Settings, Caches, Keep playing while compiling (opt-in): in play, a draw whose graphics
+        // Settings, Caches, Keep playing while compiling (on by default): in play, a draw whose graphics
         // pipeline is still being made is left out for at most this long instead of the frame waiting for it
         // (crates\larp-gpu\src\pipeline\make.rs, skips); never for compute, at the menu, or with more than 32 being made
         public const string PipelineSkip = "LARP_PIPELINE_SKIP_MS";
         public const string PipelineSkipMs = "1500";
+        public static bool KeepPlayingWhileCompiling(Store store) { return store.Flag("skip_while_compiling", true); }
         public const string Compatibility = "LARP_COMPATIBILITY";
         public static bool CompatibilityMode(Store store) { return store.Flag("compatibility_mode", false); }
 
@@ -663,8 +664,7 @@ namespace LarpSlop
             // Settings, Display, Borderless full screen (on unless turned off): the game's window starts borderless over
             // its monitor (crates\larp-gpu\src\host.rs); Alt+Enter still switches it
             if (store.Flag("borderless", true)) e[Borderless] = "1";
-            // Keep all draws by default. Respect the player's existing explicit choice.
-            if (store.Flag("skip_while_compiling", false)) e[PipelineSkip] = PipelineSkipMs;
+            if (KeepPlayingWhileCompiling(store)) e[PipelineSkip] = PipelineSkipMs;
             bool compatibility = CompatibilityMode(store);
             if (compatibility) e[Compatibility] = "1";
             if (dred || store.Flag("dred", false)) e[Dred] = "1";
@@ -837,15 +837,27 @@ namespace LarpSlop
             s.Set("borderless", false);
             check("borderless: off", !ForRun(s, knows, null, null, null).ContainsKey(Borderless), null);
             s.Set("borderless", null);
-            check("wait for complete draws by default", !ForRun(s, knows, null, null, null).ContainsKey(PipelineSkip) && Catalog.Find(PipelineSkip) != null, null);
+            check("keep playing while compiling by default", KeepPlayingWhileCompiling(s) &&
+                  Get(ForRun(s, knows, null, null, null), PipelineSkip) == "1500" && Catalog.Find(PipelineSkip) != null, null);
             s.Set("skip_while_compiling", true);
             check("keep playing while compiling: on", Get(ForRun(s, knows, null, null, null), PipelineSkip) == PipelineSkipMs, null);
             s.Set("skip_while_compiling", false);
-            check("keep playing while compiling: off", !ForRun(s, knows, null, null, null).ContainsKey(PipelineSkip), null);
+            check("keep playing while compiling: off", !KeepPlayingWhileCompiling(s) && !ForRun(s, knows, null, null, null).ContainsKey(PipelineSkip), null);
             s.Set("skip_while_compiling", null);
 
             Store profile = new Store();
             Dictionary<string, string> defaults = ForRun(profile, null, null, null, null);
+            check("an upgrade with no saved choice keeps playing without saving a preference",
+                  Get(defaults, PipelineSkip) == PipelineSkipMs && profile.Raw("skip_while_compiling") == null, null);
+            profile.Set("compatibility_mode", true);
+            check("compatibility keeps the default compile setting", Get(ForRun(profile, null, null, null, null), PipelineSkip) == PipelineSkipMs, null);
+            profile.Set("skip_while_compiling", false);
+            check("compatibility preserves a saved choice to wait", !ForRun(profile, null, null, null, null).ContainsKey(PipelineSkip), null);
+            profile.Set("compatibility_mode", null);
+            profile.Set("skip_while_compiling", null);
+            profile.Set("extra", "LARP_PIPELINE_SKIP_MS=0");
+            check("an explicit compile override takes priority over the default", Get(ForRun(profile, null, null, null, null), PipelineSkip) == "0", null);
+            profile.Set("extra", null);
             check("clean installation needs no manual switches", profile.Text("extra", "") == "" && !defaults.ContainsKey(Compatibility) &&
                   !defaults.ContainsKey("LARP_FRAME_SAMPLES") && !defaults.ContainsKey("LARP_UPSCALER") && !defaults.ContainsKey("LARP_FRAME_GENERATION"), null);
             bool native = true;

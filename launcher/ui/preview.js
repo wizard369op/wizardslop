@@ -235,7 +235,7 @@
     lastSession: null,
     busy: null,
     settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', compileThreads: 'auto', compileThreadsOwn: 12, compileThreadsMost: 16,
-                compileThreadsExtra: '', skipIntro: false, stretch: false,
+                compileThreadsExtra: '', skipWhileCompiling: true, skipIntro: false, stretch: false,
                 keepGameTaa: false, extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
