@@ -611,8 +611,9 @@ pub(crate) fn host_counts() -> [u64; 4] {
 #[cfg(feature = "diagnostics")]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+/// Shader hashes as printed in the pipeline diagnostics; `name` is the
+/// variable they were read from, for the warning about one that is not a hash.
+fn parse_skip_hashes(name: &str, value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -623,12 +624,33 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             } else {
                 tracing::warn!(
                     hash,
-                    "LARP_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
+                    "{name}: expects 16-digit shader hashes, this one is ignored"
                 );
                 None
             }
         })
         .collect()
+}
+
+/// The shaders whose pipelines are left out, read once at the first draw.
+struct SkipLists {
+    /// A shader of any stage (`LARP_SKIP_PIPELINES`, or its default).
+    any: Vec<String>,
+    /// A mesh shader only (`LARP_SKIP_MESH`), on top of [`SkipLists::any`]:
+    /// a hash of this list that a pipeline has at another stage (its pixel
+    /// shader, say) does not leave that pipeline out.
+    mesh: Vec<String>,
+}
+
+/// The shader of `shaders` that leaves their pipeline out by `lists`, if one does.
+fn skipped_in<'a>(shaders: &'a [Arc<Shader>], lists: &SkipLists) -> Option<&'a str> {
+    shaders
+        .iter()
+        .find(|shader| {
+            lists.any.contains(&shader.hash)
+                || (shader.stage == "mesh" && lists.mesh.contains(&shader.hash))
+        })
+        .map(|shader| shader.hash.as_str())
 }
 
 /// Pipelines left out by default on an RX 7000 or RX 9000 card (see [`skipped_shader`]).
@@ -643,8 +665,8 @@ pub(crate) fn set_amd_skip(on: bool) {
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    static LISTS: OnceLock<SkipLists> = OnceLock::new();
+    let lists = LISTS.get_or_init(|| {
         // Unset: on an RX 7000 or RX 9000 card, the pipelines AMD's driver hangs or crashes
         // on are left out by default (06a8af4c912176a2, a zoom-in in two story missions: a
         // driver crash on an RX 9070 XT, issue #10, and the card hung on an RX 7900 XTX,
@@ -652,15 +674,29 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_else(|_| {
             if AMD_SKIP_ON.load(std::sync::atomic::Ordering::Relaxed) { AMD_SKIP.to_owned() } else { String::new() }
         });
-        parse_skip_hashes(&value)
+        // Opt-in, read for the run it is set for; larp and the launcher never set it: the
+        // pipelines whose mesh shader is one of these are left out too, whatever the list
+        // above is (its default stays). For a card that stalls on a pipeline a report names
+        // by its mesh and pixel shaders (#16): leaving out the pixel shader's hash leaves out
+        // every pipeline that shares it, which can be much of a scene's drawing; the mesh
+        // shader's, only the pipelines with that mesh shader. A hash of this list is never
+        // matched at another stage. What those pipelines draw is missing while it is set.
+        let mesh = std::env::var("LARP_SKIP_MESH")
+            .map(|value| parse_skip_hashes("LARP_SKIP_MESH", &value))
+            .unwrap_or_default();
+        let lists = SkipLists { any: parse_skip_hashes("LARP_SKIP_PIPELINES", &value), mesh };
+        if !lists.mesh.is_empty() {
+            tracing::warn!(
+                mesh = ?lists.mesh,
+                "LARP_SKIP_MESH: the pipelines with these mesh shaders are left out for this run (what they draw is missing; take the switch out to draw them)"
+            );
+        }
+        lists
     });
-    if hashes.is_empty() {
+    if lists.any.is_empty() && lists.mesh.is_empty() {
         return None;
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    skipped_in(shaders, lists)
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -1118,6 +1154,74 @@ impl SaveGate {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         Gate::Done
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use std::sync::{Arc, OnceLock};
+
+    use super::{parse_skip_hashes, skipped_in, Shader, SkipLists};
+
+    fn stage(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    const MESH: &str = "9bfc2a16c35cb95b";
+    const PIXEL: &str = "6590393ed93ff071";
+    const DEFAULT: &str = "06a8af4c912176a2";
+
+    fn skip_lists(any: &str, mesh: &str) -> SkipLists {
+        SkipLists {
+            any: parse_skip_hashes("LARP_SKIP_PIPELINES", any),
+            mesh: parse_skip_hashes("LARP_SKIP_MESH", mesh),
+        }
+    }
+
+    #[test]
+    fn hashes_are_read_lower_case_and_others_are_dropped() {
+        assert_eq!(
+            parse_skip_hashes("LARP_SKIP_MESH", " 9BFC2A16C35CB95B ,none,,123"),
+            [MESH]
+        );
+        assert!(parse_skip_hashes("LARP_SKIP_MESH", "").is_empty());
+    }
+
+    #[test]
+    fn a_mesh_hash_leaves_out_only_the_pipelines_with_that_mesh_shader() {
+        let lists = skip_lists(DEFAULT, &MESH.to_uppercase());
+        let hung = [stage("mesh", MESH), stage("pixel", PIXEL)];
+        assert_eq!(skipped_in(&hung, &lists), Some(MESH));
+        // The pixel shader with another mesh shader is drawn.
+        let shared = [stage("mesh", "0123456789abcdef"), stage("pixel", PIXEL)];
+        assert_eq!(skipped_in(&shared, &lists), None);
+    }
+
+    #[test]
+    fn a_mesh_hash_never_matches_another_stage() {
+        let lists = skip_lists("", &format!("{MESH},{PIXEL}"));
+        let pixel = [stage("mesh", "0123456789abcdef"), stage("pixel", PIXEL)];
+        assert_eq!(skipped_in(&pixel, &lists), None);
+        let compute = [stage("compute", MESH)];
+        assert_eq!(skipped_in(&compute, &lists), None);
+    }
+
+    #[test]
+    fn the_mesh_list_adds_to_the_list_in_force() {
+        let lists = skip_lists(DEFAULT, MESH);
+        let crash = [stage("vertex", "fedcba9876543210"), stage("pixel", DEFAULT)];
+        assert_eq!(skipped_in(&crash, &lists), Some(DEFAULT));
+        // A list that draws everything (`none`) leaves the mesh list in force.
+        let mesh_only = skip_lists("none", MESH);
+        assert_eq!(skipped_in(&[stage("mesh", MESH)], &mesh_only), Some(MESH));
+        let neither = skip_lists("none", "");
+        assert_eq!(skipped_in(&[stage("mesh", MESH)], &neither), None);
     }
 }
 

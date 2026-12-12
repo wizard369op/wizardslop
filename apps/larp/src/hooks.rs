@@ -83,21 +83,33 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
 /// `+0x247AF2D` when more than `0x1FFFFF` bytes of the pool are left over
 /// (wizardslop #3). From upstream larp 5a6b1df.
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let surface_64k = |sw: u32, sh: u32| -> u64 {
+    ui_pool_bytes_for_layout(LEGACY_UI, (w, h))
+}
+
+/// As [`ui_pool_bytes_for`], with the interface layout's size `legacy`.
+pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+    let surface_64k = |(sw, sh): (u32, u32)| -> u64 {
         u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
+
+/// The retail build, the one whose interface pool and settings copy are known.
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// The title's 4K interface layout: the size its interface is laid out at
+/// below 3840x2160 output, and under native ultrawide output.
+const LEGACY_UI: (u32, u32) = (3840, 2160);
+const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+const STOCK_UI_POOL_X: [u8; 5] = [0xB9, 0x00, 0x00, 0x00, 0x04];
+const STOCK_UI_POOL_S: [u8; 5] = [0xB8, 0x00, 0x00, 0x20, 0x05];
 
 /// Sizes the Series X (`+0x247AD4A`) or Series S (`+0x247AD45`) interface
 /// pool of the retail build for an output size other than the console's
 /// own, so the title does not break at `+0x247AF2D` (0x80000003) as it
 /// starts.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
@@ -108,17 +120,9 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
     let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
+        (UI_POOL_S, STOCK_UI_POOL_S, [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]])
     } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
+        (UI_POOL_X, STOCK_UI_POOL_X, [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]])
     };
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
@@ -140,9 +144,150 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+// Native ultrawide output (`larp_gpu::ultrawide`): the retail build's
+// start-up profile for an output of another shape than 16:9. Ported from
+// upstream larp (larpcity/larp f20a792, apps/larp/src/hooks.rs: Darner's
+// native output profile, GPL-3.0-or-later) with its fixed 4K interface
+// layout only: no interface size changed while the title runs.
+//
+// The title takes its output size from the video settings (the settings
+// collection's +0x654/+0x658) but its device's mode from a fixed table,
+// whose first SDR entry is 3840x2160: an output size not in the table
+// becomes a listed one there, so its window and back buffers would be 16:9.
+// The profile makes that entry the output size, makes every store of the
+// settings keep the output size and the 4K interface layout (+0x638 on,
+// its size at +0x63C/+0x640), puts the title's own temporal scale at 1, and
+// sizes the interface pool for both. Every byte it changes is checked
+// against the stock build first; any difference and nothing is changed.
+
+/// The settings collection's copy, which every settings store goes through
+/// (the init's apply, the runtime updates, the backups): its last store of
+/// the video block and the `vzeroupper` after it (11 bytes).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const SETTINGS_COPY_LEN: usize = 11;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+/// Padding (`int3`) between two functions inside the mapped code, where the
+/// copy's new tail goes.
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
+/// The first SDR entry of the title's mode table (16 bytes, width and
+/// height first) and its stock bytes' hash.
+const SDR_MODE: usize = 0x0615_c100;
+const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
+/// The title's own temporal upscaler's scale (f32 2/3).
+const TEMPORAL_SCALE: usize = 0x028f_1e7e;
+
+/// The cave's code: the copy's store (the same `vmovdqu`), the 4K interface
+/// layout on at `legacy`, the output size `output`, `vzeroupper`, and the
+/// jump back behind the patched site.
+fn settings_cave_bytes(output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<Vec<u8>> {
+    let pair = |(w, h): (u32, u32)| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, the interface layout's size
+    cave.extend_from_slice(&pair(legacy));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, the output size
+    cave.extend_from_slice(&pair(output));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    Ok(cave)
+}
+
+/// `jmp cave` and NOPs over the copy's last store.
+fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
+    let mut site = [0x90; SETTINGS_COPY_LEN];
+    site[0] = 0xe9;
+    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
+    Ok(site)
+}
+
+/// Applies the native output profile for `output` (one of
+/// `larp_gpu::ultrawide::SIZES`) to the retail build mapped at `base`, Series
+/// X only. The caller must abort startup on error, even if restoring a
+/// previously changed site fails.
+///
+/// # Safety
+/// `base` is the mapped title image of `blake3_hex`; no title thread runs yet.
+pub unsafe fn native_output(blake3_hex: &str, base: usize, output: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(blake3_hex == RETAIL_BUILD, "this build's mode table and settings copy are not known");
+    anyhow::ensure!(larp_gpu::ultrawide::is_ultrawide(output.0, output.1), "{}x{} is not a native ultrawide size", output.0, output.1);
+    let read = |at: usize, len: usize| -> Vec<u8> {
+        // SAFETY: inside the mapped retail image (the caller; offsets of this build).
+        unsafe { std::slice::from_raw_parts(at as *const u8, len).to_vec() }
+    };
+    let (mode, scale, pool) = (base + SDR_MODE, base + TEMPORAL_SCALE, base + UI_POOL_X);
+    let (copy, cave) = (base + SETTINGS_COPY as usize, base + SETTINGS_CAVE as usize);
+    // Every site as the stock build has it, before anything is changed.
+    let stock_mode = read(mode, 16);
+    anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() == STOCK_SDR_MODE, "unexpected SDR mode entry");
+    let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+    anyhow::ensure!(read(scale, 4) == stock_scale, "unexpected temporal scale");
+    anyhow::ensure!(read(pool, 5) == STOCK_UI_POOL_X, "unexpected interface pool size");
+    let stock_copy = read(copy, SETTINGS_COPY_LEN);
+    anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
+    anyhow::ensure!(read(cave, SETTINGS_CAVE_LEN) == [0xcc; SETTINGS_CAVE_LEN], "unexpected padding for the settings copy's tail");
+    let code = settings_cave_bytes(output, LEGACY_UI)?;
+    let jump = settings_copy_bytes()?;
+    let mut new_mode = stock_mode.clone();
+    new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+    new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+    let mut new_pool = STOCK_UI_POOL_X;
+    new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(LEGACY_UI, output).to_le_bytes());
+    // The cave before the jump to it; each patch undone if a later one fails.
+    let steps: [(usize, Vec<u8>, Vec<u8>, &str); 5] = [
+        (cave, vec![0xcc; code.len()], code, "settings copy's tail"),
+        (copy, stock_copy, jump.to_vec(), "settings copy"),
+        (mode, stock_mode, new_mode, "SDR mode entry"),
+        (scale, stock_scale.to_vec(), 1.0f32.to_le_bytes().to_vec(), "temporal scale"),
+        (pool, STOCK_UI_POOL_X.to_vec(), new_pool.to_vec(), "interface pool size"),
+    ];
+    for (i, (at, old, new, what)) in steps.iter().enumerate() {
+        // SAFETY: checked stock bytes of the retail image; no title thread runs.
+        if let Err(e) = unsafe { larp_loader::patch(*at, old, new) } {
+            for (at, old, new, _) in steps[..i].iter().rev() {
+                // SAFETY: as above: puts back what was just written.
+                if let Err(restore) = unsafe { larp_loader::patch(*at, new, old) } {
+                    anyhow::bail!("restoring the native display profile failed after {what} could not be changed ({e}): {restore}");
+                }
+            }
+            anyhow::bail!("{what} at title+{:#x} not patched: {e}", at - base);
+        }
+    }
+    tracing::info!(
+        width = output.0,
+        height = output.1,
+        pool_mb = ui_pool_bytes_for_layout(LEGACY_UI, output) >> 20,
+        "hook: native output profile (mode entry, settings copy, temporal scale 1, interface pool)"
+    );
+    println!(
+        "resolution     native ultrawide {}x{}: the game's mode and settings set to it, its interface laid out at {}x{}, \
+         interface pool {} MiB",
+        output.0,
+        output.1,
+        LEGACY_UI.0,
+        LEGACY_UI.1,
+        ui_pool_bytes_for_layout(LEGACY_UI, output) >> 20
+    );
+    Ok(())
+}
+
+/// Whether this build's camera records are known, so the projection of a
+/// native ultrawide picture can be checked (`larp_gpu::ultrawide`).
+pub fn projection_known(blake3_hex: &str) -> bool {
+    blake3_hex == RETAIL_BUILD && larp_game::hooks::hooks(blake3_hex).is_some_and(|h| h.viewports.is_some())
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::ui_pool_bytes_for;
+    use super::{LEGACY_UI, SETTINGS_CAVE, SETTINGS_CAVE_LEN, SETTINGS_COPY, SETTINGS_COPY_LEN, settings_cave_bytes, settings_copy_bytes, ui_pool_bytes_for,
+                ui_pool_bytes_for_layout};
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
@@ -151,6 +296,41 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+    }
+
+    #[test]
+    fn ui_pool_holds_the_4k_layout_and_each_ultrawide_output() {
+        assert_eq!(ui_pool_bytes_for_layout(LEGACY_UI, (3440, 1440)), 0x06A0_0000); // 106 MiB
+        assert_eq!(ui_pool_bytes_for_layout(LEGACY_UI, (5120, 1440)), 0x07C0_0000); // 124 MiB
+        assert_eq!(ui_pool_bytes_for_layout(LEGACY_UI, (3840, 1200)), 0x0660_0000); // 102 MiB
+        assert_eq!(ui_pool_bytes_for_layout(LEGACY_UI, (2560, 1440)), ui_pool_bytes_for(2560, 1440));
+    }
+
+    #[test]
+    fn the_settings_cave_stores_the_layout_and_output_and_jumps_back() {
+        let cave = settings_cave_bytes((3440, 1440), LEGACY_UI).unwrap();
+        assert!(cave.len() <= SETTINGS_CAVE_LEN);
+        // The copy's own store first, then the layout's flag.
+        assert_eq!(&cave[..8], &[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]);
+        assert_eq!(&cave[8..15], &[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]);
+        // mov rax, 3840 | 2160 << 32; mov [rsi+0x63c], rax.
+        assert_eq!(&cave[15..17], &[0x48, 0xb8]);
+        assert_eq!(&cave[17..25], &(2160u64 << 32 | 3840).to_le_bytes());
+        assert_eq!(&cave[25..32], &[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]);
+        // mov rax, 3440 | 1440 << 32; mov [rsi+0x654], rax.
+        assert_eq!(&cave[34..42], &(1440u64 << 32 | 3440).to_le_bytes());
+        assert_eq!(&cave[42..49], &[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]);
+        assert_eq!(&cave[49..52], &[0xc5, 0xf8, 0x77]);
+        // The jump lands right behind the patched site.
+        assert_eq!(cave[52], 0xe9);
+        let rel = i32::from_le_bytes(cave[53..57].try_into().unwrap());
+        let next = i64::from(SETTINGS_CAVE) + cave.len() as i64;
+        assert_eq!(next + i64::from(rel), i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64);
+        // And the site jumps to the cave.
+        let site = settings_copy_bytes().unwrap();
+        let to = i32::from_le_bytes(site[1..5].try_into().unwrap());
+        assert_eq!((site[0], i64::from(SETTINGS_COPY) + 5 + i64::from(to)), (0xe9, i64::from(SETTINGS_CAVE)));
+        assert!(site[5..].iter().all(|&b| b == 0x90));
     }
 }
 
@@ -951,6 +1131,14 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
+    // The camera stops polling in the pause menu, but the title still
+    // ticks. Bit 0 covers both the map shortcut and the pause tabs.
+    // Loading can set bit 1 alone and must leave the keys unchanged.
+    if let Some(&(look, base)) = LOOK_INPUT.get() {
+        // SAFETY: a fixed byte in the matched image, read on the title's thread.
+        let pause = unsafe { ((base + look.wheel.system_pause) as *const u8).read() };
+        larp_hle::modules::gameinput::pause_menu_seen(pause & 1 != 0);
+    }
     result
 }
 
@@ -2513,10 +2701,11 @@ pub fn mouse_look(blake3_hex: &str, base: usize) {
 /// "looked" fields set as a stick that moved would set them (so the camera
 /// does not swing back behind the player while the mouse looks).
 fn looked(block: usize, _call: usize) {
-    // Where the player sits, read here on the title's own thread, whose
-    // objects cannot change under the read (the keys follow it).
-    if let Some(seat) = seat() {
-        larp_hle::modules::gameinput::seat_seen(seat);
+    // Where the player sits, and who the player is, read here on the
+    // title's own thread, whose objects cannot change under the read (the
+    // keys follow it).
+    if let Some((seat, player)) = seat_and_player() {
+        larp_hle::modules::gameinput::seat_seen(seat, player);
     }
     if block < 0x1_0000 || !block.is_multiple_of(4) {
         return;
@@ -2642,6 +2831,13 @@ pub fn player_seat(blake3_hex: &str, base: usize) {
 /// Where the local player sits now; none out of play (a front end or a
 /// pause, no player).
 fn seat() -> Option<larp_hle::modules::gameinput::Seat> {
+    seat_and_player().map(|(seat, _)| seat)
+}
+
+/// [`seat`], with the local player's character it is of (the address of
+/// the character the local player controls, which a switch of characters
+/// changes).
+fn seat_and_player() -> Option<(larp_hle::modules::gameinput::Seat, u64)> {
     use larp_hle::modules::gameinput::Seat;
     let &(t, base) = PLAYER_SEAT.get()?;
     // SAFETY: the globals lie in the build's `.data` (its table); every
@@ -2657,12 +2853,13 @@ fn seat() -> Option<larp_hle::modules::gameinput::Seat> {
             return None;
         }
         let handle = ((player + 0x9C) as *const u32).read_unaligned();
-        Some(match vehicle_of(&t, base, handle) {
+        let seat = match vehicle_of(&t, base, handle) {
             None => Seat::OnFoot,
             Some(vehicle) if !drives(&t, base, vehicle, player) => Seat::Passenger,
             Some(vehicle) if is_aircraft(vehicle) => Seat::Pilot,
             Some(_) => Seat::Driver,
-        })
+        };
+        Some((seat, player))
     }
 }
 

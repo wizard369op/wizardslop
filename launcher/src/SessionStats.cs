@@ -25,13 +25,19 @@ namespace LarpSlop
                                                  // cap of the launchers before Settings had a choice)
         public double AtCapPct;                  // % of the fps lines (one every 5 s) at the cap: half a frame under it or more
         public double? Median;                   // ms between presents: the median of the lines' medians
-        public double? P99;                      // ms: the median of the lines' 99th percentiles
+        public double? P99;                      // ms: the median of the lines' 99th percentiles (each line covers about
+                                                 // 5 s: a typical window's 99th, not the whole session's pooled one)
         public double? Longest;                  // ms: the longest time between two presents
         public long? DroppedMax;                 // the most draws a frame dropped for a missing pipeline, in one fps line
         public double? DroppedPct;               // % of the fps lines that dropped any
         public long? CardMbPeak, SharedMbPeak;   // MB in use at the most: the card's own, the PC's shared with it
         public long? CardBudgetMb;               // MB: the system's budget of the card's memory for the game, the least
                                                  // larp's card-memory lines said (crates\larp-gpu\src\hostmem.rs short_line)
+        // Over the budget, from lines that say the use and the budget at the same moment only (larp's card-memory line,
+        // the debug "video memory as the system counts it" line): the samples, how many were over, and by how much at
+        // most. Null: no such line (an older end line, or a log without them). The peak above and the least budget are
+        // from different moments, so their difference says nothing about an overage.
+        public long? CardSamples, CardOverSamples, CardOverMb;
         public string Card;                      // the card the PC check found (larp's log does not name it)
 
         public Dictionary<string, object> ToJson()
@@ -50,6 +56,9 @@ namespace LarpSlop
             d["cardMbPeak"] = CardMbPeak.HasValue ? (object)CardMbPeak.Value : null;
             d["sharedMbPeak"] = SharedMbPeak.HasValue ? (object)SharedMbPeak.Value : null;
             d["cardBudgetMb"] = CardBudgetMb.HasValue ? (object)CardBudgetMb.Value : null;
+            d["cardSamples"] = CardSamples.HasValue ? (object)CardSamples.Value : null;
+            d["cardOverSamples"] = CardOverSamples.HasValue ? (object)CardOverSamples.Value : null;
+            d["cardOverMb"] = CardOverMb.HasValue ? (object)CardOverMb.Value : null;
             d["card"] = Card;
             return d;
         }
@@ -63,7 +72,9 @@ namespace LarpSlop
     // most 200 characters).
     class SessionCause
     {
-        public string Id, Line, Reason, Module, Where;
+        // GenerationChange: for a removed card only, the last frame generation change larp's renderer reported before
+        // it ("FSR 2x about 41 s into play", "off ..."); what was running, not a finding that it was the cause.
+        public string Id, Line, Reason, Module, Where, GenerationChange;
 
         public Dictionary<string, object> ToJson()
         {
@@ -90,6 +101,11 @@ namespace LarpSlop
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         // ESC [ parameters, intermediates, a final letter (tracing's colours: ESC[2m, ESC[0m, ESC[32m ...)
         static readonly Regex Ansi = new Regex(@"\x1B\[[0-?]*[ -/]*[@-~]", RegexOptions.CultureInvariant);
+        // Only the provider of a successfully created upscaler is evidence of the version in use.
+        // The loader's list, header version and pin describe three different things.
+        static readonly Regex FsrRuns = new Regex(@"\bruns=""?([0-9]+(?:\.[0-9]+){1,3})""?(?:\s|$)", RegexOptions.CultureInvariant);
+        bool fsrFallback;
+        public string FsrResult { get; private set; }
         // tracing's time at the start of a line: 2026-12-05T14:10:05.123456Z
         static readonly Regex StampRx = new Regex(@"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:Z|[+-]\d{2}:?\d{2})", RegexOptions.CultureInvariant);
         // the frame rate, the draws and the draws dropped (host.rs, every 5 s)
@@ -103,7 +119,8 @@ namespace LarpSlop
         // larp's card-memory line (info, every 30 s: crates\larp-gpu\src\hostmem.rs short_line): the card's own memory in
         // use, its budget, and the PC's memory shared with the card in use
         static readonly Regex CardLineRx = new Regex(@"card memory, MB: in use (\d+) of a budget of (\d+)\b.*?the PC's memory shared with the card in use (\d+)", RegexOptions.CultureInvariant);
-        static readonly Regex VideoMemoryRx = new Regex(@"the card's own: budget \d+ MB, in use (\d+) MB.*?the PC's shared with the card: budget \d+ MB, in use (\d+) MB", RegexOptions.CultureInvariant);
+        // (the card's own budget and use, then the shared memory's use: one moment's figures)
+        static readonly Regex VideoMemoryRx = new Regex(@"the card's own: budget (\d+) MB, in use (\d+) MB.*?the PC's shared with the card: budget \d+ MB, in use (\d+) MB", RegexOptions.CultureInvariant);
         // an import of the title's images nothing could bind, under its "bound" line (apps\larp\src\run.rs, on stdout)
         static readonly Regex MissingRx = new Regex(@"^\s+missing\s+([^!\s]+)!", RegexOptions.CultureInvariant);
         // an exception nothing handled (crates\larp-loader\src\crash.rs): its code and the module it was in
@@ -114,6 +131,10 @@ namespace LarpSlop
         // where the card was when it stopped: the events open on a queue's stopped list (crates\larp-gpu\src\markers.rs,
         // card_was_in; the graphics queue's first), on a line of its own and in the failure's line, up to the next ';'
         static readonly Regex WasInRx = new Regex(@"card was in: ([^;\r\n]+)", RegexOptions.CultureInvariant);
+        // a frame generation change, as the renderer takes it at a present (crates\larp-gpu\src\dlssfg.rs, switch):
+        // "<FSR|DLSS> frame generation: on, <n> generated to each frame of the title (<n+1>x)", and its "off" line
+        static readonly Regex GenerationRx = new Regex(@"\b(FSR|DLSS) frame generation: on, [1-3] generated to each frame of the title \(([234]x)\)", RegexOptions.CultureInvariant);
+        const string GenerationOff = "frame generation: off; the title's frames are presented as they are";
         // a Rust panic, as the standard hook prints it: thread '<name>' panicked at <file>:<line>:<column>:
         static readonly Regex PanicRx = new Regex(@"^thread '[^']*' panicked at ", RegexOptions.CultureInvariant);
         // the title's storage (apps\larp\src\run.rs, on stdout)
@@ -141,10 +162,12 @@ namespace LarpSlop
         double longest = -1;
         readonly List<double> medians = new List<double>(), p99s = new List<double>();
         long cardPeak = -1, sharedPeak = -1, cardBudget = -1;
+        long memSamples, memOver, memOverMax;                   // the use against the budget at one moment (Sample)
         // the causes, raw (cut to KeptLine; redacted when the cause is made)
         string fatalId, fatalLine, fatalReason, fatalModule;
         string panicLine, abortLine, errorLine, oldGpuLine, noDeviceLine, noMeshLine;
         string wasIn;                                           // the first "card was in" (null: none said)
+        string generationChange;                                // the last frame generation change said (null: none)
 
         // `who`: the player to take out of a cause's line (Redact.Who.Here(<the game's folder>)).
         public SessionStats(Redact.Who who) { this.who = who ?? Redact.Who.Here(null); }
@@ -197,6 +220,23 @@ namespace LarpSlop
         {
             // (the launcher's own line: the run's switches, and the Extra lines not passed on, which are nobody's cause)
             if (s.StartsWith(Header, StringComparison.Ordinal)) { if (capSaid == 0) capSaid = Cap(HeaderCapRx.Match(s)); return; }
+            // (the launcher's other lines: the run's settings, the saves placed, the end line: nobody's cause or figure)
+            if (s.StartsWith("# LARPSLOP", StringComparison.Ordinal)) return;
+            if (s.IndexOf("FSR: ", StringComparison.Ordinal) >= 0)
+            {
+                if (s.Contains("FSR: LARP_FSR_VERSION names no version the runtime offers"))
+                {
+                    fsrFallback = true;
+                    FsrResult = "Requested FSR version unavailable";
+                }
+                else if (s.Contains("FSR: the title's upscaler context made"))
+                {
+                    Match active = FsrRuns.Match(s);
+                    FsrResult = (active.Success ? "FSR " + active.Groups[1].Value : "FSR version unknown") +
+                                (fsrFallback ? " (automatic fallback)" : "");
+                }
+                else if (s.Contains("FSR: the title's upscaler context was not made")) FsrResult = "FSR could not start";
+            }
             if (capTaken == 0 && s.IndexOf("(LARP_FRAME_RATE)", StringComparison.Ordinal) > 0) capTaken = Cap(LarpCapRx.Match(s));
             long at;
             if (Stamp(s, out at)) { lastStamp = at; stamped = true; }
@@ -204,14 +244,32 @@ namespace LarpSlop
             if (s.IndexOf(" ms/frame", StringComparison.Ordinal) > 0) { if (stamped) FpsLine(s, at); }
             else if (s.IndexOf("times between presents over ", StringComparison.Ordinal) >= 0) { if (stamped) FrameTimes(s, at); }
             else if (s.IndexOf(" MB of the card's and ", StringComparison.Ordinal) > 0) Memory(BudgetRx.Match(s));
-            else if (s.IndexOf("video memory as the system counts it", StringComparison.Ordinal) >= 0) Memory(VideoMemoryRx.Match(s));
+            else if (s.IndexOf("video memory as the system counts it", StringComparison.Ordinal) >= 0) VideoMemory(VideoMemoryRx.Match(s));
             else if (s.IndexOf("card memory, MB: in use ", StringComparison.Ordinal) >= 0) CardLine(CardLineRx.Match(s));
+            if (s.IndexOf("frame generation: ", StringComparison.Ordinal) >= 0) Generation(s, at);
             if (wasIn == null && s.IndexOf("card was in: ", StringComparison.Ordinal) >= 0)
             {
                 Match w = WasInRx.Match(s);
                 if (w.Success) wasIn = Keep(w.Groups[1].Value.Trim());
             }
             if (fatalId == null) Causes(s);
+        }
+
+        // The renderer's line for a frame generation change taken at a present: kept as the last change, with how far into
+        // play it came where play has started (a change before play has no time: picked in the settings at the start).
+        void Generation(string s, long at)
+        {
+            string state = null;
+            if (s.Contains(GenerationOff)) state = "off";
+            else
+            {
+                Match change = GenerationRx.Match(s);
+                if (change.Success) state = change.Groups[1].Value + " " + change.Groups[2].Value;
+            }
+            if (state == null) return;
+            if (playing && stamped && at >= playFrom)
+                state += " about " + ((at - playFrom) / TimeSpan.TicksPerSecond).ToString(Inv) + " s into play";
+            generationChange = state;
         }
 
         void FpsLine(string s, long at)
@@ -275,6 +333,41 @@ namespace LarpSlop
             long cardMb = long.Parse(m.Groups[1].Value, Inv), sharedMb = long.Parse(m.Groups[3].Value, Inv);
             if (cardMb > cardPeak) cardPeak = cardMb;
             if (sharedMb > sharedPeak) sharedPeak = sharedMb;
+            Sample(cardMb, budget);
+        }
+
+        // the debug line of the system's video memory figures: the use (as Memory) and one sample against the budget
+        // said with it (the budget itself is not taken as larp's: the card-memory line's is the one shown)
+        void VideoMemory(Match m)
+        {
+            if (!m.Success) return;
+            long budget = long.Parse(m.Groups[1].Value, Inv), cardMb = long.Parse(m.Groups[2].Value, Inv), sharedMb = long.Parse(m.Groups[3].Value, Inv);
+            if (cardMb > cardPeak) cardPeak = cardMb;
+            if (sharedMb > sharedPeak) sharedPeak = sharedMb;
+            Sample(cardMb, budget);
+        }
+
+        // the card's memory in use against the budget said in the same line (a budget of 0: the system said none)
+        void Sample(long cardMb, long budget)
+        {
+            if (budget <= 0) return;
+            memSamples++;
+            if (cardMb > budget)
+            {
+                memOver++;
+                if (cardMb - budget > memOverMax) memOverMax = cardMb - budget;
+            }
+        }
+
+        // The use against the budget at the same moments, for a log whose end line has no such figures (an older
+        // launcher's): false when the log has no line saying both.
+        public bool MemorySamples(out long samples, out long over, out long overMb)
+        {
+            lock (gate)
+            {
+                samples = memSamples; over = memOver; overMb = memOverMax;
+                return memSamples > 0;
+            }
         }
 
         void Memory(Match m)
@@ -404,6 +497,7 @@ namespace LarpSlop
             c.Reason = reason;
             c.Module = module;
             c.Where = wasIn == null ? null : Clip(OneLine(Redact.Text(wasIn, who)), LongestWhere);
+            if (id == "gpu-removed") c.GenerationChange = generationChange;
             return c;
         }
 
@@ -442,6 +536,7 @@ namespace LarpSlop
                 if (cardPeak >= 0) f.CardMbPeak = cardPeak;
                 if (sharedPeak >= 0) f.SharedMbPeak = sharedPeak;
                 if (cardBudget >= 0) f.CardBudgetMb = cardBudget;
+                if (memSamples > 0) { f.CardSamples = memSamples; f.CardOverSamples = memOver; f.CardOverMb = memOverMax; }
                 return f;
             }
         }
@@ -494,6 +589,18 @@ namespace LarpSlop
                 if (ok) passed++; else failures.Add("session " + name + (seen != null ? ": got " + seen : ""));
             };
 
+            var fsr = new SessionStats(avery);
+            fsr.Line("FSR: FidelityFX loader; upscaler versions 4.1.2, 3.1.6; frame generation versions 3.1.6");
+            check("an offered FSR is not a loaded FSR", fsr.FsrResult == null, fsr.FsrResult);
+            fsr.Line("INFO larp_gpu::fsr: FSR: the title's upscaler context made headers=\"4.1.1\" runs=\"4.1.2\" pinned=\"no, the runtime picks\"");
+            check("FSR 4 runtime provider", fsr.FsrResult == "FSR 4.1.2", fsr.FsrResult);
+            fsr.Line("WARN FSR: LARP_FSR_VERSION names no version the runtime offers; the runtime picks (said once) asked=\"4\"");
+            fsr.Line("INFO FSR: the title's upscaler context made headers=\"4.1.1\" runs=\"3.1.6\" pinned=\"no, the runtime picks\"");
+            string shortRun = Sessions.Footer(9, "0", "closed", null, null, fsr.FsrResult);
+            check("FSR automatic fallback in a short session", Sessions.ReadEnd(shortRun).Fsr == "FSR 3.1.6 (automatic fallback)", shortRun);
+            fsr.Line("WARN FSR: the title's upscaler context was not made: the runtime refused it");
+            check("an FSR error supersedes the earlier provider", fsr.FsrResult == "FSR could not start", fsr.FsrResult);
+
             // colours stripped
             check("ansi", Plain("\x1B[2mabc\x1B[0m def\x1B[31m") == "abc def", Plain("\x1B[2mabc\x1B[0m def\x1B[31m"));
 
@@ -529,6 +636,38 @@ namespace LarpSlop
             SessionFigures mf = mem.Figures();
             check("card memory lines", mf != null && mf.CardMbPeak == 15973 && mf.CardBudgetMb == 7096 && mf.SharedMbPeak == 5300,
                   mf == null ? "none" : mf.CardMbPeak + " " + mf.CardBudgetMb + " " + mf.SharedMbPeak);
+            // over the budget from the same moments only: 280 and 1740 over (2 of the 3 samples with a budget: the debug
+            // line's 2231 of 15000 was not), never the peak (15973, a debug line without a budget) less the least budget
+            check("card memory over, at the same moments", mf != null && mf.CardSamples == 3 && mf.CardOverSamples == 2 && mf.CardOverMb == 1740,
+                  mf == null ? "none" : mf.CardSamples + " " + mf.CardOverSamples + " " + mf.CardOverMb);
+            check("card memory over, none in a session without lines", f != null && f.CardSamples == 1 && f.CardOverSamples == 0 && f.CardOverMb == 0,
+                  f == null ? "none" : f.CardSamples + " " + f.CardOverSamples + " " + f.CardOverMb);
+            // the peak at a large budget and the least budget at a small use: under it all the time, no overage
+            SessionStats shifting = new SessionStats(avery);
+            foreach (string line in MadeUpSession(13)) if (line.IndexOf("video memory as", StringComparison.Ordinal) < 0 && line.IndexOf("MB of the card's and ", StringComparison.Ordinal) < 0) shifting.Line(line);
+            shifting.Line("2026-12-05T10:00:40.000000Z  INFO larp_gpu::hostmem: card memory, MB: in use 9000 of a budget of 10000; the PC's memory shared with the card in use 900; x");
+            shifting.Line("2026-12-05T10:01:10.000000Z  INFO larp_gpu::hostmem: card memory, MB: in use 6500 of a budget of 7000; the PC's memory shared with the card in use 1900; x");
+            SessionFigures sf = shifting.Figures();
+            check("no false overage from the peak and the least budget", sf != null && sf.CardMbPeak == 9000 && sf.CardBudgetMb == 7000 &&
+                  sf.CardSamples == 2 && sf.CardOverSamples == 0 && sf.CardOverMb == 0,
+                  sf == null ? "none" : sf.CardMbPeak + " " + sf.CardBudgetMb + " " + sf.CardSamples + " " + sf.CardOverSamples + " " + sf.CardOverMb);
+            if (sf != null)
+            {
+                Sessions.End se = Sessions.ReadEnd(Sessions.Footer(600, "0", "closed", sf, null));
+                check("end line memory samples read back", se != null && se.Figures != null && SameJson(se.Figures.ToJson(), sf.ToJson()),
+                      se == null || se.Figures == null ? "none" : Json.Write(se.Figures.ToJson()));
+            }
+            long ms, mo2, mmb;
+            check("memory samples of a log", mem.MemorySamples(out ms, out mo2, out mmb) && ms == 3 && mo2 == 2 && mmb == 1740, ms + " " + mo2 + " " + mmb);
+            Sessions.End oldMem = Sessions.ReadEnd("# LARPSLOP: ended 2026-12-05T19:21:08.5Z after 600 s, code 0, closed; play 560; fps 29; cap 30; at-cap 70; " +
+                                                   "frames 16000; card-mb 15973; card-budget-mb 7096; cause none\n");
+            check("an older end line: the overage not known", oldMem != null && oldMem.Figures != null && oldMem.Figures.CardMbPeak == 15973 &&
+                  oldMem.Figures.CardSamples == null && oldMem.Figures.CardOverMb == null, oldMem == null || oldMem.Figures == null ? "none" : Json.Write(oldMem.Figures.ToJson()));
+            // the launcher's own lines (the run's settings, the saves placed) are no cause
+            SessionStats own = new SessionStats(avery);
+            own.Line("# LARPSLOP run: {\"v\":1,\"picture\":{\"note\":\"larp: unhandled exception 0xc0000005 at amdxc64.dll+0x1 (read 0x0)\"}}");
+            own.Line("# LARPSLOP: placed 2 saves; Error: not one");
+            check("the launcher's lines: no cause", own.CauseOf(1, "crashed") == null, null);
             SessionStats memOnly = new SessionStats(avery);
             foreach (string line in MadeUpSession(13)) if (line.IndexOf("MB of the card's and ", StringComparison.Ordinal) < 0 && line.IndexOf("video memory as", StringComparison.Ordinal) < 0) memOnly.Line(line);
             memOnly.Line("2026-12-05T10:01:40.000000Z  INFO larp_gpu::hostmem: card memory, MB: in use 8836 of a budget of 7096, over it by 1740: x; the PC's memory shared with the card in use 5300; y");
@@ -681,6 +820,29 @@ namespace LarpSlop
             longWhere.Line(gpuFailure);
             SessionCause lw = longWhere.CauseOf(unchecked((int)0x887A0005), "crashed");
             check("card was in, cut", lw != null && lw.Where != null && lw.Where.Length == LongestWhere, lw == null || lw.Where == null ? null : lw.Where.Length.ToString(Inv));
+            // the last frame generation change before a removed card: picked before play, switched off and on during it
+            SessionStats fg = new SessionStats(avery);
+            int removed = unchecked((int)0x887A0005);
+            const string fgOn = "FSR frame generation: on, 1 generated to each frame of the title (2x)";
+            fg.Line("2026-12-05T10:00:01.0Z INFO larp_gpu::dlssfg: " + fgOn + " generated_each=1");
+            SessionCause fgStart = fg.CauseOf(removed, "crashed");
+            check("generation before play", fgStart != null && fgStart.GenerationChange == "FSR 2x", fgStart == null ? null : fgStart.GenerationChange);
+            fg.Line("2026-12-05T10:01:00.0Z INFO larp_gpu::host: " + FpsText(30, 33.3, 4000, 0));
+            fg.Line("2026-12-05T10:01:15.0Z INFO larp_gpu::dlssfg: frame generation: off; the title's frames are presented as they are");
+            SessionCause fgOff = fg.CauseOf(removed, "crashed");
+            check("generation switched off", fgOff != null && fgOff.GenerationChange == "off about 15 s into play", fgOff == null ? null : fgOff.GenerationChange);
+            fg.Line("2026-12-05T10:01:41.0Z INFO larp_gpu::dlssfg: \x1B[32m" + fgOn + "\x1B[0m");
+            fg.Line("2026-12-05T10:01:42.0Z INFO larp_gpu::dlssfg: FSR frame generation: context made");
+            SessionCause fgCause = fg.CauseOf(removed, "crashed");
+            Sessions.End reloaded = Sessions.ReadEnd(Sessions.Footer(180, "0x887A0005", "crashed", null, fgCause));
+            check("generation switched on again, written and read back", reloaded != null && reloaded.Cause != null &&
+                  reloaded.Cause.GenerationChange == "FSR 2x about 41 s into play", reloaded == null || reloaded.Cause == null ? null : reloaded.Cause.GenerationChange);
+            fg.Line("2026-12-05T10:01:44.0Z INFO larp_gpu::dlssfg: DLSS frame generation: on, 3 generated to each frame of the title (4x)");
+            SessionCause fgDlss = fg.CauseOf(removed, "crashed");
+            check("generation by DLSS", fgDlss != null && fgDlss.GenerationChange == "DLSS 4x about 44 s into play", fgDlss == null ? null : fgDlss.GenerationChange);
+            SessionCause fgOther = fg.CauseOf(unchecked((int)0xC0000005), "crashed");
+            check("generation said only for a removed card", fgOther == null || fgOther.GenerationChange == null, null);
+            check("no generation where none was said", gc != null && gc.GenerationChange == null, null);
 
             // (4) the end line: written, read back; one without figures; one without the figures' tail
             SessionCause cause = new SessionCause { Id = "gpu-removed", Reason = "0x887A0006", Line = "larp: host GPU failure: a command allocator did not reset; device removed: hung. (0x887A0006); a; b",

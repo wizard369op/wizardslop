@@ -107,7 +107,7 @@ namespace LarpSlop
 
         public static string ShortcutPath
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "LARPSLOP.lnk"); }
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Program.PrivateTest ? "LARPSLOP - Launcher test.lnk" : "LARPSLOP.lnk"); }
         }
 
         public static bool MakeShortcut(string exe)

@@ -6518,9 +6518,29 @@ impl<'a> Lower<'a> {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+            // still emitted with the lower maxima (drivers take them), unless
+            // `LARP_MESH_STRICT_LIMITS` (below).
             self.s.mesh = Some(mesh);
+        }
+        // D3D12 also caps a mesh shader's group-shared memory at 28 KiB; the
+        // console's LDS, declared here whole, can be more (the outputs its
+        // compiler stages there take it too). A program past either limit
+        // is emitted as before unless `LARP_MESH_STRICT_LIMITS=1` asks for
+        // it to be refused: nothing in it is cut short (no maxima below the
+        // lane count, no outputs or LDS left out).
+        let limits = super::container::MeshLimits {
+            outputs: mesh_output_bytes(
+                &self.s.outputs,
+                &self.s.prims,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            ),
+            shared: u64::from(self.s.lds_dwords) * 4,
+        };
+        if let Some(why) = limits.broken()
+            && super::mesh_strict_limits()
+        {
+            return Err(why);
         }
         let e = self.s.entry;
         let void = self.s.t.void;

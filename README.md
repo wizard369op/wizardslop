@@ -8,14 +8,48 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Playing with LARPSLOP 0.6.2
+## Playing with LARPSLOP 0.6.5
 
-Open `larpslop.exe`, choose your game folder on the first start, and press
-**Play**. The engine applies performance settings automatically. Keep your
-shader cache when updating from 0.6.0 or 0.6.1.
+Extract the entire ZIP into a writable folder, open `larpslop.exe`, choose
+your game folder on the first start and press **Play**.
 
-Use **Settings → Display** to pick a frame cap, resolution, upscaler and
-frame generation. The engine leaves these choices alone.
+**Keep your cache when updating.** The shader translator changed in 0.6.5,
+so the first start can take longer while shaders compile again. Compatible
+pipeline data can still be reused. Leave the launcher open until the game
+is ready.
+
+### What to try in 0.6.5
+
+- **Settings → Display** offers Performance (936p), Balanced (1080p) and
+  Quality (1440p) presets. Each starts with automatic upscaling, a 30 fps
+  cap, 16:9 output, frame generation off and moving shadows off. Save your
+  current choices in **Settings profiles** before trying a preset.
+- Choose **FSR** under Upscaler and **FSR 4** under FSR version to request
+  a 4.x upscaler. Check **Log** for the version the runtime actually used.
+  FSR frame generation remains a separate setting with a maximum of 2×.
+- With the PC keyboard layout, open the map on foot or in a vehicle.
+  Pan with **WASD**, zoom with the mouse wheel, recenter with **Shift**
+  and move to the next tab with **Q**. Closing the map restores your
+  previous controls. Change these keys in **Settings → Controls → Map
+  and pause menu** or **F10 → Keys**.
+- **Native ultrawide** is experimental. With the Series X profile and a
+  supported game build, turn it on and choose 3440×1440, 5120×1440 or
+  3840×1200. Use FSR, DLSS or XeSS. Menus and the HUD stay centered at 16:9.
+  Unsupported output keeps its usual proportions.
+- **Settings → Game → Automatic backups** can keep 3, 5 or 10 recent
+  backups before play or update installation. This starts off. Choose
+  **Saves → Manage** to restore one. Manual ZIP backups stay separate.
+- **Settings → Game → Cache folder → Move** copies the pipeline, shader
+  and stream caches to an empty folder. Leave room for a second copy.
+  **Change folder** leaves existing files where they are.
+- Use **Ctrl+F** in Settings to find an option. **Safe launch** skips
+  Advanced overrides and custom compilation choices for one run while
+  keeping your picture settings and saves.
+- **Log → Compare sessions** compares two to four finished runs. After a
+  crash, open **What happened and what to try** for steps and export options.
+  Review logs before sharing them.
+
+### Compatibility and compilation
 
 **Settings → Caches → Keep playing while compiling** is on by default
 to reduce pauses during play. New objects may appear up to 1.5 seconds late
@@ -27,7 +61,7 @@ On a **20 GB Radeon RX 7900 XT**, open **Settings → Advanced** and turn on
 This experimental switch is off by default. It leaves your graphics settings
 alone. Changing it may rebuild shaders on the next launch. If you see glitches
 or crashes, turn it off. Compatibility mode pauses it without losing your choice.
-See the [hardware checks and testing tips](https://github.com/wizard369op/wizardslop/blob/larpslop-0.6.2/docs/performance.md#rx-7900-xt-optimizations).
+See the [hardware checks and testing tips](https://github.com/wizard369op/wizardslop/blob/larpslop-0.6.5/docs/performance.md#rx-7900-xt-optimizations).
 
 If surfaces flash, textures change unexpectedly or the game crashes, close
 the game, turn on **Settings → Advanced → Compatibility mode** and try the
@@ -74,9 +108,8 @@ of the game.
 - Settings, Display, Console runs the game as a Series S (from 0.2.5): its
   lighter settings (1920 × 1080, less detail) and 7.6 GB of title memory in
   place of 13.5, for laptops and cards with little memory. The PC check
-  offers it where card memory or memory is low. A Series S upscales with the
-  game's FidelityFX upscaler, which larp answers with FSR or DLSS, so it is
-  offered only where one of them is found (the zip's `fsr\` is).
+  offers it where card memory or memory is low. Series S needs a working upscaler.
+  Choose FSR, DLSS or XeSS. The launcher checks the selected runtime.
 - Settings, Display, Frame-rate cap picks the most frames a second the game
   draws (from 0.2.6): 30, the default and what LARPSLOP is tested at, or 40 or
   60, the game's own steps. `LARP_FRAME_RATE` in the Extra switches (a whole
@@ -148,13 +181,12 @@ of the game.
   DLSS. It is new: if the picture crawls or shimmers under XeSS,
   `LARP_XESS_JITTER=negate` in the Extra switches flips the jitter it is
   given, and a report helps.
-- Settings, Display, FSR version (from 0.5.1): Automatic, the default, takes
-  the newest FSR the card's driver offers: FSR 4 on RX 9000 cards and on
-  RX 7000 cards with a driver from late 2026 on (every LARPSLOP since FSR was
-  bundled already ran it on such cards), else FSR 3.1. FSR 3.1 asks for the older
-  one, lighter on the card (`LARP_FSR_VERSION=3.1`; a full name such as
-  `4.1.2` works too). A version the driver doesn't offer leaves the choice
-  to it. FSR frame generation is not changed by it.
+- **Settings → Display → FSR version** offers Automatic, FSR 4 and FSR 3.1.
+  Automatic lets the runtime choose. FSR 4 requests a 4.x upscaler, and
+  FSR 3.1 requests a 3.1.x upscaler. Availability depends on the card and
+  driver. If the requested family is unavailable, the runtime chooses a
+  version it supports. An explicit `LARP_FSR_VERSION` in Extra switches
+  takes priority. The session log reports which version actually ran.
 - From 0.4 the launcher also has:
   - Settings, Display: the game's picture settings (upscaler and its mode and
     sharpening, frame generation, texture detail, motion blur, brightness),

@@ -842,6 +842,8 @@ namespace LarpSlop
             if (undone != null) StartError = undone;
             string v = Staged(install);
             if (v == null || !Newer(v, Build.Version) || !store.Flag("auto_update", true) || Cant(install) != null) return false;
+            string backupError = AutoSaves.Before(AutoSaves.Keep(store));
+            if (backupError != null) { StartError = backupError; return false; }
             string error = Apply(install, out v);
             if (error != null)
             {
@@ -1097,19 +1099,19 @@ namespace LarpSlop
             this.changed = changed;
             this.updatedFrom = updatedFrom;
             Install = Updates.Install();
-            Cant = selftest ? "selftest" : Updates.Cant(Install);
+            Cant = selftest ? "selftest" : Program.PrivateTest ? "private" : Updates.Cant(Install);
             startError = Updates.StartError;
             string staged = Cant == null ? Updates.Staged(Install) : null;
             if (staged != null && Updates.Newer(staged, Build.Version)) { stage = "ready"; version = staged; }
         }
 
-        public bool Auto { get { return store.Flag("auto_update", true); } }
+        public bool Auto { get { return !Program.PrivateTest && store.Flag("auto_update", true); } }
 
         // After the window is up: what an update left tidied, then the first check when updates are automatic; then
         // every 6 hours while the launcher is open. Never in the self-test, nor for a launcher built from the source.
         public void Start()
         {
-            if (Cant == "selftest") return;
+            if (Cant == "selftest" || Cant == "private") return;
             string install = Install;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -1134,7 +1136,7 @@ namespace LarpSlop
         // at every start.
         public void Check(bool asked)
         {
-            if (working || applying || Cant == "selftest") return;
+            if (working || applying || Cant == "selftest" || Cant == "private") return;
             working = true;
             error = null;
             if (stage != "ready") stage = "checking";
@@ -1244,13 +1246,15 @@ namespace LarpSlop
             if (stage != "ready" || applying || applyAfter != null) return;
             if (working) { applyAfter = quit; LauncherLog.Write("update: Restart and update asked during a check: after it"); changed(); return; }
             applying = true;
+            int keep = AutoSaves.Keep(store);
             error = null;
             startError = null;
             changed();
             string install = Install;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                string v, fault = Updates.Apply(install, out v), restart = null;
+                string v = null, fault = AutoSaves.Before(keep), restart = null;
+                if (fault == null) fault = Updates.Apply(install, out v);
                 if (fault == null)
                 {
                     LauncherLog.Write("update: " + v + " put in place, starting it");

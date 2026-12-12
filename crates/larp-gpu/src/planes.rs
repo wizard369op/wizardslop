@@ -255,6 +255,27 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// The viewport a plane of size `plane` is drawn into in a back buffer of
+/// size `buf`, the title's picture (`first`) or a plane over it; `None`
+/// for the whole buffer. Under native ultrawide output each plane keeps
+/// its own shape (`crate::ultrawide::viewport`: the picture fills only once
+/// it is known to be native, the interface stays 16:9 and centred); else
+/// every plane is drawn as before ([`aspect_viewport`]).
+fn plane_viewport(buf: [u32; 2], plane: [u32; 2], first: bool) -> Option<D3D12_VIEWPORT> {
+    if crate::ultrawide::asked().is_some() {
+        crate::ultrawide::viewport(buf, plane, first)
+    } else {
+        aspect_viewport(buf)
+    }
+}
+
+/// Whether the title's picture, of size `first`, may be copied over the
+/// whole back buffer of size `buf` (both the same size, and nothing to
+/// keep its shape): else it is drawn ([`record`]).
+pub(crate) fn fills(buf: [u32; 2], first: [u32; 2]) -> bool {
+    first == buf && plane_viewport(buf, first, true).is_none()
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -288,7 +309,9 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        let of = plane.GetDesc();
+        let fit = plane_viewport(size, [of.Width as u32, of.Height], !blend);
+        let vp = fit.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -296,7 +319,7 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && aspect_viewport(size).is_some() {
+        if !blend && fit.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);

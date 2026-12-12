@@ -23,7 +23,7 @@ $all = @(
     'settings', 'settings-earlier', 'settings-display', 'settings-display-s', 'settings-display-nos', 'settings-display-extra', 'settings-display-more', 'settings-controls',
     'settings-controls-pad', 'settings-controls-capture', 'settings-controls-refused', 'settings-controls-conflict', 'settings-controls-nomouse',
     'settings-controls-running', 'settings-controls-error', 'settings-caches', 'settings-caches-max', 'settings-caches-memory', 'settings-caches-extra',
-    'settings-caches-running', 'settings-advanced', 'settings-advanced-note', 'settings-about',
+    'settings-caches-running', 'settings-advanced', 'settings-advanced-xt', 'settings-advanced-note', 'settings-about',
     'update-ready', 'update-dialog', 'update-running', 'update-out', 'updated', 'settings-about-ready', 'settings-about-downloading',
     'settings-about-error', 'settings-about-out', 'settings-about-source', 'settings-about-off',
     'log', 'log-crash', 'log-cap60', 'log-filtered', 'log-following', 'log-compiling', 'log-empty',

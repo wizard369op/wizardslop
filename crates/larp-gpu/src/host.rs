@@ -10441,10 +10441,16 @@ impl Host {
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
             // Flights sent ahead were settled before this submission was
-            // sent: the card stood in one of these lists.
+            // sent: the card stood in one of these lists. Which one, and
+            // where in it, is the breadcrumbs' to say: these are only the
+            // pipelines each list records, whether the card ran them or not.
             for (n, run) in runs.iter().enumerate() {
                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+                tracing::error!(
+                    "the submission at the removal, list {n} of {}: recorded pipelines (not where the card \
+                     stopped) {pipelines:?}",
+                    runs.len()
+                );
             }
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
@@ -10517,13 +10523,27 @@ impl Host {
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (the whole
     /// command in a diagnostics build, the program in one without; or, in
-    /// lists that never started, the pipelines they bind).
+    /// lists with no breadcrumb done or none kept, the pipelines they
+    /// record, marked as such: the card may not have begun them).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // Which of the submission paths a pair of runs can switch the run
+        // had: a report then says whether the switch asked for took.
+        let switches = removal_switches(
+            crate::foldsends::on(),
+            std::env::var("LARP_PIPELINE_SKIP_MS").ok().as_deref(),
+            crate::perf_flags::opt_copy_batch(),
+            crate::perf_flags::opt_release_held(),
+            crate::emptylists::mode(),
+        );
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_on() {
+                format!("{switches}; no device-removed data from this D3D12")
+            } else {
+                switches
+            };
         };
-        let mut text = String::new();
+        let mut text = switches;
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -10576,11 +10596,13 @@ impl Host {
                     return text;
                 }
             };
-            // Every list's progress (done/count), in the runtime's order.
+            // Every list's progress (done/count), in the runtime's order; "?"
+            // where the runtime kept no counter for the list (not the same as
+            // a counter of 0).
             let mut progress = Vec::new();
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                let done = p.pLastBreadcrumbValue.as_ref().map_or_else(|| "?".to_owned(), u32::to_string);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
                 let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
@@ -10606,16 +10628,32 @@ impl Host {
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                plain = p.pNext;
+                let kept = p.pLastBreadcrumbValue.as_ref().copied();
+                let done = kept.unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
+                    text.push_str(&breadcrumb_status(
+                        kept,
+                        p.BreadcrumbCount,
+                        history[done as usize].0,
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    // With no completed breadcrumb (or none kept) even the
+                    // list's first command may still have been queued: the
+                    // pipelines it records are an inventory, not the work the
+                    // card was in, and no window of commands is named.
+                    if done == 0 {
+                        if let Some(r) = run {
+                            let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                            text.push_str(&format!(
+                                ", recorded pipelines (execution unknown) {pipelines:?}"
+                            ));
+                        }
+                        continue;
+                    }
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -10630,14 +10668,8 @@ impl Host {
                             })
                             .collect()
                     });
-                    if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
-                    }
+                    text.push_str(&in_flight(history, &markers, done as usize));
                 }
-                plain = p.pNext;
             }
         }
         text
@@ -14005,10 +14037,13 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        // Under native ultrawide output: whether the title's picture has the
+        // size asked for (`crate::ultrawide`); nothing otherwise.
+        crate::ultrawide::scene_plane(own);
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not, or into the part of the picture
-        // that keeps its shape in a window of another (`planes::aspect_viewport`).
-        let whole = own == (width, height) && crate::planes::aspect_viewport([width, height]).is_none();
+        // that keeps its shape in a window of another (`planes::fills`).
+        let whole = crate::planes::fills([width, height], [own.0, own.1]);
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -14035,7 +14070,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                return None;
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14930,6 +14967,55 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
+/// The switches of the submission paths a pair of runs can compare, as they
+/// stand at a device removal ([`Host::removal_data`]): `LARP_FOLD_SENDS`
+/// (`crate::foldsends`), `LARP_PIPELINE_SKIP_MS` (as set: on where it is a
+/// count of milliseconds above 0, as `crate::pipeline::make` reads it),
+/// `LARP_OPT_COPY_BATCH`, `LARP_OPT_RELEASE_HELD` (`crate::perf_flags`) and
+/// `LARP_SKIP_EMPTY_LISTS` (`crate::emptylists`). Only said: nothing is
+/// changed by them here.
+fn removal_switches(
+    fold_sends: bool,
+    skip_ms: Option<&str>,
+    copy_batch: bool,
+    release_held: bool,
+    empty: crate::emptylists::Mode,
+) -> String {
+    let on = |b: bool| if b { "on" } else { "off" };
+    let skip = match skip_ms.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0) {
+        Some(ms) => format!("{ms} ms"),
+        None => "off".to_owned(),
+    };
+    let empty = match empty {
+        crate::emptylists::Mode::Off => "off",
+        crate::emptylists::Mode::Count => "counted",
+        crate::emptylists::Mode::Omit => "omitted",
+    };
+    format!(
+        "; switches: LARP_FOLD_SENDS {}, LARP_PIPELINE_SKIP_MS {skip}, LARP_OPT_COPY_BATCH {}, \
+         LARP_OPT_RELEASE_HELD {}, LARP_SKIP_EMPTY_LISTS {empty}",
+        on(fold_sends),
+        on(copy_batch),
+        on(release_held)
+    )
+}
+
+/// The progress of a list that did not finish, as the runtime kept it:
+/// `progress` is its last breadcrumb value (`None` where no counter was
+/// kept), `count` its commands and `op` the command at that value. A missing
+/// counter and a counter of 0 both leave the command the card was in
+/// unknown (the list may not have started), so neither names one.
+fn breadcrumb_status(progress: Option<u32>, count: u32, op: i32) -> String {
+    let name = crate::markers::op_name(op);
+    match progress {
+        None => format!("; list progress unavailable ({count} commands, first op {op}: {name})"),
+        Some(0) => {
+            format!("; list with no recorded progress (0 of {count}, first op {op}: {name})")
+        }
+        Some(done) => format!("; a list stopped at command {done} of {count} (op {op})"),
+    }
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
@@ -15002,6 +15088,44 @@ mod in_flight_tests {
 
     fn marks(of: &[(u32, &str)]) -> Vec<(u32, String)> {
         of.iter().map(|(at, s)| (*at, format!("draw [pixel {s}]"))).collect()
+    }
+
+    #[test]
+    fn an_initial_breadcrumb_does_not_identify_the_faulting_command() {
+        assert_eq!(
+            breadcrumb_status(Some(0), 40, 46),
+            "; list with no recorded progress (0 of 40, first op 46: BeginCommandList)"
+        );
+        assert_eq!(
+            breadcrumb_status(None, 40, 46),
+            "; list progress unavailable (40 commands, first op 46: BeginCommandList)"
+        );
+        assert_eq!(
+            breadcrumb_status(Some(3), 40, 45),
+            "; a list stopped at command 3 of 40 (op 45)"
+        );
+    }
+
+    #[test]
+    fn a_removal_says_the_switches_of_the_submission_paths() {
+        use crate::emptylists::Mode;
+        assert_eq!(
+            removal_switches(true, None, true, true, Mode::Off),
+            "; switches: LARP_FOLD_SENDS on, LARP_PIPELINE_SKIP_MS off, LARP_OPT_COPY_BATCH on, \
+             LARP_OPT_RELEASE_HELD on, LARP_SKIP_EMPTY_LISTS off"
+        );
+        assert_eq!(
+            removal_switches(false, Some(" 250 "), false, false, Mode::Omit),
+            "; switches: LARP_FOLD_SENDS off, LARP_PIPELINE_SKIP_MS 250 ms, LARP_OPT_COPY_BATCH off, \
+             LARP_OPT_RELEASE_HELD off, LARP_SKIP_EMPTY_LISTS omitted"
+        );
+        for unset in [Some("0"), Some(""), Some("x")] {
+            assert!(
+                removal_switches(true, unset, true, true, Mode::Count)
+                    .contains("LARP_PIPELINE_SKIP_MS off, "),
+                "{unset:?}"
+            );
+        }
     }
 
     #[test]

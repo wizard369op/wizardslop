@@ -537,7 +537,39 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(10);
         any = true;
     }
+    // `LARP_MESH_STRICT_LIMITS`: every mesh program's key, since which of them it refuses
+    // is known only by lowering them; no other program's
+    if program.as_ref().is_some_and(|p| strict_mesh_limits_apply(super::mesh_strict_limits(), &p.io)) {
+        f.u64(11);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Whether `LARP_MESH_STRICT_LIMITS` (`on`) can change the translation of a program of
+/// this stage: of a mesh program only.
+fn strict_mesh_limits_apply(on: bool, io: &crate::native::StageIo) -> bool {
+    on && matches!(io, crate::native::StageIo::Ms(_))
+}
+
+#[test]
+fn strict_mesh_limits_key_mesh_programs_alone() {
+    use crate::native::{ComputeIo, MeshIo, StageIo};
+    let mesh = StageIo::Ms(MeshIo {
+        outputs: Vec::new(),
+        clip_cntl: 0,
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        topology: 2,
+        lds_bytes: 64 * 1024,
+    });
+    let compute = StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] });
+    assert!(strict_mesh_limits_apply(true, &mesh));
+    assert!(!strict_mesh_limits_apply(false, &mesh));
+    for other in [compute, StageIo::None] {
+        assert!(!strict_mesh_limits_apply(true, &other));
+    }
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its

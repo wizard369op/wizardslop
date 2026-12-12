@@ -394,7 +394,7 @@ namespace LarpSlop
 
         // The saves in `root` (each a folder right under it, as larp keeps them), newest first. A folder that is no whole
         // save is passed over; nothing is written.
-        public static List<SaveFound> ListInstalled(string root)
+        public static List<SaveFound> ListInstalled(string root, bool strict = false)
         {
             List<SaveFound> list = new List<SaveFound>();
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return list;
@@ -406,24 +406,25 @@ namespace LarpSlop
                     string why;
                     SaveFound f = Read(d.FullName, new List<DirectoryInfo>(d.EnumerateDirectories()), out why);
                     if (f != null) list.Add(f);
+                    else if (strict && why != null) throw new IOException("A save has no complete version. " + why);
                 }
-                catch (Exception) { }                  // (a folder Windows won't list: passed over)
+                catch (Exception) { if (strict) throw; } // Listing may skip unreadable saves. Backups may not.
             }
             list.Sort(delegate (SaveFound a, SaveFound b) { int c = b.When.CompareTo(a.When); return c != 0 ? c : string.CompareOrdinal(a.Name, b.Name); });
             return list;
         }
 
         // Every save in `root` packed into `targetZip` as <its folder>\v<N>\manifest, 0, 1 … (its newest whole version):
-        // the layout Import finds, so the .zip goes back in through Import. Written to <target>.tmp, then moved over the
+        // the layout Import finds, so the .zip goes back in through Import. Written to a fresh file, then moved over the
         // target, so a failure leaves no half .zip. Returns how many saves went in.
-        public static int BackupZip(string root, string targetZip)
+        public static int BackupZip(string root, string targetZip, List<SaveFound> chosen = null)
         {
-            List<SaveFound> saves = ListInstalled(root);
+            List<SaveFound> saves = chosen ?? ListInstalled(root, true);
             if (saves.Count == 0) throw new InvalidOperationException("There are no saves to back up.");
-            string tmp = targetZip + ".tmp";
+            string tmp = Path.Combine(Path.GetDirectoryName(targetZip), Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
-                using (FileStream f = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (FileStream f = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 using (ZipArchive a = new ZipArchive(f, ZipArchiveMode.Create))
                 {
                     foreach (SaveFound s in saves)
@@ -441,8 +442,8 @@ namespace LarpSlop
                         }
                     }
                 }
-                if (File.Exists(targetZip)) File.Delete(targetZip);
-                File.Move(tmp, targetZip);
+                if (File.Exists(targetZip)) File.Replace(tmp, targetZip, null);
+                else File.Move(tmp, targetZip);
             }
             catch (Exception)
             {
@@ -672,6 +673,34 @@ namespace LarpSlop
                 bool none = false;
                 try { BackupZip(Path.Combine(root, "none"), Path.Combine(root, "empty.zip")); } catch (InvalidOperationException) { none = true; }
                 check("nothing to back up", none && !File.Exists(Path.Combine(root, "empty.zip")) && !File.Exists(Path.Combine(root, "empty.zip.tmp")), null);
+                string autoFolder = Path.Combine(root, "automatic");
+                Directory.CreateDirectory(autoFolder);
+                string manual = Path.Combine(autoFolder, "personal.zip");
+                File.WriteAllText(manual, "keep");
+                AutoSaves.Capture(mine, autoFolder, 2);
+                AutoSaves.Capture(mine, autoFolder, 2);
+                check("duplicates don't push out old saves", AutoSaves.Files(autoFolder).Count == 1, null);
+                for (int seq = 0; seq < 3; seq++)
+                {
+                    File.AppendAllText(Path.Combine(here[0].Version, "0"), "next");
+                    AutoSaves.Capture(mine, autoFolder, 2);
+                }
+                List<string> kept = AutoSaves.Files(autoFolder);
+                check("rotate only our own archives", kept.Count == 2 && File.ReadAllText(manual) == "keep", null);
+                Unzip(kept[0], back2);
+                check("restore automatic backup", Find(back2).Found.Count == 2, null);
+                string damaged = Path.Combine(mine, @"damaged\v1");
+                Directory.CreateDirectory(damaged);
+                File.WriteAllText(Path.Combine(damaged, "manifest"), "incomplete");
+                bool refusedPartial = false;
+                try { AutoSaves.Capture(mine, autoFolder, 2); } catch (IOException) { refusedPartial = true; }
+                check("partial backup never replaces a good one", refusedPartial && AutoSaves.Files(autoFolder)[0] == kept[0], null);
+                File.Delete(Path.Combine(damaged, "manifest"));
+                using (FileStream hold = File.OpenRead(pack))
+                {
+                    try { BackupZip(mine, pack); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    check("locked backup not lost", File.Exists(pack) && hold.Length > 0, null);
+                }
 
                 // the backups: by their names' times, newest first, empty ones and other folders left out; only a
                 // backup's own name leads to one

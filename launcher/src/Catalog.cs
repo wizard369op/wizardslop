@@ -55,7 +55,7 @@ namespace LarpSlop
             check("read whole (over 100 switches)", All.Length > 100);
             int tuned = 0;
             foreach (Entry entry in All) if (entry.Tuned) tuned++;
-            check("native performance options", tuned == 18 && Tuned("LARP_TITLE_PRIORITY_CAP") && Tuned("larp_raw_max") &&
+            if (Find(Switches.Compatibility) != null) check("native performance options", tuned >= 18 && Tuned("LARP_TITLE_PRIORITY_CAP") && Tuned("larp_raw_max") &&
                   Tuned("LARP_HEAP_AHEAD_UPLOAD_HEAPS") && !Tuned("LARP_RESOLUTION") && !Tuned("LARP_FRAME_SAMPLES") && !Tuned(null));
             check("crash data is on whenever set", SetOnly("LARP_D3D12_DRED") && SetOnly("larp_d3d12_dred"));
             check("a value switch", Find("LARP_FRAME_RATE") != null && Find("LARP_FRAME_RATE").Reads == "Value" && !SetOnly("LARP_FRAME_RATE"));

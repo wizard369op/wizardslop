@@ -6835,9 +6835,22 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // In the opt-in lighting check, bound just the affected programs.
+            // The same counter bounds the clamp and the execution.
+            let check_lighting = parts.is_none()
+                && kind != MESH
+                && crate::indirect::lighting_check()
+                && p.stages.iter().any(|s| crate::indirect::lighting_record(&s.shader.hash, max));
+            let unclamped = parts.is_none() && !check_lighting;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset), part_count)
+            } else if check_lighting {
+                crate::indirect::bound(
+                    list,
+                    (&args.buffer, offset),
+                    counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                    (kind, stride, max),
+                )
             } else {
                 Some((args.buffer.clone(), offset))
             };

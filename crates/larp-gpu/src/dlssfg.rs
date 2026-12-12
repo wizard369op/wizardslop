@@ -55,8 +55,9 @@
 //!   made at the first frame with inputs;
 //! - off: what waits of the last frame is caught up with, our lists are
 //!   waited for, and the presenting side, the feature, our pictures and
-//!   input copies are released; the title's presents go the plain way, as
-//!   in a run that never had frame generation;
+//!   input copies are released (or, where our lists had not run by the
+//!   bounded wait, kept until they have: [`PARKED`]); the title's presents
+//!   go the plain way, as in a run that never had frame generation;
 //! - from one count to another: the feature stays, since the count is
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
@@ -120,8 +121,12 @@ const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOU
 const FAILURES_TO_GIVE_UP: u32 = 8;
 
 /// The frames FSR generates to one of the title's: the one between two of
-/// them (`frame-interpolation.md`).
-const FSR_MOST: u32 = 1;
+/// them (`frame-interpolation.md`), as many as [`crate::fsrfg`] gives the
+/// runtime outputs for. A count asked above it runs at it ([`wanted`]).
+const FSR_MOST: u32 = crate::fsrfg::GENERATED;
+// More needs an output of ours filled for each frame in `fsrfg`'s generation,
+// pictures and pacing for them here, and the runtime's word that it makes them.
+const _: () = assert!(FSR_MOST == 1 && FSR_MOST <= MOST_GENERATED);
 
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -565,6 +570,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // Under native ultrawide output, the camera's projection and the size
+    // upscaled to tell whether the picture is native (`crate::ultrawide`),
+    // whatever frame generation does; nothing is read otherwise.
+    if crate::ultrawide::asked().is_some()
+        && let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read())
+    {
+        crate::ultrawide::observed(camera.aspect, d.upscale);
+    }
     if generated_each() == 0 {
         return;
     }
@@ -924,6 +937,46 @@ unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// After a timeout the old resources stay in PRESENTING with an empty
+/// presentation queue. Retry their fence before a resize or another
+/// activation. This bounds retention to a single generation context.
+static PARKED: AtomicBool = AtomicBool::new(false);
+
+fn retire_if_ready<T>(slot: &mut Option<T>, ready: impl FnOnce(&T) -> bool) -> bool {
+    if slot.as_ref().is_some_and(|p| !ready(p)) {
+        return false;
+    }
+    *slot = None;
+    true
+}
+
+/// Caller holds PRESENTING. An active generator is never retired here.
+fn release_parked(presenting: &mut Option<Presenting>) -> bool {
+    if !PARKED.load(Relaxed) {
+        return true;
+    }
+    if !retire_if_ready(presenting, Presenting::ran_all) {
+        return false;
+    }
+    PARKED.store(false, Relaxed);
+    tracing::info!("frame generation: released resources after the last GPU submission completed");
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn a_pending_fence_blocks_reactivation_and_resize() {
+    let mut slot = Some(9_u64);
+    assert!(!retire_if_ready(&mut slot, |&sent| 5 >= sent));
+    assert_eq!(slot, Some(9));
+    assert!(retire_if_ready(&mut slot, |&sent| 9 >= sent));
+    assert_eq!(slot, None);
+    assert!(retire_if_ready(&mut slot, |_| false));
+    slot = Some(7);
+    assert!(retire_if_ready(&mut slot, |&sent| u64::MAX >= sent));
+    assert_eq!(slot, None);
+}
+
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
@@ -1032,9 +1085,9 @@ impl Presenting {
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && crate::planes::aspect_viewport(size).is_none();
+        // Copied where it has the window's size, drawn stretched where not
+        // (or into the part that keeps its shape: `planes::fills`).
+        let whole = crate::planes::fills(size, [pictures.made_for.0, pictures.made_for.1]);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1104,12 +1157,25 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
+    /// Every list of ours has run (or the device is gone: a removed
+    /// device's fence reads as all ones).
+    fn ran_all(&self) -> bool {
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        (unsafe { self.fence.GetCompletedValue() }) >= self.sent
+    }
+
+    /// Waits until every list of ours has run (bounded: a hung card may
+    /// never signal). False if they had not by the bound: what they name
+    /// is then still in use by the card and must not be released yet.
+    fn wait(&self) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.ran_all() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1400,9 +1466,17 @@ fn switch(
     if wanted == 0 {
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
+            // one; then nothing of ours runs when all of it is released. A
+            // wait that ran out leaves lists of ours on the card: what they
+            // name (the context, pictures, copies) is kept until they have
+            // run, not released under them.
             p.catch_up(host);
-            p.wait();
+            if !p.wait() {
+                tracing::warn!(sent = p.sent, "frame generation: GPU work still pending after 2 s, keeping resources until the fence completes");
+                p.anchor = None;
+                *presenting = Some(p);
+                PARKED.store(true, Relaxed);
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -1464,11 +1538,13 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
-    if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
+    if target.1 == 0 && generated_each() == 0 && !PARKED.load(Relaxed) {
         return false;
     }
     let mut presenting = held(&PRESENTING);
+    if !release_parked(&mut presenting) {
+        return false;
+    }
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -1731,17 +1807,27 @@ pub(crate) fn present(
     true
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// A resize must wait for every frame-generation write to a back buffer.
+/// On timeout leave the existing buffers intact and retry on a later present.
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    if !release_parked(&mut presenting) {
+        return false;
+    }
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    if !p.wait() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(sent = p.sent, "frame generation: deferring resize until the GPU finishes with the old buffers");
+        }
+        return false;
+    }
+    true
 }
 
 /// Whether the steps between shown pictures start when the card has made

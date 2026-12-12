@@ -224,10 +224,12 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// lists a 1080p mode).
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
+/// Under native ultrawide output, the size taken at the start
+/// (`crate::ultrawide`), as the display the title's mode is made for.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+        let size = crate::ultrawide::asked().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })

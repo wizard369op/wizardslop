@@ -151,17 +151,23 @@ pub fn run(
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // Native ultrawide output (opt-in): the title's profile for it, before
+    // the settings, which take the size only if it was accepted here.
+    native_ultrawide(&hash, image.base(), matches!(console, Console::SeriesS))?;
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     // After the settings (the style asked for, the keys bound), before any title thread.
     button_prompts(&image, build);
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
+        // (the native output profile sized the interface pool itself)
+        if larp_gpu::ultrawide::asked() != Some(res) {
+            crate::hooks::ui_pool_for_resolution(
+                &hash,
+                image.base(),
+                matches!(console, Console::SeriesS),
+                res,
+            );
+        }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
@@ -225,6 +231,24 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    Ok(())
+}
+
+/// Unsupported builds and console profiles keep their normal output.
+/// After patching starts, any error must stop this launch. Continuing
+/// with a partially restored display profile would be unsafe.
+fn native_ultrawide(hash: &str, base: usize, series_s: bool) -> Result<()> {
+    let Some(size) = larp_gpu::ultrawide::switched_size() else { return Ok(()) };
+    if series_s {
+        larp_gpu::ultrawide::refuse(size, "native ultrawide requires the Series X profile");
+    } else if !crate::hooks::projection_known(hash) {
+        larp_gpu::ultrawide::refuse(size, "this build has no verified native display profile");
+    } else {
+        // SAFETY: the mapped retail image of `hash`, before any title thread starts.
+        unsafe { crate::hooks::native_output(hash, base, size) }
+            .context("could not apply the native display profile. Turn off Native ultrawide to use standard output")?;
+        anyhow::ensure!(larp_gpu::ultrawide::accept(size), "conflicting native display sizes");
+    }
     Ok(())
 }
 

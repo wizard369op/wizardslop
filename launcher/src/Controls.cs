@@ -25,7 +25,7 @@ namespace LarpSlop
     {
         // id|layout|mode|label|default keys. Modes: foot (on foot), vehicle (at any vehicle's controls), both, aiming (on
         // foot with the aim key held), driving (at the controls of a vehicle that does not fly), flying (at an aircraft's
-        // controls). The PC layout's keys follow the player's seat; switch_mode switches on foot and vehicle by hand.
+        // controls), map (pause menu, any seat). Shared actions use both. The PC layout's keys follow the player's seat.
         public static readonly string[] Actions = {
             "forward|pc|foot|Move forward|W",
             "back|pc|foot|Move back|S",
@@ -58,6 +58,14 @@ namespace LarpSlop
             "fly_nose_up|pc|flying|Aircraft: nose up|S",
             "fly_throttle|pc|flying|Aircraft: throttle|Shift",
             "fly_brake|pc|flying|Aircraft: brake|Ctrl",
+            "map_up|pc|map|Pan map up|W",
+            "map_down|pc|map|Pan map down|S",
+            "map_left|pc|map|Pan map left|A",
+            "map_right|pc|map|Pan map right|D",
+            "map_zoom_in|pc|map|Zoom map in|WheelUp, LMB",
+            "map_zoom_out|pc|map|Zoom map out|WheelDown, RMB",
+            "map_next_tab|pc|map|Next menu tab|Q",
+            "map_recenter|pc|map|Recenter map|Shift",
             "enter_exit|pc|both|Get in, get out|F",
             "switch_mode|pc|both|Switch on-foot/vehicle keys|CapsLock",
             "reload|pc|both|Reload, melee|R",
@@ -675,7 +683,7 @@ namespace LarpSlop
         // The changes (the file's key -> its value) made to the file at `path` as larp makes them, then the file put in
         // its place: written to settings.ini.new, then that moved over it (a file that is not there yet: one holding
         // only these lines). Null when done, else why not.
-        public static string Write(string path, List<KeyValuePair<string, string>> changes)
+        public static string Write(string path, List<KeyValuePair<string, string>> changes, string backup = null)
         {
             string tmp = path + ".new";
             try
@@ -685,7 +693,7 @@ namespace LarpSlop
                 foreach (KeyValuePair<string, string> c in changes) Set(lines, c.Key, c.Value, SectionOf(c.Key));
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 File.WriteAllText(tmp, Text(lines, crlf), new UTF8Encoding(false));
-                if (File.Exists(path)) File.Replace(tmp, path, null);
+                if (File.Exists(path)) File.Replace(tmp, path, backup);
                 else File.Move(tmp, path);
                 return null;
             }
@@ -715,14 +723,14 @@ namespace LarpSlop
             {
                 string[] p = row.Split('|');
                 bool ok = p.Length == 5 && id.IsMatch(p[0]) && !ids.Contains(p[0]) && (p[1] == "pc" || p[1] == "pad") &&
-                          Array.IndexOf(new string[] { "foot", "vehicle", "both", "aiming", "driving", "flying" }, p[2]) >= 0 && (p[1] == "pc" || p[2] == "both") &&
+                          Array.IndexOf(new string[] { "foot", "vehicle", "both", "aiming", "driving", "flying", "map" }, p[2]) >= 0 && (p[1] == "pc" || p[2] == "both") &&
                           p[3].Length > 0 && p[3] == p[3].Trim() && p[4] == p[4].Trim() && ParseKeys(p[4]) != null && ParseKeys(p[4]).Length > 0 &&
                           KeysText(ParseKeys(p[4])) == p[4];
                 if (!ok) bad.Add(row);
                 if (p.Length > 0) ids.Add(p[0]);
             }
             check("actions: every row well formed", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
-            check("actions: 52 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 52 &&
+            check("actions: 60 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 60 &&
                   All.FindAll(delegate (Act a) { return a.Layout == "pad"; }).Count == 24 && All.Count == Actions.Length, All.Count.ToString(CultureInfo.InvariantCulture));
             List<string> longer = All.FindAll(delegate (Act a) { return a.Label.Length > 30; }).ConvertAll(delegate (Act a) { return a.Label; });
             check("actions: no label over 30 characters (the F10 menu's column)", longer.Count == 0, string.Join(", ", longer.ToArray()));
@@ -846,6 +854,13 @@ namespace LarpSlop
             check("keys: read from a file", show(cv.KeysFor(jump)) == "[Space|G]" && show(cv.KeysFor(forward)) == "[W]" && show(cv.KeysFor(padA)) == "[]" &&
                   cv.NotTaken.Count == 1 && cv.NotTaken[0] == "key_forward = Bogus", show(cv.KeysFor(jump)) + " " + string.Join(", ", cv.NotTaken.ToArray()));
             check("keys: changed or not", cv.Changed(jump) && !cv.Changed(forward) && cv.Changed(padA) && !cv.Changed(crouch), null);
+            Values mapKeys = FromLines(new List<string> { "[keys]", "key_map_up = T", "key_map_down = none" });
+            check("map keys are independent of movement", show(mapKeys.KeysFor(Find("map_up"))) == "[T]" &&
+                  show(mapKeys.KeysFor(Find("map_down"))) == "[]" && show(mapKeys.KeysFor(forward)) == "[W]" &&
+                  show(mapKeys.KeysFor(Find("accelerate"))) == "[W]" && Checked("key_map_zoom_in", "wheelup, lmb") == "WheelUp, LMB", null);
+            check("map keys conflict only with map and shared controls", Meet(Find("map_up"), Find("map_left")) &&
+                  Meet(Find("map_up"), Find("accept")) && !Meet(Find("map_up"), Find("steer_left")) &&
+                  !Meet(Find("map_up"), Find("fly_nose_up")) && !Meet(Find("map_up"), forward), null);
             List<KeyValuePair<string, string>> reset = Defaults(cv, "pc");
             check("keys: reset all, the layout's own lines", reset.Count == 3 && reset.TrueForAll(delegate (KeyValuePair<string, string> p) { return p.Value == "default" && p.Key != "key_pad_a"; }),
                   string.Join(", ", reset.ConvertAll(delegate (KeyValuePair<string, string> p) { return p.Key; }).ToArray()));
@@ -961,6 +976,7 @@ namespace LarpSlop
         {
             if (a.Layout != b.Layout) return false;
             if (a.Mode == "both" || b.Mode == "both" || a.Mode == b.Mode) return true;
+            if (a.Mode == "map" || b.Mode == "map") return false;
             bool af = a.Mode == "foot" || a.Mode == "aiming", bf = b.Mode == "foot" || b.Mode == "aiming";
             if (af || bf) return af && bf;
             return a.Mode == "vehicle" || b.Mode == "vehicle";

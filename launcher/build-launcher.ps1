@@ -15,12 +15,15 @@
 # Fonts: the page is set in Windows' own Segoe UI Variable (Display for the large type, Text for the rest) and
 # Cascadia Mono. A font of your own (an OFL .woff2 and its OFL.txt) goes in launcher\ui\fonts with a fonts.css
 # that names it as url('<file>.woff2'), and it is built into the program.
-param([switch]$SelfTest, [string]$Version, [switch]$UpdateTest)
+# -PrivateTest builds an offline, portable test launcher. -CatalogPath can point to the
+# matching engine source when testing a launcher with an already-built engine.
+param([switch]$SelfTest, [string]$Version, [switch]$UpdateTest, [switch]$PrivateTest, [string]$CatalogPath)
 $ErrorActionPreference = 'Stop'
+if ($PrivateTest -and $UpdateTest) { throw 'A private build cannot run the test updater.' }
 $here = $PSScriptRoot
 $repo = Split-Path $here
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
-$out = Join-Path $target $(if ($UpdateTest) { 'launcher-updatetest' } else { 'launcher' })
+$out = Join-Path $target $(if ($UpdateTest) { 'launcher-updatetest' } elseif ($PrivateTest) { 'launcher-private' } else { 'launcher' })
 $obj = Join-Path $out 'obj'
 New-Item -ItemType Directory -Force $obj | Out-Null
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -125,7 +128,7 @@ $w.Flush()
 
 # ---- 3b. larp's switches, from crates\larp-gpu\src\catalog.rs (every LARP_ variable larp reads, with how it reads it
 #      and its default): the Extra switches' notes say which a line names. Read only; written to obj\Catalog.cs. ----
-$catalogRs = Join-Path $repo 'crates\larp-gpu\src\catalog.rs'
+$catalogRs = if ($CatalogPath) { (Resolve-Path -LiteralPath $CatalogPath).Path } else { Join-Path $repo 'crates\larp-gpu\src\catalog.rs' }
 if (-not (Test-Path $catalogRs)) { throw "No $catalogRs (larp's switch catalog): the launcher is built from larp's source tree." }
 $rs = [IO.File]::ReadAllText($catalogRs, $utf8)
 $at = $rs.IndexOf('const SWITCHES: &[(&str, About)] = &[')
@@ -160,6 +163,7 @@ $args_ = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/debug-'
     '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
     '/r:System.Management.dll', '/r:System.Xml.dll', '/r:System.IO.Compression.dll')
 if ($UpdateTest) { $args_ += '/define:UPDATETEST' }
+if ($PrivateTest) { $args_ += '/define:PRIVATETEST' }
 $args_ += $sources
 & $csc @args_
 if ($LASTEXITCODE -ne 0) { throw "csc ended with code $LASTEXITCODE" }
@@ -170,7 +174,7 @@ if ($UpdateTest) { Write-Host 'This is an update TEST build: its updater takes L
 if ($SelfTest) {
     $result = Join-Path $obj 'selftest.txt'
     Remove-Item $result -ErrorAction SilentlyContinue
-    $p = Start-Process -FilePath $exe -ArgumentList '--selftest', "`"$result`"" -Wait -PassThru
+    $p = Start-Process -FilePath $exe -ArgumentList '--selftest', "`"$result`"" -Wait -PassThru -WindowStyle Hidden
     $text = if (Test-Path $result) { (Get-Content $result -Raw).Trim() } else { '(no result written)' }
     Write-Host "Self-test (exit $($p.ExitCode)): $text"
     exit $p.ExitCode

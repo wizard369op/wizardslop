@@ -140,6 +140,9 @@ mod tdr;
 mod texture;
 mod titleviews;
 mod planes;
+/// Native ultrawide output (`LARP_NATIVE_ULTRAWIDE`): what was asked, and
+/// whether the title's picture is native.
+pub mod ultrawide;
 mod stall;
 pub mod streamed;
 pub mod tablefill;

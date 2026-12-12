@@ -30,7 +30,7 @@ use crate::{HleExport, HleModule};
 
 pub mod camera;
 pub(crate) mod keys;
-pub use keys::{Seat, seat_placed, seat_seen};
+pub use keys::{Seat, pause_menu_seen, seat_placed, seat_seen};
 mod prompt_keys;
 mod script;
 mod sdl;

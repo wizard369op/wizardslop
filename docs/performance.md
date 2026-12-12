@@ -162,3 +162,24 @@ At 60 FPS each frame has 16.67 ms. With hitch logging enabled, the
 of 50 ms or longer. It separates the first 30 seconds from later frames.
 Later menus and loads still count. Compare the same sections of active play
 and confirm improvements with detailed logging off.
+
+## Optional checks in 0.6.5
+
+Start with these switches off. Try one at a time in **Settings → Advanced →
+Extra switches**, restart and repeat the same scene. Remove the line after
+testing. Graphics checks can change performance or leave objects or lights
+missing. They are diagnostic options, and a successful run alone cannot
+identify the cause of a crash.
+
+| Switch | What it does |
+| --- | --- |
+| `LARP_MESH_STRICT_LIMITS=1` | Skip draws when a translated mesh shader exceeds 32 KiB of output or 28 KiB of group-shared memory. Changing this can recompile mesh shaders. |
+| `LARP_SKIP_MESH=9bfc2a16c35cb95b` | Skip pipelines using the specified mesh shader. The existing automatic AMD exclusions still apply. |
+| `LARP_INDIRECT_CLAMP=1` | Add a check for indirect work in five specific lighting programs. |
+| `LARP_KEYS_TRACE=1` | Log seat and keyboard layout changes, including whether the character changed. Key presses, button and stick values and character identifiers are excluded. |
+
+A GPU removal report distinguishes missing progress counters from a zero
+count. A queued pipeline may have been waiting to run. The last recorded
+frame-generation transition is a timing clue and does not establish a cause.
+When reporting a problem, include the affected session, the last action
+before it happened and whether you can repeat it with **Safe launch**.

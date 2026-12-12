@@ -389,6 +389,17 @@ fn probe_joins(hash: u64) -> bool {
         && *ON.get_or_init(|| std::env::var("LARP_PROBE_JOINS").is_ok_and(|v| v == "1"))
 }
 
+/// `LARP_MESH_STRICT_LIMITS=1`: a mesh program whose translation would still
+/// break D3D12's mesh limits (outputs past 32 KiB at the lane count, or more
+/// than 28 KiB of group-shared memory) is refused instead of emitted, so its
+/// draws are left out ([`lower`]'s mesh prologue). Off: such a program is
+/// emitted as before, past the limits. Only mesh programs' keys change with it
+/// ([`by_hash::rules_for`]).
+fn mesh_strict_limits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_STRICT_LIMITS").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

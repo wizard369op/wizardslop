@@ -356,11 +356,54 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
-/// The clamp compiled from `source`; its notes of the records it changed
-/// (budget words 5 and 6, read only by a diagnostics build's debug line)
-/// are compiled in only in a diagnostics build.
+/// The clamp compiled from `source`. Count changes for diagnostics and
+/// for the optional lighting check, including any already-split records.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    make_noting(device, source, cfg!(feature = "diagnostics"))
+    make_noting(device, source, cfg!(feature = "diagnostics") || lighting_check())
+}
+
+fn lighting_check_from(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// A comparison for #23, disabled by default. A previously skipped writer
+/// could leave stale indirect arguments, but the capture alone cannot tell.
+pub(crate) fn lighting_check() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| lighting_check_from(std::env::var("LARP_INDIRECT_CLAMP").ok().as_deref()));
+    *ON
+}
+
+/// Only the five programs in the repeated lighting sequence. Bounding all
+/// indirect work would also cut valid mesh dispatches elsewhere. The clamp
+/// dispatch uses one group per 64 records, in a single dimension.
+pub(crate) fn lighting_record(hash: &str, records: u32) -> bool {
+    (1..=65_535 * 64).contains(&records)
+        && matches!(
+            hash,
+            "6d7fe7745ab9c6d8" | "3592426e3e9142d8" | "741447eb077ae6d3"
+                | "f22a76fcb967ee59" | "117143a278e9a631"
+        )
+}
+
+/// Records, in `list`, the clamp of the `records` records of `kind`,
+/// `stride` bytes apart at `src`, bounded by the count at `count` if the
+/// title gives one, into a place of the list's scratch buffer
+/// ([`record_clamp_at`]; the count is read on the card, so records past it
+/// are neither charged nor written, and the execution takes the same count
+/// buffer). The scratch buffer, and where in it the records are; `None`,
+/// with nothing recorded, if the layout or the addresses do not fit the
+/// clamp, or the clamp is not there.
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
 /// The source as compiled: with `CLAMP_NOTES_CHANGES` defined when `noted`.
@@ -862,6 +905,42 @@ mod split_tests {
         }
         assert_eq!(bounded("unknown", false), Some(Bound::Unread));
         assert_eq!(bounded("unknown", true), None);
+    }
+
+    #[test]
+    fn lighting_check_is_on_with_one_alone() {
+        assert!(!lighting_check_from(None));
+        for off in ["", "0", "true", "on", "2"] {
+            assert!(!lighting_check_from(Some(off)), "{off}");
+        }
+        assert!(lighting_check_from(Some("1")) && lighting_check_from(Some(" 1 ")));
+    }
+
+    #[test]
+    fn lighting_check_is_local_and_fits_a_single_dispatch() {
+        let hash = "3592426e3e9142d8";
+        assert!(lighting_record(hash, 1));
+        assert!(lighting_record(hash, 65_535 * 64));
+        assert!(!lighting_record(hash, 0));
+        assert!(!lighting_record(hash, 65_535 * 64 + 1));
+        assert!(!lighting_record("9bfc2a16c35cb95b", 1));
+    }
+
+    #[test]
+    fn every_kind_clamped_whole_has_its_layout() {
+        // Draws, indexed draws, dispatches and mesh dispatches at their
+        // smallest strides, with and without a count buffer.
+        for (kind, stride) in [(0u32, 16u32), (1, 20), (2, 12), (10, 12)] {
+            assert_eq!(validate_layout((kind, stride, 239), 64, None), Some(u64::from(stride) * 239));
+            assert_eq!(validate_layout((kind, stride, 4), 0, Some(8)), Some(u64::from(stride) * 4));
+            // Narrower than a record, unaligned, or a count not on a word.
+            assert_eq!(validate_layout((kind, stride - 4, 4), 0, None), None);
+            assert_eq!(validate_layout((kind, stride + 2, 4), 0, None), None);
+            assert_eq!(validate_layout((kind, stride, 4), 2, None), None);
+            assert_eq!(validate_layout((kind, stride, 4), 0, Some(6)), None);
+        }
+        // A kind the clamp does not know has no layout (no host signature takes one either).
+        assert_eq!(validate_layout((3, 16, 1), 0, None), None);
     }
 
     #[test]

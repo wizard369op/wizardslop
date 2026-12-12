@@ -13,7 +13,8 @@
 //! way. The PC
 //! layout's on-foot, vehicle and aircraft keys follow where the player
 //! sits, on a build `apps/larp` reads that of on the title's thread
-//! ([`seat_seen`]); its switch key changes them by hand.
+//! ([`seat_seen`]); its switch key changes them by hand. The pause map
+//! temporarily uses its own keys, independent of the seat.
 //!
 //! Ported from our AMD VIctory fork (crates/victory-hle/src/modules/gameinput.rs:
 //! `PC_LAYOUT`, `KeyPad`, `Look` with its curve, `FrameClock`, `Steer`,
@@ -22,7 +23,7 @@
 //! launcher (`launcher/src/Controls.cs`); a test keeps the two the same.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use super::{
@@ -213,8 +214,8 @@ impl Layout {
     }
 }
 
-/// When an action's keys press: the layer cannot see whether the player
-/// drives, so the PC layout keeps its own idea of it ([`Press::Flip`]).
+/// When an action's keys press. Shared actions (`Both`) include menu
+/// navigation and the keys for opening and closing the map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Foot,
@@ -228,6 +229,8 @@ pub(crate) enum Mode {
     Driving,
     /// At the controls of an aircraft (the seat read, [`Seat::Pilot`]).
     Flying,
+    /// On the pause map, regardless of the seat.
+    Map,
 }
 
 impl Mode {
@@ -241,6 +244,7 @@ impl Mode {
             Mode::Aiming => "aiming",
             Mode::Driving => "driving",
             Mode::Flying => "flying",
+            Mode::Map => "map",
         }
     }
 
@@ -256,6 +260,7 @@ impl Mode {
                 | (Vehicle, Vehicle | Driving | Flying)
                 | (Driving, Vehicle | Driving)
                 | (Flying, Vehicle | Flying)
+                | (Map, Map)
         )
     }
 }
@@ -301,7 +306,8 @@ const ARROW_RIGHT: u8 = 0x27;
 /// both games, no first-party list was found. The vehicle keys are in use
 /// at a vehicle's controls and the on-foot keys elsewhere, by themselves
 /// where the seat is read ([`seat_seen`]); Caps Lock switches between
-/// them by hand (on another build, the only way). At an aircraft's
+/// them by hand (on another build, the only way) until the seat or the
+/// character changes. At an aircraft's
 /// controls W A S D are the left stick, the nose and the roll, as on foot
 /// and as the title's prompts picture that stick (they are drawn once, of
 /// the on-foot keys: with W and S the triggers there, as in a car, a
@@ -314,6 +320,9 @@ const ARROW_RIGHT: u8 = 0x27;
 /// prompt of both sticks pushed together), which the mouse cannot do; a
 /// mouse at rest is a stick at rest, and with raw look the mouse is no
 /// stick at all in the world (players could not get past such a prompt).
+///
+/// The pause map uses W A S D for the left stick even in the driver's
+/// seat. The wheel and mouse buttons work the triggers for zoom.
 ///
 /// `pad`: the stand-in pad larp had before (Enter A, W A S D the left
 /// stick, I J K L the right, Z and C the triggers).
@@ -352,6 +361,14 @@ pub(crate) const ACTIONS: &[Action] = {
         pc("fly_nose_up", Flying, "Aircraft: nose up", b"S", Left(0, -1)),
         pc("fly_throttle", Flying, "Aircraft: throttle", &[SHIFT], RightTrigger),
         pc("fly_brake", Flying, "Aircraft: brake", &[CTRL], LeftTrigger),
+        pc("map_up", Map, "Pan map up", b"W", Left(0, 1)),
+        pc("map_down", Map, "Pan map down", b"S", Left(0, -1)),
+        pc("map_left", Map, "Pan map left", b"A", Left(-1, 0)),
+        pc("map_right", Map, "Pan map right", b"D", Left(1, 0)),
+        pc("map_zoom_in", Map, "Zoom map in", &[WHEEL_UP, LMB], RightTrigger),
+        pc("map_zoom_out", Map, "Zoom map out", &[WHEEL_DOWN, RMB], LeftTrigger),
+        pc("map_next_tab", Map, "Next menu tab", b"Q", Button(RIGHT_SHOULDER)),
+        pc("map_recenter", Map, "Recenter map", &[SHIFT], Button(LEFT_STICK)),
         pc("enter_exit", Both, "Get in, get out", b"F", Button(Y)),
         pc("switch_mode", Both, "Switch on-foot/vehicle keys", &[CAPS], Flip),
         pc("reload", Both, "Reload, melee", b"R", Button(X)),
@@ -472,15 +489,38 @@ static MOUSE_LOOK: AtomicBool = AtomicBool::new(true);
 /// whether at an aircraft's controls there (the aircraft keys).
 static VEHICLE: AtomicBool = AtomicBool::new(false);
 static FLYING: AtomicBool = AtomicBool::new(false);
+static PAUSE_MENU: AtomicBool = AtomicBool::new(false);
 /// This build's seat is read ([`seat_placed`]).
 static SEAT_READ: AtomicBool = AtomicBool::new(false);
-/// Where the player sat at the last read ([`Seat`] + 1; 0 none yet), and
-/// when (µs, `super::now`).
-static SEAT: AtomicU8 = AtomicU8::new(0);
+/// The last read, one word so that a poll never takes one read's seat with
+/// another's player: the [`Seat`] + 1 in the top byte (0: none yet), the
+/// player read with it ([`seat_seen`]) in [`PLAYER_BITS`]; and when (µs,
+/// `super::now`).
+static SEAT: AtomicU64 = AtomicU64::new(0);
 static SEAT_AT: AtomicU64 = AtomicU64::new(0);
+/// The bits of [`SEAT`] that hold the player.
+const PLAYER_BITS: u64 = (1 << 56) - 1;
 /// A read older than this is none: the title is not in play (a menu, a
 /// pause, a load), and the keys stay as they are.
 const SEAT_FRESH: u64 = 250_000;
+
+/// `LARP_KEYS_TRACE=1` (off unless set, read once): each change of the PC
+/// layout's seat read is logged, with whether it is of another character
+/// and the keys in use (to tell after a stuck moment whether the seat was
+/// read and which keys were in use). No key, button, stick or address.
+fn trace() -> bool {
+    static TRACE: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("LARP_KEYS_TRACE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("keys trace: on (LARP_KEYS_TRACE): changes of the seat read are logged");
+        }
+        on
+    });
+    *TRACE
+}
+
+/// A seat read: the seat and the player it is of.
+type SeatRead = (Seat, u64);
 
 /// Where the local player sits, as the PC layout's keys care.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,20 +555,31 @@ pub fn seat_placed() {
     }
 }
 
+/// The pause menu (including the map), sampled on the title's thread.
+/// A missing seat update alone can also mean a load or a slow frame.
+pub fn pause_menu_seen(open: bool) {
+    PAUSE_MENU.store(open, Ordering::Relaxed);
+}
+
 /// Where the player sits now, read on the title's own thread while it is
-/// in play (`apps/larp`, after each look of its cameras).
-pub fn seat_seen(seat: Seat) {
-    SEAT.store(seat as u8 + 1, Ordering::Relaxed);
+/// in play (`apps/larp`, after each look of its cameras), and who the
+/// player is: `player`, the character the local player controls (its
+/// object's address; the low 56 bits are kept), which a switch of
+/// characters changes while the seat may stay the same.
+pub fn seat_seen(seat: Seat, player: u64) {
+    SEAT.store(((u64::from(seat as u8) + 1) << 56) | (player & PLAYER_BITS), Ordering::Relaxed);
     SEAT_AT.store(super::now().max(1), Ordering::Relaxed);
 }
 
-/// The seat last read, if it is fresh at `now` (µs).
-fn seat_now(now: u64) -> Option<Seat> {
+/// The seat last read and its player, if it is fresh at `now` (µs).
+fn seat_now(now: u64) -> Option<SeatRead> {
     let at = SEAT_AT.load(Ordering::Relaxed);
     if !SEAT_READ.load(Ordering::Relaxed) || at == 0 || now.saturating_sub(at) >= SEAT_FRESH {
         return None;
     }
-    Seat::ALL.get(usize::from(SEAT.load(Ordering::Relaxed)).checked_sub(1)?).copied()
+    let word = SEAT.load(Ordering::Relaxed);
+    let seat = Seat::ALL.get(usize::try_from(word >> 56).ok()?.checked_sub(1)?).copied()?;
+    Some((seat, word & PLAYER_BITS))
 }
 
 /// Changes the controls in force; the poll takes them at its next.
@@ -556,6 +607,9 @@ pub(crate) fn status() -> String {
     let c = controls();
     if c.layout != Layout::Pc {
         return String::new();
+    }
+    if PAUSE_MENU.load(Ordering::Relaxed) {
+        return "Map keys are active. Close the map to resume the previous controls.".to_owned();
     }
     let flip = ACTIONS.iter().position(|a| a.press == Press::Flip).map(|i| c.keys_of(i).to_vec()).unwrap_or_default();
     let now = match (VEHICLE.load(Ordering::Relaxed), FLYING.load(Ordering::Relaxed)) {
@@ -832,17 +886,7 @@ impl Wheel {
 
 // ---------------------------------------------------------------- the pad
 
-/// When a binding presses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum When {
-    Foot,
-    Vehicle,
-    Aiming,
-    Driving,
-    Flying,
-}
-
-type Binding = (u8, When, Press);
+type Binding = (u8, Mode, Press);
 
 /// The keyboard and the mouse as one pad, by the controls in force.
 pub(super) struct KeyPad {
@@ -862,10 +906,16 @@ pub(super) struct KeyPad {
     throttle: Option<Throttle>,
     /// The layout's idea of whether the player is in a vehicle.
     vehicle: bool,
-    /// The seat the keys follow now, and a new one seen since (µs), not
-    /// yet held for [`KeyPad::SEAT_HOLD`].
+    /// Temporarily overrides the seat and manual switch in the PC layout.
+    map: bool,
+    /// The seat the keys follow now and the player it is of, and a new
+    /// read seen since (µs), not yet held for [`KeyPad::SEAT_HOLD`].
     seat: Option<Seat>,
-    seat_new: Option<(Seat, u64)>,
+    player: Option<u64>,
+    seat_new: Option<(SeatRead, u64)>,
+    /// With [`trace`]: the last seat read logged (its seat, and whether it
+    /// was of another character).
+    traced_read: Option<Option<(Seat, bool)>>,
     /// Keys and buttons down at the last poll, for presses.
     held: Vec<u8>,
     /// The last switch (µs): a second press soon after it is the same one.
@@ -894,8 +944,11 @@ impl KeyPad {
             steer: None,
             throttle: None,
             vehicle: false,
+            map: false,
             seat: None,
+            player: None,
             seat_new: None,
+            traced_read: None,
             held: Vec::new(),
             flipped_at: None,
             wheel: Wheel::default(),
@@ -904,8 +957,7 @@ impl KeyPad {
         }
     }
 
-    /// Takes `c`: the layout's bindings (each `Both` split into on foot and
-    /// in a vehicle), the look, the steering and the throttle.
+    /// Takes `c`: the layout's bindings, look, steering and throttle.
     fn take(&mut self, c: &Controls, shape: Shape) {
         self.bindings.clear();
         self.aim.clear();
@@ -918,24 +970,12 @@ impl KeyPad {
             if a.press == Press::Flip {
                 self.flip_key = keys.first().copied();
             }
-            let whens: &[When] = match a.mode {
-                Mode::Foot => &[When::Foot],
-                Mode::Vehicle => &[When::Vehicle],
-                Mode::Both => &[When::Foot, When::Vehicle],
-                Mode::Aiming => &[When::Aiming],
-                Mode::Driving => &[When::Driving],
-                Mode::Flying => &[When::Flying],
-            };
-            for &vk in keys {
-                for &when in whens {
-                    self.bindings.push((vk, when, a.press));
-                }
-            }
+            self.bindings.extend(keys.iter().map(|&vk| (vk, a.mode, a.press)));
         }
         if c.layout != self.layout || c.layout == Layout::Pad {
             self.set_vehicle(false);
             // (the PC layout follows the seat again from its next poll)
-            (self.seat, self.seat_new) = (None, None);
+            (self.seat, self.player, self.seat_new) = (None, None, None);
         }
         self.layout = c.layout;
         self.look = c.mouse_look.then(|| Look::new(c.sensitivity, c.invert, shape));
@@ -972,35 +1012,43 @@ impl KeyPad {
         FLYING.store(self.flying(), Ordering::Relaxed);
     }
 
-    /// The PC layout's keys follow where the player sits, `seat` at `now`
-    /// (µs; none: not known now, the keys stay): when it changes and holds
-    /// for [`KeyPad::SEAT_HOLD`], the vehicle keys at a vehicle's controls
-    /// (an aircraft's: the aircraft keys among them) and the on-foot keys
-    /// elsewhere. The switch key changes them by hand until the next change.
-    fn follow(&mut self, seat: Option<Seat>, now: u64) {
-        let Some(seat) = seat.filter(|_| self.layout == Layout::Pc) else {
+    /// The PC layout's keys follow where the player sits, `read` at `now`
+    /// (µs; none: not known now, the keys stay): when the seat or the
+    /// player changes and holds for [`KeyPad::SEAT_HOLD`], the vehicle keys
+    /// at a vehicle's controls (an aircraft's: the aircraft keys among
+    /// them) and the on-foot keys elsewhere. The switch key changes them by
+    /// hand until the next change; a switch to another character is one
+    /// even in the same seat (the keys set by hand were for the character
+    /// before).
+    fn follow(&mut self, read: Option<SeatRead>, now: u64) {
+        self.trace_read(read);
+        let Some((seat, player)) = read.filter(|_| self.layout == Layout::Pc) else {
             self.seat_new = None;
             return;
         };
-        if Some(seat) == self.seat {
+        if (Some(seat), Some(player)) == (self.seat, self.player) {
             self.seat_new = None;
             return;
         }
         match self.seat_new {
-            Some((new, since)) if new == seat => {
+            Some((new, since)) if new == (seat, player) => {
                 if now < since + Self::SEAT_HOLD {
                     return;
                 }
             }
             _ => {
-                self.seat_new = Some((seat, now));
+                self.seat_new = Some(((seat, player), now));
                 return;
             }
         }
         let was = (self.vehicle, self.flying());
-        (self.seat, self.seat_new) = (Some(seat), None);
+        let another = self.player.is_some_and(|p| p != player);
+        (self.seat, self.player, self.seat_new) = (Some(seat), Some(player), None);
         // (the seat is the new one: `set_vehicle` says which keys)
         self.set_vehicle(seat.at_the_controls());
+        if another {
+            tracing::debug!(?seat, "keyboard: another character: the keys follow its seat");
+        }
         if (self.vehicle, self.flying()) != was {
             let keys = match (self.vehicle, self.flying()) {
                 (true, true) => "aircraft",
@@ -1015,6 +1063,19 @@ impl KeyPad {
         }
     }
 
+    /// The pause map can open by keyboard or pad, and the title can close
+    /// it itself. Keep the actual seat and any manual override intact.
+    fn context(&mut self, paused: bool, seat: Option<SeatRead>, now: u64) {
+        let map = self.layout == Layout::Pc && paused;
+        if self.map != map {
+            self.map = map;
+            // Queued zoom notches must not reach the on-foot bindings.
+            self.wheel = Wheel::default();
+            tracing::info!(active = map, "keyboard: map keys");
+        }
+        self.follow(if map { None } else { seat }, now);
+    }
+
     /// The pad of the keys held and the mouse at `now` (µs), by the
     /// controls in force.
     pub(super) fn pad(&mut self, keys: &[u8], mouse: &Mouse, now: u64) -> PadState {
@@ -1024,7 +1085,7 @@ impl KeyPad {
             let c = controls();
             self.take(&c, *SHAPE);
         }
-        self.follow(seat_now(now), now);
+        self.context(PAUSE_MENU.load(Ordering::Relaxed), seat_now(now), now);
         let pad = self.step(keys, mouse, now, larp_gpu::frame::current());
         if self.notice_until.is_some_and(|until| now >= until) {
             self.notice_until = None;
@@ -1033,18 +1094,45 @@ impl KeyPad {
         pad
     }
 
+    /// With [`trace`]: a line at each change of the seat read (none: out of
+    /// play, or no read on this build): the seat, whether it is of another
+    /// character than the keys follow, and the keys in use. No input and
+    /// no address is logged.
+    fn trace_read(&mut self, read: Option<SeatRead>) {
+        if !trace() {
+            return;
+        }
+        let another = read.is_some_and(|(_, p)| self.player.is_some_and(|q| q != p));
+        let seen = read.map(|(seat, _)| (seat, another));
+        if self.traced_read == Some(seen) {
+            return;
+        }
+        self.traced_read = Some(seen);
+        let keys = match (self.vehicle, self.flying()) {
+            (true, true) => "aircraft",
+            (true, false) => "vehicle",
+            (false, _) => "on-foot",
+        };
+        tracing::info!(
+            seat = ?seen.map(|(seat, _)| seat),
+            another_character = another,
+            followed = ?self.seat,
+            in_use = keys,
+            layout = self.layout.name(),
+            "keys trace: the seat read changed"
+        );
+    }
+
     /// [`KeyPad::pad`] after the controls are taken: `frames`, the
     /// title's frames begun.
     fn step(&mut self, keys: &[u8], mouse: &Mouse, now: u64, frames: u64) -> PadState {
         let mut down: Vec<u8> = keys.to_vec();
         down.extend(mouse.held());
         down.extend(self.wheel.step(mouse.wheel, now));
-        let flip = self.bindings.iter().any(|&(key, when, press)| {
-            press == Press::Flip
-                && when == if self.vehicle { When::Vehicle } else { When::Foot }
-                && down.contains(&key)
-                && !self.held.contains(&key)
-        });
+        let flip = !self.map
+            && self.bindings.iter().any(|&(key, _, press)| {
+                press == Press::Flip && down.contains(&key) && !self.held.contains(&key)
+            });
         if flip && self.flipped_at.is_none_or(|at| now >= at + Self::DOUBLE_TAP) {
             self.set_vehicle(!self.vehicle);
             self.flipped_at = Some(now);
@@ -1056,17 +1144,21 @@ impl KeyPad {
             tracing::info!(vehicle = self.vehicle, "keyboard: switched to the {keys} keys");
             self.notice(now);
         }
-        let aiming = !self.vehicle && self.aim.iter().any(|k| down.contains(k));
-        let flying = self.flying();
+        let vehicle = !self.map && self.vehicle;
+        let foot = !self.map && !self.vehicle;
+        let aiming = foot && self.aim.iter().any(|k| down.contains(k));
+        let flying = vehicle && self.flying();
         let mut pad = PadState::default();
         let (mut left, mut right) = ((0i32, 0i32), (0i32, 0i32));
         for &(key, when, press) in &self.bindings {
             let applies = match when {
-                When::Foot => !self.vehicle,
-                When::Vehicle => self.vehicle,
-                When::Aiming => aiming,
-                When::Driving => self.vehicle && !flying,
-                When::Flying => flying,
+                Mode::Both => true,
+                Mode::Foot => foot,
+                Mode::Vehicle => vehicle,
+                Mode::Aiming => aiming,
+                Mode::Driving => vehicle && !flying,
+                Mode::Flying => flying,
+                Mode::Map => self.map,
             };
             if !applies || !down.contains(&key) {
                 continue;
@@ -1087,7 +1179,7 @@ impl KeyPad {
             None => (0.0, 0.0),
         };
         pad.left_x = match &mut self.steer {
-            Some(steer) if self.vehicle => steer.step(unit(left.0), now),
+            Some(steer) if vehicle => steer.step(unit(left.0), now),
             Some(steer) => {
                 steer.rest(now);
                 unit(left.0)
@@ -1096,7 +1188,7 @@ impl KeyPad {
         };
         pad.left_y = unit(left.1);
         match &mut self.throttle {
-            Some(throttle) if self.vehicle => pad.right_trigger = throttle.step(pad.right_trigger, now),
+            Some(throttle) if vehicle => pad.right_trigger = throttle.step(pad.right_trigger, now),
             Some(throttle) => throttle.rest(now),
             None => {}
         }
@@ -1148,6 +1240,15 @@ mod tests {
 
     fn clicks(p: &mut KeyPad, buttons: u8, now: u64) -> PadState {
         p.step(&[], &Mouse { buttons, ..Mouse::default() }, now, 0)
+    }
+
+    /// Two characters the local player can control (their addresses).
+    const ONE: u64 = 0x7FF6_1000_0000;
+    const TWO: u64 = 0x7FF6_2000_0000;
+
+    /// A seat read of the first character.
+    fn sits(seat: Seat) -> Option<SeatRead> {
+        Some((seat, ONE))
     }
 
     /// The quoted strings of the C# array `name` in `text`.
@@ -1291,11 +1392,11 @@ mod tests {
     fn the_keys_follow_the_seat_and_caps_lock_overrides_until_it_changes() {
         let mut p = pc();
         // A seat is followed once it has held for a while.
-        p.follow(Some(Seat::Driver), 0);
+        p.follow(sits(Seat::Driver), 0);
         assert!(!p.vehicle);
-        p.follow(Some(Seat::Driver), 100_000);
+        p.follow(sits(Seat::Driver), 100_000);
         assert!(!p.vehicle);
-        p.follow(Some(Seat::Driver), 200_000);
+        p.follow(sits(Seat::Driver), 200_000);
         assert!(p.vehicle);
         let s = press(&mut p, b"W", 210_000);
         assert_eq!((s.right_trigger, s.left_y), (1.0, 0.0));
@@ -1303,37 +1404,121 @@ mod tests {
         press(&mut p, &[], 220_000);
         press(&mut p, &[CAPS], 230_000);
         assert!(!p.vehicle);
-        p.follow(Some(Seat::Driver), 500_000);
+        p.follow(sits(Seat::Driver), 500_000);
         assert!(!p.vehicle);
         // Not known (a pause): the keys stay, and a flicker is no change.
         p.follow(None, 600_000);
-        p.follow(Some(Seat::OnFoot), 610_000);
-        p.follow(Some(Seat::Driver), 650_000);
-        p.follow(Some(Seat::Driver), 900_000);
+        p.follow(sits(Seat::OnFoot), 610_000);
+        p.follow(sits(Seat::Driver), 650_000);
+        p.follow(sits(Seat::Driver), 900_000);
         assert!(!p.vehicle);
         // Out, as a passenger: the on-foot keys (they ended the override).
-        p.follow(Some(Seat::Passenger), 1_000_000);
-        p.follow(Some(Seat::Passenger), 1_200_000);
+        p.follow(sits(Seat::Passenger), 1_000_000);
+        p.follow(sits(Seat::Passenger), 1_200_000);
         assert_eq!(p.seat, Some(Seat::Passenger));
         assert!(!p.vehicle);
         let s = press(&mut p, b"W", 1_210_000);
         assert_eq!((s.right_trigger, s.left_y), (0.0, 1.0));
         // A pilot flies on the aircraft keys (below).
-        p.follow(Some(Seat::Pilot), 1_300_000);
-        p.follow(Some(Seat::Pilot), 1_500_000);
+        p.follow(sits(Seat::Pilot), 1_300_000);
+        p.follow(sits(Seat::Pilot), 1_500_000);
         assert!(p.vehicle && p.flying());
         // The pad layout has no on-foot or vehicle keys.
         let mut pad = pad_with(Controls { layout: Layout::Pad, mouse_look: false, ..Controls::default() });
-        pad.follow(Some(Seat::Driver), 0);
-        pad.follow(Some(Seat::Driver), 300_000);
+        pad.follow(sits(Seat::Driver), 0);
+        pad.follow(sits(Seat::Driver), 300_000);
         assert!(!pad.vehicle);
+    }
+
+    /// A switch to another character ends a switch by hand even when the
+    /// new character sits as the one before did: the keys set by hand were
+    /// for that one (before, the vehicle keys set on foot stayed after a
+    /// switch to a character on foot, W and S the triggers).
+    #[test]
+    fn a_switch_of_characters_ends_a_switch_by_hand_in_the_same_seat() {
+        let mut p = pc();
+        p.follow(sits(Seat::OnFoot), 0);
+        p.follow(sits(Seat::OnFoot), 200_000);
+        assert!(!p.vehicle);
+        // The vehicle keys by hand, on foot.
+        press(&mut p, &[CAPS], 210_000);
+        assert!(p.vehicle);
+        press(&mut p, &[], 220_000);
+        // The same character on foot: the keys set by hand stay.
+        p.follow(sits(Seat::OnFoot), 300_000);
+        p.follow(sits(Seat::OnFoot), 600_000);
+        assert!(p.vehicle);
+        // The switch: out of play a while (no read), then another
+        // character, on foot too.
+        p.follow(None, 700_000);
+        p.follow(None, 2_000_000);
+        assert!(p.vehicle);
+        p.follow(Some((Seat::OnFoot, TWO)), 2_100_000);
+        // (held for a while first, as a seat is)
+        assert!(p.vehicle);
+        p.follow(Some((Seat::OnFoot, TWO)), 2_300_000);
+        assert!(!p.vehicle);
+        assert_eq!((p.seat, p.player), (Some(Seat::OnFoot), Some(TWO)));
+        // W walks and the left button shoots again.
+        let s = press(&mut p, b"W", 2_310_000);
+        assert_eq!((s.left_y, s.right_trigger), (1.0, 0.0));
+        assert_eq!(clicks(&mut p, 0b01, 2_320_000).right_trigger, 1.0);
+        // A read of the other character for a frame or two is no switch.
+        p.follow(Some((Seat::OnFoot, ONE)), 2_400_000);
+        p.follow(Some((Seat::OnFoot, TWO)), 2_450_000);
+        p.follow(Some((Seat::OnFoot, TWO)), 2_800_000);
+        assert_eq!(p.player, Some(TWO));
+        // At the wheel, the on-foot keys by hand, then a switch to a
+        // character at a wheel: the vehicle keys again.
+        p.follow(Some((Seat::Driver, TWO)), 3_000_000);
+        p.follow(Some((Seat::Driver, TWO)), 3_200_000);
+        assert!(p.vehicle);
+        press(&mut p, &[], 3_210_000);
+        press(&mut p, &[CAPS], 3_220_000);
+        assert!(!p.vehicle);
+        p.follow(Some((Seat::Driver, ONE)), 3_300_000);
+        p.follow(Some((Seat::Driver, ONE)), 3_500_000);
+        assert!(p.vehicle && !p.flying());
+        // The switch key still switches by hand afterwards.
+        press(&mut p, &[], 3_510_000);
+        press(&mut p, &[CAPS], 4_100_000);
+        assert!(!p.vehicle);
+        // A change of layout forgets the character too.
+        p.take(&Controls { layout: Layout::Pad, ..Controls::default() }, Shape::DEFAULT);
+        assert_eq!((p.seat, p.player), (None, None));
+    }
+
+    /// The read is one word: its seat and its player come back as stored,
+    /// and none when it is stale or the seat is not read on this build.
+    #[test]
+    fn the_seat_read_keeps_its_seat_and_its_player_together() {
+        // (the only test that touches the statics; no other test asks
+        // `seat_now`, as only `KeyPad::pad` does)
+        seat_placed();
+        for seat in Seat::ALL {
+            for player in [0, 1, ONE, TWO, PLAYER_BITS] {
+                seat_seen(seat, player);
+                let at = SEAT_AT.load(Ordering::Relaxed);
+                assert_eq!(seat_now(at), Some((seat, player)));
+            }
+        }
+        // A player's bits above the kept ones never change the seat.
+        seat_seen(Seat::OnFoot, u64::MAX);
+        let at = SEAT_AT.load(Ordering::Relaxed);
+        assert_eq!(seat_now(at), Some((Seat::OnFoot, PLAYER_BITS)));
+        seat_seen(Seat::Passenger, TWO);
+        let at = SEAT_AT.load(Ordering::Relaxed);
+        assert_eq!(seat_now(at), Some((Seat::Passenger, TWO)));
+        assert_eq!(seat_now(at + SEAT_FRESH), None);
+        SEAT_READ.store(false, Ordering::Relaxed);
+        assert_eq!(seat_now(at), None);
     }
 
     #[test]
     fn at_an_aircrafts_controls_w_a_s_d_are_the_stick_and_shift_and_ctrl_the_triggers() {
         let mut p = pc();
-        p.follow(Some(Seat::Pilot), 0);
-        p.follow(Some(Seat::Pilot), 200_000);
+        p.follow(sits(Seat::Pilot), 0);
+        p.follow(sits(Seat::Pilot), 200_000);
         assert!(p.vehicle && p.flying());
         // The nose and the roll on W A S D, as the title's prompts picture
         // the left stick; S pulls the nose up and does not brake.
@@ -1358,17 +1543,17 @@ mod tests {
         press(&mut p, &[CAPS], 1_000_000);
         assert!(p.flying());
         // Out and into a car: W and S are the triggers, Shift and Ctrl lean.
-        p.follow(Some(Seat::OnFoot), 1_100_000);
-        p.follow(Some(Seat::OnFoot), 1_300_000);
+        p.follow(sits(Seat::OnFoot), 1_100_000);
+        p.follow(sits(Seat::OnFoot), 1_300_000);
         assert!(!p.vehicle && !p.flying());
-        p.follow(Some(Seat::Driver), 1_400_000);
-        p.follow(Some(Seat::Driver), 1_600_000);
+        p.follow(sits(Seat::Driver), 1_400_000);
+        p.follow(sits(Seat::Driver), 1_600_000);
         assert!(p.vehicle && !p.flying());
         let s = press(&mut p, &[b'W', CTRL], 1_610_000);
         assert_eq!((s.right_trigger, s.left_y), (1.0, -1.0));
         // Straight from a car's wheel to an aircraft's controls.
-        p.follow(Some(Seat::Pilot), 1_700_000);
-        p.follow(Some(Seat::Pilot), 1_900_000);
+        p.follow(sits(Seat::Pilot), 1_700_000);
+        p.follow(sits(Seat::Pilot), 1_900_000);
         assert!(p.flying());
         assert_eq!(press(&mut p, b"W", 1_910_000).right_trigger, 0.0);
     }
@@ -1376,7 +1561,7 @@ mod tests {
     #[test]
     fn the_modes_that_meet() {
         use Mode::*;
-        let all = [Foot, Vehicle, Both, Aiming, Driving, Flying];
+        let all = [Foot, Vehicle, Both, Aiming, Driving, Flying, Map];
         for a in all {
             for b in all {
                 assert_eq!(a.meets(b), b.meets(a), "{a:?} {b:?}");
@@ -1385,6 +1570,7 @@ mod tests {
         }
         assert!(Foot.meets(Aiming) && !Foot.meets(Vehicle) && !Foot.meets(Driving) && !Aiming.meets(Flying));
         assert!(Vehicle.meets(Driving) && Vehicle.meets(Flying) && !Driving.meets(Flying));
+        assert!(all.into_iter().all(|mode| Map.meets(mode) == matches!(mode, Map | Both)));
         // No default key presses two actions at once.
         for (i, a) in ACTIONS.iter().enumerate() {
             for b in &ACTIONS[i + 1..] {
@@ -1393,6 +1579,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_pause_map_uses_wasd_in_every_seat_and_restores_the_same_controls() {
+        for seat in Seat::ALL {
+            let mut p = pc();
+            p.context(false, Some((seat, 1)), 0);
+            p.context(false, Some((seat, 1)), 200_000);
+            let before = press(&mut p, &[b'W', SHIFT], 210_000);
+            p.context(true, None, 220_000);
+            let up = press(&mut p, b"WD", 230_000);
+            assert_eq!(up, PadState { left_x: 1.0, left_y: 1.0, ..PadState::default() });
+            let down = press(&mut p, b"AS", 240_000);
+            assert_eq!(down, PadState { left_x: -1.0, left_y: -1.0, ..PadState::default() });
+            let recenter = press(&mut p, &[SHIFT, CTRL, b'Q'], 250_000);
+            assert_eq!(recenter, PadState { buttons: LEFT_STICK | RIGHT_SHOULDER, ..PadState::default() });
+            assert_eq!(press(&mut p, &[b'M', ENTER, BACKSPACE, ESC], 260_000).buttons, VIEW | A | B | MENU);
+            p.context(false, None, 270_000);
+            assert_eq!(press(&mut p, &[b'W', SHIFT], 280_000), before);
+            assert_eq!(p.seat, Some(seat));
+        }
+    }
+
+    #[test]
+    fn the_map_bypasses_steering_and_throttle_and_keeps_a_manual_switch() {
+        let mut p = pad_with(Controls { steer_ms: 200, throttle_ms: 400, ..Controls::default() });
+        press(&mut p, &[CAPS], 0);
+        let driving = press(&mut p, b"WD", 400_000);
+        assert_eq!((driving.left_x, driving.right_trigger), (1.0, 1.0));
+        p.context(true, None, 410_000);
+        let pan = press(&mut p, b"WA", 410_000);
+        assert_eq!((pan.left_x, pan.left_y, pan.right_trigger), (-1.0, 1.0, 0.0));
+        assert_eq!(clicks(&mut p, 1, 420_000).right_trigger, 1.0);
+        let zoom = p.step(&[], &Mouse { wheel: -240, ..Mouse::default() }, 430_000, 0);
+        assert_eq!(zoom.left_trigger, 1.0);
+        press(&mut p, &[CAPS], 700_000);
+        p.context(false, None, 710_000);
+        assert_eq!(press(&mut p, &[CAPS], 710_000), PadState::default());
+        assert!(p.vehicle);
+        let driving = press(&mut p, b"WD", 810_000);
+        assert_eq!((driving.left_x, driving.left_y, driving.right_trigger), (0.5, 0.0, 0.25));
+    }
+
+    #[test]
+    fn map_zoom_does_not_carry_over_to_another_binding() {
+        let mut p = pc();
+        p.context(true, None, 0);
+        let zoom_in = p.step(&[], &Mouse { wheel: 240, ..Mouse::default() }, 10_000, 0);
+        assert_eq!(zoom_in, PadState { right_trigger: 1.0, ..PadState::default() });
+        // Both the held notch and the queued one expire when the map closes.
+        p.context(false, None, 20_000);
+        for now in [20_000, 120_000, 180_000] {
+            assert_eq!(clicks(&mut p, 0b10, now), PadState { left_trigger: 1.0, ..PadState::default() });
+        }
+    }
+
+    #[test]
+    fn map_rebindings_are_independent_and_pad_keys_stay_literal() {
+        let mut c = Controls::default();
+        let up = action_of_key("key_map_up").unwrap();
+        assert!(c.also(up, b'W').is_empty());
+        assert_eq!(c.also(up, ENTER), [action_of_key("key_accept").unwrap()]);
+        c.binds[up] = Some(vec![b'T']);
+        c.binds[action_of_key("key_map_down").unwrap()] = Some(vec![]);
+        let mut p = pad_with(c);
+        p.context(true, None, 0);
+        assert_eq!(press(&mut p, b"W", 10_000), PadState::default());
+        assert_eq!(press(&mut p, b"S", 20_000), PadState::default());
+        assert_eq!(press(&mut p, b"T", 30_000).left_y, 1.0);
+        p.context(false, None, 40_000);
+        assert_eq!(press(&mut p, b"T", 50_000).left_y, 0.0);
+        assert_eq!(press(&mut p, b"W", 60_000).left_y, 1.0);
+        let mut pad = pad_with(Controls { layout: Layout::Pad, ..Controls::default() });
+        pad.context(true, None, 0);
+        assert!(!pad.map);
+        assert_eq!(press(&mut pad, b"WZ", 10_000), PadState { left_y: 1.0, left_trigger: 1.0, ..PadState::default() });
     }
 
     #[test]

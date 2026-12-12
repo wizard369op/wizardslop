@@ -25,13 +25,15 @@ namespace LarpSlop
     static class Places
     {
         public static readonly string LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        public static readonly string Home = Path.Combine(LocalAppData, "larpslop");
+        static Places() { } // initialized only after --selftest has selected its temporary profile
+        public static readonly string Home = Program.TestHome ?? (Program.PrivateTest ?
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TestProfile") : Path.Combine(LocalAppData, "larpslop"));
         public static readonly string SettingsFile = Path.Combine(Home, "settings.json");
         public static readonly string Logs = Path.Combine(Home, "logs");
         public static readonly string WebViewData = Path.Combine(Home, "webview");                // the page's browser data
         public static readonly string Data = Path.Combine(Home, "data");                          // LARP_DATA_DIR
         // larp's own default for LARP_CACHE_DIR (crates\larp-core\src\config.rs, default_dir)
-        public static readonly string DefaultCache = Path.Combine(LocalAppData, @"larp\cache");
+        public static readonly string DefaultCache = Program.PrivateTest || Program.TestHome != null ? Path.Combine(Home, "cache") : Path.Combine(LocalAppData, @"larp\cache");
         // the game's title id: larp keeps its saves in <data>\<title id>\saves and its crash log in <data>\<title id>
         public const string TitleId = "7952987A";
         public static readonly string Saves = Path.Combine(Data, TitleId + @"\saves");
@@ -146,27 +148,67 @@ namespace LarpSlop
     class Store
     {
         Dictionary<string, object> values = new Dictionary<string, object>();
+        Dictionary<string, object> committed = new Dictionary<string, object>();
+        public string LastError { get; private set; }
+        bool unreadable;
 
         public static Store Load()
         {
             Store s = new Store();
-            try { if (File.Exists(Places.SettingsFile)) s.values = Json.Read(File.ReadAllText(Places.SettingsFile, Encoding.UTF8)); }
-            catch (IOException) { }
+            try
+            {
+                if (File.Exists(Places.SettingsFile))
+                {
+                    string json = File.ReadAllText(Places.SettingsFile, Encoding.UTF8);
+                    s.values = Json.Read(json);
+                    if (s.values.Count == 0 && !Regex.IsMatch(json, @"^\s*\{\s*\}\s*$"))
+                        throw new IOException("The settings file could not be read.");
+                }
+            }
+            catch (Exception e)
+            {
+                s.unreadable = true;
+                s.LastError = "Can’t read settings.json. Check the file and restart the launcher.";
+                LauncherLog.Write("settings read: " + e.Message);
+            }
+            s.committed = new Dictionary<string, object>(s.values);
             return s;
         }
 
-        public void Save()
+        public Store Copy()
         {
+            Store s = new Store();
+            s.values = new Dictionary<string, object>(values);
+            s.committed = new Dictionary<string, object>(committed);
+            s.unreadable = unreadable;
+            s.LastError = LastError;
+            return s;
+        }
+
+        // Only a successful replacement commits a setting. A later window resize must
+        // never silently reapply a choice the player was told had failed.
+        public bool Save()
+        {
+            string tmp = Places.SettingsFile + ".tmp";
             try
             {
+                if (unreadable) { values = new Dictionary<string, object>(committed); return false; }
                 Directory.CreateDirectory(Places.Home);
-                string tmp = Places.SettingsFile + ".tmp";
                 File.WriteAllText(tmp, Json.Write(values), new UTF8Encoding(false));
                 if (File.Exists(Places.SettingsFile)) File.Replace(tmp, Places.SettingsFile, null);
                 else File.Move(tmp, Places.SettingsFile);
+                LastError = null;
+                committed = new Dictionary<string, object>(values);
+                return true;
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (Exception e)
+            {
+                values = new Dictionary<string, object>(committed);
+                LastError = "Couldn’t save the change. Check free space and write access to settings.json.";
+                LauncherLog.Write("settings write: " + e.Message);
+                try { File.Delete(tmp); } catch (Exception) { }
+                return false;
+            }
         }
 
         public object Raw(string key) { object v; return values.TryGetValue(key, out v) ? v : null; }
@@ -348,6 +390,19 @@ namespace LarpSlop
         // settings.rs, the resolution setting); the launcher sets it only for one of these.
         public static readonly string[] Resolutions = { "2560x1440", "1920x1080", "1664x936", "1280x720" };
 
+        // Settings, Display, Native ultrawide (opt-in, Series X only; store key "native_ultrawide"): the ultrawide sizes
+        // larp takes for LARP_RESOLUTION with LARP_NATIVE_ULTRAWIDE=1 (crates\larp-gpu\src\ultrawide.rs, SIZES). The game
+        // then draws at the screen's own shape, its interface kept 16:9 in the middle; larp fills the screen with it only
+        // once DLSS, FSR or XeSS shows the picture is native, else it keeps its shape between bars. larp refuses it for
+        // any other build than the retail one (the run keeps the game's own size). Off, or as a Series S: no switch, and a
+        // stored ultrawide size is the game's own.
+        public const string NativeUltrawide = "LARP_NATIVE_ULTRAWIDE";
+        public static readonly string[] UltrawideResolutions = { "3440x1440", "5120x1440", "3840x1200" };
+        public static bool NativeUltrawideOn(Store store)
+        {
+            return Catalog.Find(NativeUltrawide) != null && store.Flag("native_ultrawide", false) && ConsoleOf(store) == SeriesX;
+        }
+
         // The console the title runs as (larp.exe run --console, apps\larp\src\main.rs): the Series X unless the player
         // picked the Series S (the store's "console"). The title gives a Series S its lighter settings (a 1920x1080
         // output, its own FidelityFX upscaler), and larp gives it 7.6 GB of title memory in place of 13.5
@@ -366,7 +421,7 @@ namespace LarpSlop
         // folders (Kept; its other LARP_ switches are left out of the run). `larpDir`, `gameDir`: null when not known.
         public const string FsrLoader = "amd_fidelityfx_loader_dx12.dll", DlssModel = "nvngx_dlss.dll";
         public static string SeriesSBlocked(string extra, Func<string, string> environment, Func<string, bool> exists,
-                                            string larpDir, string gameDir, bool rtx)
+                                            string larpDir, string gameDir, bool rtx, string saved = "default")
         {
             bool fsr, dlss;
             string fsrAt;
@@ -374,6 +429,10 @@ namespace LarpSlop
             string asked;
             if (!sw.TryGetValue("LARP_UPSCALER", out asked)) asked = "";
             asked = asked.Trim().ToLowerInvariant();
+            if (asked == "0") asked = "off";
+            if (asked == "1") asked = "dlss";
+            if (asked == "2") asked = "fsr";
+            if (asked == "3") asked = "xess";
             string noFsr = fsrAt != null ? "no " + FsrLoader + " in the folder LARP_FSR_PATH names (" + fsrAt + ")"
                          : "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
             string noDlss = rtx ? "no DLSS model (" + DlssModel + ") was found" : "DLSS needs an NVIDIA RTX card";
@@ -382,6 +441,11 @@ namespace LarpSlop
             if (asked == "fsr") return fsr ? null : "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and " + noFsr;
             if (asked == "xess") return Xess(extra, environment, exists, larpDir) ? null
                 : "the Extra switches ask for XeSS (LARP_UPSCALER=xess), and the xess folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
+            // An absent or invalid override leaves the saved picture setting in charge.
+            if (saved == "off") return "Upscaler is Off in Display";
+            if (saved == "dlss") return dlss ? null : noDlss;
+            if (saved == "fsr") return fsr ? null : noFsr;
+            if (saved == "xess") return Xess(extra, environment, exists, larpDir) ? null : "the selected XeSS runtime is missing";
             return fsr || dlss ? null : noFsr;
         }
 
@@ -402,11 +466,10 @@ namespace LarpSlop
 
         // Settings, Display, FSR version: which of the FSR upscalers AMD's runtime offers larp asks for (crates\larp-gpu\
         // src\fsr.rs, pinned_version: a version's name, or its first numbers, as "3.1" for 3.1.6). With none picked the
-        // runtime takes its newest: FSR 4 where the card's driver has it (RX 9000, and RX 7000 on drivers since the end
-        // of 2026), else FSR 3.1. Only for FSR's upscaling (not its frame generation); a version the runtime does not
-        // offer leaves the pick to the runtime. Store key "fsr_version".
+        // runtime takes its newest. "4" requests the first 4.x provider AMD offers on this device, including RDNA 3.
+        // No matching provider leaves the pick to the runtime. This affects upscaling only. Store key "fsr_version".
         public const string FsrVersion = "LARP_FSR_VERSION";
-        public static readonly string[] FsrVersions = { "auto", "3.1" };
+        public static readonly string[] FsrVersions = { "auto", "4", "3.1" };
         public static string FsrVersionOf(Store store)
         {
             string v = store.Text("fsr_version", "auto");
@@ -446,6 +509,31 @@ namespace LarpSlop
             dlss = rtx && (holds(DlssModel, new string[] { larpDir }) || (dlssAt != null ? exists(Path.Combine(dlssAt, DlssModel))
                  : holds(DlssModel, new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })));
             return sw;
+        }
+
+        // Whether DLSS frame generation's model is here, on an RTX card (crates\larp-gpu\src\dlssfg.rs, available_dlss):
+        // NGX looks for it in larp.exe's folder, then in the model folder crates\larp-gpu\src\dlss.rs gives it (the one
+        // LARP_DLSS_PATH names, else the first of dlss\ beside larp.exe and the game's folder that holds the DLSS model).
+        // Without it larp's default generator is FSR's, which makes one picture between frames (2x). Whether the card's
+        // driver offers DLSS frame generation, and how many pictures (up to 4x), only NGX says in the run; a count above
+        // its most runs at its most. The Extra switches' LARP_DLSS_PATH counts, then the environment's.
+        public const string DlssFrameGenModel = "nvngx_dlssg.dll";
+        public static bool DlssFrameGeneration(string extra, Func<string, string> environment, Func<string, bool> exists,
+                                               string larpDir, string gameDir, bool rtx)
+        {
+            if (!rtx) return false;
+            if (larpDir != null && exists(Path.Combine(larpDir, DlssFrameGenModel))) return true;
+            string at = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_DLSS_PATH") at = p.Value;
+            if (at == null) at = environment("LARP_DLSS_PATH");
+            at = (at ?? "").Trim().TrimEnd('\\', '/');
+            if (at.Length == 0)
+            {
+                at = null;
+                foreach (string f in new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })
+                    if (f != null && exists(Path.Combine(f, DlssModel))) { at = f; break; }
+            }
+            return at != null && exists(Path.Combine(at, DlssFrameGenModel));
         }
 
         // An NVIDIA RTX card (DLSS runs on RTX cards only): the PC check's first card, by its vendor and name.
@@ -570,9 +658,9 @@ namespace LarpSlop
         public const string PipelineSkipMs = "1500";
         public static bool KeepPlayingWhileCompiling(Store store) { return store.Flag("skip_while_compiling", true); }
         public const string Compatibility = "LARP_COMPATIBILITY";
-        public static bool CompatibilityMode(Store store) { return store.Flag("compatibility_mode", false); }
+        public static bool CompatibilityMode(Store store) { return Catalog.Find(Compatibility) != null && store.Flag("compatibility_mode", false); }
         public const string XtTuning = "LARP_RX_7900_XT_TUNING";
-        public static bool Rx7900XtTuning(Store store) { return store.Flag("rx_7900_xt_tuning", false); }
+        public static bool Rx7900XtTuning(Store store) { return Catalog.Find(XtTuning) != null && store.Flag("rx_7900_xt_tuning", false); }
 
         public static readonly string[][] Toggles = {
             new string[] { "skip_intro", "LARP_SKIP_INTRO" },
@@ -662,6 +750,11 @@ namespace LarpSlop
             if (store.Flag("perf_panel", false)) e["LARP_PERF_OVERLAY"] = "1";
             string size = store.Text("resolution", "");
             if (Array.IndexOf(Resolutions, size) >= 0) e["LARP_RESOLUTION"] = size;
+            else if (Array.IndexOf(UltrawideResolutions, size) >= 0 && NativeUltrawideOn(store))
+            {
+                e["LARP_RESOLUTION"] = size;
+                e[NativeUltrawide] = "1";
+            }
             foreach (string[] t in Toggles) if (store.Flag(t[0], false)) e[t[1]] = "1";
             // Settings, Display, Borderless full screen (on unless turned off): the game's window starts borderless over
             // its monitor (crates\larp-gpu\src\host.rs); Alt+Enter still switches it
@@ -801,6 +894,31 @@ namespace LarpSlop
             run = ForRun(s, knows, @"D:\caches", null, null);
             check("run, defaults", !run.ContainsKey("LARP_PIPELINE_PROGRESS") && !run.ContainsKey("LARP_PERF_OVERLAY") && !run.ContainsKey("LARP_RESOLUTION") &&
                   Get(run, "LARP_CACHE_DIR") == @"D:\caches" && Get(run, "LARP_FRAME_RATE") == "30", Json.Write(run));
+            check("native ultrawide: none by default", !run.ContainsKey(NativeUltrawide), Json.Write(run));
+
+            // Native ultrawide: an ultrawide size only with the switch on, as a Series X; else the game's own size
+            foreach (string uw in UltrawideResolutions)
+            {
+                s.Set("resolution", uw);
+                run = ForRun(s, knows, null, null, null);
+                check("native ultrawide " + uw + ": off, the game's own", !run.ContainsKey("LARP_RESOLUTION") && !run.ContainsKey(NativeUltrawide), Json.Write(run));
+                s.Set("native_ultrawide", true);
+                run = ForRun(s, knows, null, null, null);
+                check("native ultrawide " + uw + ": only with engine support", Catalog.Find(NativeUltrawide) != null ?
+                    Get(run, "LARP_RESOLUTION") == uw && Get(run, NativeUltrawide) == "1" : !run.ContainsKey("LARP_RESOLUTION"), Json.Write(run));
+                s.Set("console", SeriesS);
+                run = ForRun(s, knows, null, null, null);
+                check("native ultrawide " + uw + ": not as a Series S", !run.ContainsKey("LARP_RESOLUTION") && !run.ContainsKey(NativeUltrawide), Json.Write(run));
+                s.Set("console", null);
+                s.Set("native_ultrawide", null);
+            }
+            s.Set("native_ultrawide", true);
+            s.Set("resolution", "2560x1440");
+            run = ForRun(s, knows, null, null, null);
+            check("native ultrawide: a 16:9 size stays as it was", Get(run, "LARP_RESOLUTION") == "2560x1440" && !run.ContainsKey(NativeUltrawide), Json.Write(run));
+            s.Set("native_ultrawide", null);
+            s.Set("resolution", "3840x2160");
+            run = ForRun(s, knows, @"D:\caches", null, null);
 
             // Settings, Display's switches: not in the run unless on, then NAME=1; the Extra switches' line over it
             check("toggles: off", !run.ContainsKey("LARP_SKIP_INTRO") && !run.ContainsKey("LARP_STRETCH") && !run.ContainsKey("LARP_KEEP_GAME_TAA"), Json.Write(run));
@@ -864,70 +982,83 @@ namespace LarpSlop
             profile.Set("extra", null);
             check("clean installation needs no manual switches", profile.Text("extra", "") == "" && !defaults.ContainsKey(Compatibility) &&
                   !defaults.ContainsKey("LARP_FRAME_SAMPLES") && !defaults.ContainsKey("LARP_UPSCALER") && !defaults.ContainsKey("LARP_FRAME_GENERATION"), null);
-            check("XT tuning requires a choice on new and existing installations", !Rx7900XtTuning(profile) &&
-                  !defaults.ContainsKey(XtTuning) && profile.Raw("rx_7900_xt_tuning") == null && Catalog.Find(XtTuning).Default == "off", null);
-            profile.Set("rx_7900_xt_tuning", true);
-            Dictionary<string, string> xt = ForRun(profile, null, null, null, null);
-            bool unchanged = xt.Count == defaults.Count + 1;
-            foreach (KeyValuePair<string, string> pair in defaults) unchanged &= Get(xt, pair.Key) == pair.Value;
-            check("XT tuning sends one request without changing other options", unchanged && Get(xt, XtTuning) == "1", null);
-            profile.Set("extra", "LARP_RAW_MAX=0\nLARP_RX_7900_XT_TUNING=0");
-            xt = ForRun(profile, null, null, null, null);
-            check("the XT switch controls the request and respects individual overrides", Get(xt, XtTuning) == "1" &&
-                  Get(xt, "LARP_RAW_MAX") == "0" && Note(profile.Text("extra", "")).Contains("RX 7900 XT optimizations"), null);
-            profile.Set("compatibility_mode", true);
-            xt = ForRun(profile, null, null, null, null);
-            check("compatibility pauses the XT request and overrides without losing the choice", Rx7900XtTuning(profile) &&
-                  !xt.ContainsKey(XtTuning) && !xt.ContainsKey("LARP_RAW_MAX") && Get(xt, Compatibility) == "1", null);
-            profile.Set("compatibility_mode", false);
-            check("leaving compatibility restores XT tuning", Get(ForRun(profile, null, null, null, null), XtTuning) == "1", null);
-            profile.Set("rx_7900_xt_tuning", false);
-            profile.Set("extra", "larp_rx_7900_xt_tuning=1");
-            check("Extra cannot silently opt in to XT tuning", !ForRun(profile, null, null, null, null).ContainsKey(XtTuning), null);
-            profile.Set("extra", null);
-            bool native = true;
-            List<string> old = new List<string>();
-            foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)
+            if (Catalog.Find(XtTuning) != null)
             {
-                native &= !defaults.ContainsKey(entry.Name);
-                old.Add(entry.Name + "=1");
+                check("XT tuning requires a choice on new and existing installations", !Rx7900XtTuning(profile) &&
+                      !defaults.ContainsKey(XtTuning) && profile.Raw("rx_7900_xt_tuning") == null && Catalog.Find(XtTuning).Default == "off", null);
+                profile.Set("rx_7900_xt_tuning", true);
+                Dictionary<string, string> xt = ForRun(profile, null, null, null, null);
+                bool unchanged = xt.Count == defaults.Count + 1;
+                foreach (KeyValuePair<string, string> pair in defaults) unchanged &= Get(xt, pair.Key) == pair.Value;
+                check("XT tuning sends one request without changing other options", unchanged && Get(xt, XtTuning) == "1", null);
+                profile.Set("extra", "LARP_RAW_MAX=0\nLARP_RX_7900_XT_TUNING=0");
+                xt = ForRun(profile, null, null, null, null);
+                check("the XT switch controls the request and respects individual overrides", Get(xt, XtTuning) == "1" &&
+                      Get(xt, "LARP_RAW_MAX") == "0" && Note(profile.Text("extra", "")).Contains("RX 7900 XT optimizations"), null);
+                profile.Set("compatibility_mode", true);
+                xt = ForRun(profile, null, null, null, null);
+                check("compatibility pauses the XT request and overrides without losing the choice", Rx7900XtTuning(profile) &&
+                      !xt.ContainsKey(XtTuning) && !xt.ContainsKey("LARP_RAW_MAX") && Get(xt, Compatibility) == "1", null);
+                profile.Set("compatibility_mode", false);
+                check("leaving compatibility restores XT tuning", Get(ForRun(profile, null, null, null, null), XtTuning) == "1", null);
+                profile.Set("rx_7900_xt_tuning", false);
+                profile.Set("extra", "larp_rx_7900_xt_tuning=1");
+                check("Extra cannot silently opt in to XT tuning", !ForRun(profile, null, null, null, null).ContainsKey(XtTuning), null);
+                profile.Set("extra", null);
             }
-            check("automatic options live in the engine", native, null);
-            string saved = "# personal choices\nLARP_UPSCALER=xess\nLARP_FRAME_GENERATION=off\nLARP_FRAME_RATE=50\nLARP_D3D12_DRED=1\n" +
-                           string.Join("\n", old.ToArray());
-            profile.Set("extra", saved);
-            profile.Set("resolution", "2560x1440");
-            profile.Set("keep_game_taa", true);
-            profile.Set("skip_while_compiling", true);
-            Dictionary<string, string> manual = ForRun(profile, null, null, null, null);
-            profile.Set("compatibility_mode", true);
-            List<string> paused = new List<string>(), changes = new List<string>();
-            Dictionary<string, string> fallback = ForRun(profile, null, null, paused, changes);
-            bool restore = true;
-            foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)
-                restore &= Get(manual, entry.Name) == "1" && !fallback.ContainsKey(entry.Name);
-            check("compatibility ignores stale tuning settings", restore && paused.Count == old.Count && changes.Count == 0 &&
-                  Get(fallback, Compatibility) == "1" && !manual.ContainsKey(Compatibility), string.Join(", ", paused.ToArray()));
-            bool same = true;
-            foreach (KeyValuePair<string, string> pair in manual)
-                if (!Catalog.Tuned(pair.Key)) same &= Get(fallback, pair.Key) == pair.Value;
-            check("compatibility preserves graphics, diagnostics and player preferences", same && Get(fallback, "LARP_UPSCALER") == "xess" &&
-                  Get(fallback, "LARP_FRAME_RATE") == "50" && Get(fallback, "LARP_RESOLUTION") == "2560x1440" && Get(fallback, PipelineSkip) == PipelineSkipMs, null);
-            check("compatibility warns about paused values", Note("LARP_RAW_MAX=1", null, true).Contains("Compatibility mode") &&
-                  !Note("LARP_RAW_MAX=1", null, true).Contains(CacheKeyNote), null);
-            profile.Set("compatibility_mode", false);
-            Dictionary<string, string> again = ForRun(profile, null, null, null, null);
-            check("compatibility is reversible", !again.ContainsKey(Compatibility) && Get(again, "LARP_RAW_MAX") == "1" && profile.Text("extra", "") == saved, null);
-            profile.Set("extra", "larp_compatibility=1");
-            check("use the compatibility toggle", !ForRun(profile, null, null, null, null).ContainsKey(Compatibility), null);
-            profile.Set("compatibility_mode", true);
-            profile.Set("extra", "LARP_COMPATIBILITY=0");
-            check("Extra cannot silently clear compatibility", Get(ForRun(profile, null, null, null, null), Compatibility) == "1", null);
-            profile.Set("extra", "LARP_SPLIT_READINESS=1");
-            check("compatibility keeps the stable texture path", !ForRun(profile, null, null, null, null).ContainsKey("LARP_SPLIT_READINESS") &&
-                  Note("LARP_SPLIT_READINESS=1", null, true).Contains("Compatibility mode"), null);
-            profile.Set("compatibility_mode", false);
-            check("the manual texture experiment is preserved", Get(ForRun(profile, null, null, null, null), "LARP_SPLIT_READINESS") == "1", null);
+            else
+            {
+                Store legacy = new Store();
+                legacy.Set("rx_7900_xt_tuning", true);
+                check("older engines ignore a saved XT choice", !Rx7900XtTuning(legacy) &&
+                      !ForRun(legacy, null, null, null, null).ContainsKey(XtTuning), null);
+            }
+            if (Catalog.Find(Compatibility) != null)
+            {
+                bool native = true;
+                List<string> old = new List<string>();
+                foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)
+                {
+                    native &= !defaults.ContainsKey(entry.Name);
+                    old.Add(entry.Name + "=1");
+                }
+                check("automatic options live in the engine", native, null);
+                string saved = "# personal choices\nLARP_UPSCALER=xess\nLARP_FRAME_GENERATION=off\nLARP_FRAME_RATE=50\nLARP_D3D12_DRED=1\n" +
+                               string.Join("\n", old.ToArray());
+                profile.Set("extra", saved);
+                profile.Set("resolution", "2560x1440");
+                profile.Set("keep_game_taa", true);
+                profile.Set("skip_while_compiling", true);
+                Dictionary<string, string> manual = ForRun(profile, null, null, null, null);
+                profile.Set("compatibility_mode", true);
+                List<string> paused = new List<string>(), changes = new List<string>();
+                Dictionary<string, string> fallback = ForRun(profile, null, null, paused, changes);
+                bool restore = true;
+                foreach (Catalog.Entry entry in Catalog.All) if (entry.Tuned)
+                    restore &= Get(manual, entry.Name) == "1" && !fallback.ContainsKey(entry.Name);
+                check("compatibility ignores stale tuning settings", restore && paused.Count == old.Count && changes.Count == 0 &&
+                      Get(fallback, Compatibility) == "1" && !manual.ContainsKey(Compatibility), string.Join(", ", paused.ToArray()));
+                bool same = true;
+                foreach (KeyValuePair<string, string> pair in manual)
+                    if (!Catalog.Tuned(pair.Key)) same &= Get(fallback, pair.Key) == pair.Value;
+                check("compatibility preserves graphics, diagnostics and player preferences", same && Get(fallback, "LARP_UPSCALER") == "xess" &&
+                      Get(fallback, "LARP_FRAME_RATE") == "50" && Get(fallback, "LARP_RESOLUTION") == "2560x1440" && Get(fallback, PipelineSkip) == PipelineSkipMs, null);
+                check("compatibility warns about paused values", Note("LARP_RAW_MAX=1", null, true).Contains("Compatibility mode") &&
+                      !Note("LARP_RAW_MAX=1", null, true).Contains(CacheKeyNote), null);
+                profile.Set("compatibility_mode", false);
+                Dictionary<string, string> again = ForRun(profile, null, null, null, null);
+                check("compatibility is reversible", !again.ContainsKey(Compatibility) && Get(again, "LARP_RAW_MAX") == "1" && profile.Text("extra", "") == saved, null);
+                profile.Set("extra", "larp_compatibility=1");
+                check("use the compatibility toggle", !ForRun(profile, null, null, null, null).ContainsKey(Compatibility), null);
+                profile.Set("compatibility_mode", true);
+                profile.Set("extra", "LARP_COMPATIBILITY=0");
+                check("Extra cannot silently clear compatibility", Get(ForRun(profile, null, null, null, null), Compatibility) == "1", null);
+                profile.Set("extra", "LARP_SPLIT_READINESS=1");
+                check("compatibility keeps the stable texture path", !ForRun(profile, null, null, null, null).ContainsKey("LARP_SPLIT_READINESS") &&
+                      Note("LARP_SPLIT_READINESS=1", null, true).Contains("Compatibility mode"), null);
+                profile.Set("compatibility_mode", false);
+                check("the manual texture experiment is preserved", Get(ForRun(profile, null, null, null, null), "LARP_SPLIT_READINESS") == "1", null);
+            }
 
             // the Extra switches' notes (Catalog)
             note = Note("$env:LARP_HDR = '1'");
@@ -1008,6 +1139,10 @@ namespace LarpSlop
             check("series s: nothing found", b == "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
             files.Add(@"c:\ls\fsr\amd_fidelityfx_loader_dx12.dll");
             check("series s: fsr\\ beside larp.exe", blocked("", false) == null, blocked("", false));
+            check("series s: saved off", SeriesSBlocked("", envOf, has, @"C:\ls", @"D:\game", false, "off") != null, null);
+            check("series s: numeric overrides", blocked("LARP_UPSCALER=0", false) != null &&
+                SeriesSBlocked("LARP_UPSCALER=2", envOf, has, @"C:\ls", @"D:\game", false, "off") == null, null);
+            check("series s: selected unavailable upscaler", SeriesSBlocked("", envOf, has, @"C:\ls", @"D:\game", false, "dlss") != null, null);
             check("series s: upscaler off", blocked("LARP_UPSCALER=off", false) == "the Extra switches turn the upscaler off (LARP_UPSCALER=off)", blocked("LARP_UPSCALER=off", false));
             b = blocked("LARP_UPSCALER=dlss", false);
             check("series s: DLSS asked, no RTX", b == "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and DLSS needs an NVIDIA RTX card", b);
@@ -1049,11 +1184,45 @@ namespace LarpSlop
             files.Add(@"c:\ls\libxess.dll");
             check("xess: beside larp.exe", Xess("", envOf, has, @"C:\ls"), null);
             files.Clear();
-            // FSR version: none by default, 3.1 picked, anything else none; the Extra switches' wins
+            // DLSS frame generation's model: beside larp.exe, or in the DLSS model's folder (LARP_DLSS_PATH, else the first of
+            // dlss\ and the game's folder that holds nvngx_dlss.dll); only on an RTX card. Without it 3x and 4x are not offered.
+            Func<string, bool, bool> dlssFg = delegate (string extra, bool rtx) { return DlssFrameGeneration(extra, envOf, has, @"C:\ls", @"D:\game", rtx); };
+            check("dlss fg: nothing found", !dlssFg("", true), null);
+            files.Add(@"c:\ls\dlss\nvngx_dlss.dll");
+            check("dlss fg: the upscaler's model alone", !dlssFg("", true), null);
+            files.Add(@"c:\ls\dlss\nvngx_dlssg.dll");
+            check("dlss fg: beside the model in dlss\\", dlssFg("", true), null);
+            check("dlss fg: not RTX", !dlssFg("", false), null);
+            files.Clear();
+            files.Add(@"c:\ls\dlss\nvngx_dlssg.dll");
+            check("dlss fg: without the model it is not the model folder", !dlssFg("", true), null);
+            files.Add(@"d:\game\nvngx_dlss.dll");
+            check("dlss fg: the model folder is the game's", !dlssFg("", true), null);
+            files.Add(@"d:\game\nvngx_dlssg.dll");
+            check("dlss fg: in the game's model folder", dlssFg("", true), null);
+            files.Clear();
+            files.Add(@"c:\ls\nvngx_dlssg.dll");
+            check("dlss fg: beside larp.exe", dlssFg("", true) && !DlssFrameGeneration("", envOf, has, null, null, true), null);
+            files.Clear();
+            files.Add(@"c:\ls\dlss\nvngx_dlss.dll"); files.Add(@"c:\ls\dlss\nvngx_dlssg.dll");
+            check("dlss fg: LARP_DLSS_PATH elsewhere wins", !dlssFg("LARP_DLSS_PATH=E:\\m\\", true), null);
+            files.Add(@"e:\m\nvngx_dlssg.dll");
+            check("dlss fg: LARP_DLSS_PATH holds it", dlssFg("LARP_DLSS_PATH=E:\\m\\", true), null);
+            envs["LARP_DLSS_PATH"] = @"E:\n";
+            check("dlss fg: LARP_DLSS_PATH from the environment", !dlssFg("", true) && dlssFg("LARP_DLSS_PATH=E:\\m", true), null);
+            envs.Clear(); files.Clear();
+            // FSR upscaler version. The override in Advanced has final say.
             Store fs = new Store();
             check("fsr version: none by default", !ForRun(fs, null, null, null, null).ContainsKey(FsrVersion) && FsrVersionOf(fs) == "auto", null);
             fs.Set("fsr_version", "3.1");
             check("fsr version: 3.1", Get(ForRun(fs, null, null, null, null), FsrVersion) == "3.1", null);
+            fs.Set("fsr_version", "4");
+            var pin4 = ForRun(fs, null, null, null, null);
+            check("fsr version: request 4.x without changing frame generation", Get(pin4, FsrVersion) == "4" &&
+                !pin4.ContainsKey("LARP_FRAME_GENERATION") && !pin4.ContainsKey("LARP_FRAME_GENERATOR"), null);
+            fs.Set("extra", "LARP_FSR_VERSION=3.1");
+            check("fsr version: Advanced wins over 4.x", Get(ForRun(fs, null, null, null, null), FsrVersion) == "3.1", null);
+            fs.Set("extra", null);
             fs.Set("fsr_version", "2");
             check("fsr version: not one of the choices", !ForRun(fs, null, null, null, null).ContainsKey(FsrVersion), null);
             check("fsr version: the Extra switches'", ExtraFsrVersion("LARP_FSR_VERSION=4.1.2") == "4.1.2" && ExtraFsrVersion("") == null &&

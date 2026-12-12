@@ -596,10 +596,11 @@ fn mode_text(mode: Mode) -> &'static str {
     match mode {
         Mode::Foot => "on foot",
         Mode::Vehicle => "in a vehicle",
-        Mode::Both => "both",
+        Mode::Both => "shared",
         Mode::Aiming => "aiming",
         Mode::Driving => "driving",
         Mode::Flying => "flying",
+        Mode::Map => "map",
     }
 }
 

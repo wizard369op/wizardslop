@@ -81,6 +81,9 @@ fn keys_for(c: &Controls) -> Vec<(PadControl, Vec<u8>)> {
                     Mode::Aiming => 3,
                     Mode::Vehicle | Mode::Driving => 4,
                     Mode::Flying => 5,
+                    // The title draws a single set of prompts at startup.
+                    // Map-only keys must not change the gameplay prompts.
+                    Mode::Map => continue,
                 };
                 for &vk in c.keys_of(i) {
                     found.push((if vk == fallback_key(control) { 0 } else { rank }, i, vk));

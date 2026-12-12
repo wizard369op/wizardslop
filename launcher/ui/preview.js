@@ -19,7 +19,9 @@
 //            pressed for it) settings-controls-conflict (a key bound twice, keys and the mouse changed) settings-controls-nomouse
 //            (mouse look off) settings-controls-running (the game running: read-only) settings-controls-error (a change not saved)
 //            settings-caches settings-caches-max (the most compile threads picked) settings-caches-memory (those the memory
-//            fits) settings-caches-extra (a count the Extra switches set) settings-caches-running settings-advanced
+//            fits) settings-caches-extra (a count the Extra switches set) settings-caches-running settings-caches-zero (an
+//            empty stream cache: 0 bytes) settings-caches-moving (the caches being moved) move-confirm (Move's confirm)
+//            move-refused (Move to a folder that isn't empty) settings-advanced
 //            settings-advanced-xt (RX 7900 XT) settings-advanced-note (lines not passed on, a switch that changes the shader cache) settings-about
 //   log      log (the last session) log-crash log-cap60 (a session at the 60 fps cap) log-filtered (warnings, a search) log-following (the running game's)
 //            log-compiling (the first start's count, live) log-empty
@@ -229,12 +231,13 @@
     missing: [],
     game: { set: true, version: '1.0.2.1', dir: 'D:\\Games\\SeriesX\\Copy', offered: false },
     paths: { cache: '%LOCALAPPDATA%\\larp\\cache', cacheFree: 812e9, cacheCustom: false },
-    caches: { pipelines: null, shaders: null, measuring: false, kept: true, error: '' },
+    caches: { pipelines: null, shaders: null, dstorage: null, total: null, measuring: false, kept: true, error: '', note: '', measureError: '',
+              measuredAt: null, links: 0, driveFree: 812e9, driveSize: 1.0e12, drive: 'C:', planning: false, moving: false },
     save: { bundled: true, earlier: false, here: true, importing: false, dir: '%LOCALAPPDATA%\\larpslop\\data\\7952987A\\saves',
             count: 4, latest: ago(3 * 3600), backups: 2, backingUp: false },
     lastSession: null,
     busy: null,
-    settings: { perfPanel: false, resolution: '', console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', compileThreads: 'auto', compileThreadsOwn: 12, compileThreadsMost: 16,
+    settings: { perfPanel: false, resolution: '', nativeUltrawide: false, console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', compileThreads: 'auto', compileThreadsOwn: 12, compileThreadsMost: 16,
                 compileThreadsExtra: '', skipWhileCompiling: true, skipIntro: false, stretch: false,
                 keepGameTaa: false, extra: '', lastTab: 'play' },
     shortcut: { exists: true },
@@ -308,6 +311,9 @@
     'headlights|pc|vehicle|Headlights|H', 'duck|pc|vehicle|Duck|X', 'vehicle_camera|pc|vehicle|Camera (hold)|V',
     'fly_nose_down|pc|flying|Aircraft: nose down|W', 'fly_nose_up|pc|flying|Aircraft: nose up|S',
     'fly_throttle|pc|flying|Aircraft: throttle|Shift', 'fly_brake|pc|flying|Aircraft: brake|Ctrl',
+    'map_up|pc|map|Pan map up|W', 'map_down|pc|map|Pan map down|S', 'map_left|pc|map|Pan map left|A', 'map_right|pc|map|Pan map right|D',
+    'map_zoom_in|pc|map|Zoom map in|WheelUp, LMB', 'map_zoom_out|pc|map|Zoom map out|WheelDown, RMB',
+    'map_next_tab|pc|map|Next menu tab|Q', 'map_recenter|pc|map|Recenter map|Shift',
     'enter_exit|pc|both|Get in, get out|F', 'switch_mode|pc|both|Switch on-foot/vehicle keys|CapsLock', 'reload|pc|both|Reload, melee|R',
     'zoom|pc|both|Zoom (while aiming)|MMB', 'look_behind|pc|both|Look behind (hold)|C', 'loadout|pc|both|Loadout (hold), holster|Tab',
     'detonate|pc|both|Detonate|G', 'partner_menu|pc|both|Partner menu (hold)|Alt', 'hud|pc|both|HUD and objective|Z',
@@ -352,6 +358,7 @@
   }
   if (hash.indexOf('log') === 0) drawerOf[hash] = 'log';
   if (hash === 'log-crash') drawerOpts = { id: sessions[1].id };
+  if (hash === 'log-big') drawerOpts = { id: sessions[0].id };
   if (hash === 'log-cap60') drawerOpts = { id: sessions[2].id };
   if (hash.indexOf('pc-') === 0) drawerOf[hash] = 'pc';
   var running = null;
@@ -364,6 +371,16 @@
   if (hash.indexOf('import') === 0 || hash.indexOf('saves-') === 0) { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'game' }; }
   if (hash === 'saves-manage-empty') { state.save.count = 0; state.save.latest = null; state.save.backups = 1; }
   if (hash === 'settings-caches' || hash === 'clear' || hash === 'clear-shaders' || hash === 'clear-pipelines') { state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
+  // the caches measured (a stream cache of 0 bytes says so), being moved, a move's confirm and a move refused
+  if (hash === 'move-confirm' || hash === 'move-refused') { drawerOf[hash] = 'settings'; drawerOpts = { cat: 'caches' }; }
+  if (hash === 'settings-caches' || hash === 'settings-caches-zero' || hash === 'settings-caches-moving' || hash.indexOf('move-') === 0) {
+    state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; state.caches.dstorage = hash === 'settings-caches-zero' ? 0 : 21.4e9;
+    state.caches.total = state.caches.pipelines + state.caches.shaders + state.caches.dstorage; state.caches.measuredAt = ago(40);
+  }
+  if (hash === 'settings-caches-moving') {
+    state.caches.moving = true;
+    state.busy = { stage: 'moving', since: ago(30), what: 'caches', step: 'copying', done: 11.2e9, of: state.caches.total, to: 'E:\\LarpCache' };
+  }
   if (hash === 'settings-advanced-xt') {
     state.compat = compat('should', {
       gpu: gpu('ok', ['rdna-untested'], 'AMD Radeon RX 7900 XT', '0x1002', '0x744c'),
@@ -379,6 +396,16 @@
   }
   if (hash === 'settings-display-extra') { state.settings.frameRate = '60'; state.settings.extra = 'LARP_FRAME_RATE=50'; state.settings.frameRateExtra = '50'; }
   if (hash === 'settings-display-more') { state.settings.skipIntro = true; CTL.firstPerson = true; }
+  // frame generation saved at 4x: with FSR alone 3x and 4x can't be picked and the note says the game runs 2x (the
+  // setting kept); with DLSS frame generation's model on an RTX card all four can be, and both generators are offered
+  if (hash === 'settings-display-fsr4') {
+    state.settings.upscalers = { fsr: true, dlss: false, xess: true, dlssFg: false };
+    state.settings.cardGen = 'rdna3'; state.settings.fsrVersion = '4';
+    CTL.picture = { upscaler: 'fsr' };
+    sessions[0].fsr = 'FSR 4.1.2';
+  }
+  if (hash === 'settings-display-fg') { state.settings.upscalers = { fsr: true, dlss: false, xess: true, dlssFg: false }; CTL.picture = { frame_generation: '4x' }; }
+  if (hash === 'settings-display-fg-dlss') { state.settings.upscalers = { fsr: true, dlss: true, xess: true, dlssFg: true }; CTL.picture = { frame_generation: '4x' }; }
   // the most compile threads picked, or those the memory fits; and a count the Extra switches set over it
   if (hash === 'settings-caches-memory') { state.settings.compileThreads = 'memory'; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
   if (hash === 'settings-caches-max' || hash === 'settings-caches-extra') { state.settings.compileThreads = 'max'; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
@@ -590,6 +617,25 @@
   }
 
   function post(m) { setTimeout(function () { window.LarpSlop.receive(JSON.parse(JSON.stringify(m))); }, 0); }
+
+  // the host's reading of a long log, played: parts, acks, the drawer closed and opened again on it (resumed)
+  var big = null, bigSeq = 0;
+  function bigLog(id, resume) {
+    if (resume && big && big.id === id) { big.closed = false; if (big.at < big.of) bigNext(); return; }
+    big = { id: id, at: 0, of: 300000, seq: 0, closed: false, fresh: true };
+    bigNext();
+  }
+  function bigNext() {
+    if (!big || big.closed || big.at >= big.of) return;
+    var lines = [], t0 = Date.parse(ago(42 * 60));
+    for (var i = 0; i < 5000 && big.at < big.of; i++, big.at++) {
+      var lv = big.at % 997 === 0 ? 'ERROR' : big.at % 101 === 0 ? ' WARN' : ' INFO';
+      lines.push(new Date(t0 + big.at * 8).toISOString() + ' ' + lv + ' larp_gpu::host: frame ' + big.at + (big.at === 4242 ? ' ' + new Array(400).join('very long line ') : ''));
+    }
+    big.seq = ++bigSeq;
+    post({ type: 'log', id: big.id, seq: big.seq, reset: big.fresh, end: big.at >= big.of, lines: lines });
+    big.fresh = false;
+  }
   function push() { post({ type: 'state', state: state }); }
 
   window.LarpSlop.attachPreview(function (msg) {
@@ -618,6 +664,7 @@
         if (hash === 'log-filtered') setTimeout(function () { SB.logView.filter('warn'); SB.logView.search('input'); }, 200);
         if (hash === 'clear' || hash === 'clear-shaders') setTimeout(function () { SB.confirm('clearShaders'); }, 60);
         if (hash === 'clear-pipelines') setTimeout(function () { SB.confirm('clearPipelines'); }, 60);
+        if (hash === 'move-confirm' || hash === 'move-refused') setTimeout(function () { document.querySelector('[data-act="moveCaches"]').click(); }, 200);
         if (hash === 'stop') setTimeout(function () { SB.confirm('stopGame'); }, 60);
         // (after the pill's first 600 ms, when app.js takes no click on it)
         if (hash === 'update-dialog') setTimeout(function () { document.querySelector('#upd [data-act="update"]').click(); }, 700);
@@ -640,21 +687,69 @@
         if (sv) setTimeout(function () { SB.receive(JSON.parse(JSON.stringify(sv))); }, 200);
         if (imp) setTimeout(function () { SB.receive(JSON.parse(JSON.stringify(imp))); }, 200);
         break;
-      case 'logWatch': post({ type: 'log', id: msg.id, reset: true, end: true, lines: fakeLog(msg.id) }); break;
+      // #log-big: 300 000 lines in parts of 5000, each sent once the page took the one before in (logAck), as the host does
+      case 'logWatch':
+        if (hash === 'log-big') { bigLog(msg.id, msg.resume); break; }
+        post({ type: 'log', id: msg.id, reset: true, end: true, lines: fakeLog(msg.id) });
+        break;
+      case 'logAck': if (big && big.id === msg.id && +msg.seq === big.seq) bigNext(); break;
+      case 'logClose': if (big) big.closed = true; break;
       case 'sessions': push(); break;
       case 'shortcut': state.shortcut.exists = !!msg.make; push(); break;
       case 'pickCache': state.paths = { cache: 'E:\\LarpCache', cacheFree: 1.62e12, cacheCustom: true }; state.caches.kept = false; push(); break;
       case 'defaultCache': state.paths = { cache: '%LOCALAPPDATA%\\larp\\cache', cacheFree: 812e9, cacheCustom: false }; state.caches.kept = true; push(); break;
       case 'sizes':
-        if (state.caches.pipelines != null) break;
+        // (the sizes there stay on show, dimmed, while they are measured again)
         state.caches.measuring = true; push();
-        setTimeout(function () { state.caches.measuring = false; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; push(); }, 700);
+        setTimeout(function () {
+          var c = state.caches;
+          c.measuring = false;
+          if (c.pipelines == null) { c.pipelines = 6.9e9; c.shaders = 3.9e9; c.dstorage = 21.4e9; }
+          c.total = c.pipelines + c.shaders + (c.dstorage || 0); c.measuredAt = new Date().toISOString();
+          push();
+        }, 700);
         break;
-      case 'clearPipelines': case 'clearShaders':
+      case 'clearPipelines': case 'clearShaders': case 'clearDstorage':
         if (!msg.confirmed) break;
-        var what = msg.cmd === 'clearPipelines' ? 'pipelines' : 'shaders';
+        var what = msg.cmd === 'clearPipelines' ? 'pipelines' : msg.cmd === 'clearShaders' ? 'shaders' : 'dstorage';
         state.busy = { stage: 'clearing', since: new Date().toISOString(), what: what }; push();
-        setTimeout(function () { state.busy = null; state.caches[what] = 0; if (what === 'pipelines') state.caches.kept = false; push(); }, 1200);
+        setTimeout(function () {
+          var c = state.caches;
+          state.busy = null; c[what] = 0; if (what === 'pipelines') c.kept = false;
+          c.total = (c.pipelines || 0) + (c.shaders || 0) + (c.dstorage || 0);
+          push();
+        }, 1200);
+        break;
+      // Move: the picked folder checked (move-refused: not empty), the confirm, the copy's steps, the new folder
+      case 'moveCaches':
+        state.caches.planning = true; push();
+        setTimeout(function () {
+          state.caches.planning = false; push();
+          var c = state.caches;
+          if (hash === 'move-refused') post({ type: 'cacheMove', state: 'refused', words: 'That folder isn’t empty. Choose an empty folder, or make a new one.' });
+          else post({ type: 'cacheMove', state: 'confirm', token: 'preview', from: state.paths.cache, to: 'E:\\LarpCache', bytes: c.total || 32.2e9,
+                            files: 48213, need: (c.total || 32.2e9) + 0.5e9, free: 1.62e12, after: 1.62e12 - (c.total || 32.2e9), drive: 'E:', fromDrive: 'C:', toDefault: false });
+        }, 500);
+        break;
+      case 'moveCachesCancel': break;
+      case 'moveCachesGo':
+        if (msg.token !== 'preview') break;
+        var of = state.caches.total || 32.2e9, done = 0;
+        state.caches.moving = true;
+        state.busy = { stage: 'moving', since: new Date().toISOString(), what: 'caches', step: 'copying', done: 0, of: of, to: 'E:\\LarpCache' }; push();
+        var copy = setInterval(function () {
+          done = Math.min(of, done + of / 8);
+          state.busy = { stage: 'moving', since: state.busy.since, what: 'caches', step: done < of ? 'copying' : 'removing', done: done, of: of, to: 'E:\\LarpCache' }; push();
+          if (done < of) return;
+          clearInterval(copy);
+          setTimeout(function () {
+            state.busy = null; state.caches.moving = false;
+            state.paths = { cache: 'E:\\LarpCache', cacheFree: 1.62e12 - of, cacheCustom: true };
+            state.caches.drive = 'E:'; state.caches.driveFree = 1.62e12 - of; state.caches.driveSize = 2e12;
+            push();
+            post({ type: 'cacheMove', state: 'done', words: 'The caches are in E:\\LarpCache now.', note: '' });
+          }, 500);
+        }, 400);
         break;
       case 'pickGame':
         state.game = { set: true, version: '1.0.2.1', dir: 'D:\\Games\\SeriesX\\Copy', offered: false }; state.setupError = '';
@@ -666,7 +761,13 @@
         setTimeout(function () { state.compat = was.verdict ? was : PCS.tested; push(); }, 1800);
         break;
       case 'controlsRead': push(); break;
+      case 'catalog': post({ type: 'catalog', entries: [
+        { name: 'LARP_FRAME_RATE', reads: 'Value', def: '30', text: 'Frame-rate cap' },
+        { name: 'LARP_EARLY_DEPTH', reads: 'Set', def: 'off', text: 'Early depth testing', rebuild: true },
+      ] }); break;
       case 'set':
+        if (msg.key !== 'lastTab') post({ type: 'settingResult', key: msg.key });
+        if (msg.key === 'autoBackups') { state.save.autoBackups = Number(msg.value); push(); break; }
         if (msg.key === 'autoUpdate') { U.auto = !!msg.value; push(); break; }
         // the keyboard and the mouse, as Controls.cs writes them and reads them back
         if (msg.key === 'control') { controlSet(msg.value.name, msg.value.value); push(); break; }
@@ -703,7 +804,15 @@
         U.applying = true; push();
         setTimeout(function () { U.applying = false; U.updatedFrom = state.version; state.version = U.version; U.stage = 'newest'; U.version = null; push(); }, 1500);
         break;
-      case 'play': play(); break;
+      case 'playSafe': case 'play': play(); break;
+      case 'profile':
+        if (!state.profiles) state.profiles = { names: [], preset: 'Custom' };
+        if (msg.action === 'save') state.profiles.names.push(msg.name);
+        if (msg.action === 'delete') state.profiles.names = state.profiles.names.filter(function (n) { return msg.name !== n; });
+        if (msg.action === 'preset') state.profiles.preset = msg.name;
+        post({ type: 'settingResult', key: 'profile' });
+        push();
+        break;
       case 'stopGame':
         state.busy = null;
         state.runningLog = null;

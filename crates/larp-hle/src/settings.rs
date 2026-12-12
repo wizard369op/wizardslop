@@ -182,6 +182,14 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+/// `text` as an output size if it is the native ultrawide size `taken` at
+/// the start: never one that was not taken (no switch, a Series S, another
+/// build, or a size of the title's own).
+fn native_output_size(text: &str, taken: Option<(u32, u32)>) -> Option<f64> {
+    let wanted = larp_gpu::ultrawide::parse_size(text)?;
+    (Some(wanted) == taken).then(|| size(wanted.0, wanted.1))
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -270,10 +278,16 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+        // One of the title's sizes, by its text (`2560x1440`) or shorthand
+        // (`1440p`); or the native ultrawide size taken at the start
+        // (`larp_gpu::ultrawide::accept`), and only that one.
         Target::OutputSize { .. } => {
             let key = output_size_alias(text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(key))
+                .map(|c| c.value)
+                .or_else(|| native_output_size(key, larp_gpu::ultrawide::asked()))
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
@@ -1115,6 +1129,27 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn a_native_ultrawide_size_is_taken_only_as_accepted_at_the_start() {
+        use super::native_output_size;
+        let res = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).expect("resolution setting exists");
+        // Not in the title's list, nor in the file or menu's choices.
+        assert_eq!(parse(res, "3440x1440"), None);
+        // Without a size accepted (no switch, a Series S, another build): refused.
+        for size in ["3440x1440", "5120x1440", "3840x1200"] {
+            assert_eq!(native_output_size(size, None), None, "{size}");
+        }
+        // Only the one accepted, never another or a size of the title's own.
+        let taken = Some((3440, 1440));
+        assert_eq!(native_output_size("3440x1440", taken).map(size_of), Some((3440, 1440)));
+        assert_eq!(native_output_size("5120x1440", taken), None);
+        assert_eq!(native_output_size("2560x1080", Some((2560, 1080))), None);
+        assert_eq!(native_output_size("3840x2160", taken), None);
+        assert_eq!(native_output_size("3840x1200", Some((3840, 1200))).map(size_of), Some((3840, 1200)));
+        // The title's own sizes are unchanged by it.
+        assert_eq!(env_value(res, "2560x1440").map(size_of), Some((2560, 1440)));
     }
 
     #[test]

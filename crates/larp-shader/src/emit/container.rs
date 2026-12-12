@@ -132,6 +132,39 @@ pub(crate) fn mesh_output_bytes(
     4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
 }
 
+/// The most group-shared memory a mesh shader may declare, in bytes (D3D12,
+/// counting an amplification payload too; the translated mesh shaders take
+/// none).
+pub(crate) const MESH_GROUP_SHARED_LIMIT: u64 = 28 * 1024;
+
+/// What a translated mesh shader declares against D3D12's mesh limits: its
+/// outputs as [`mesh_output_bytes`] measures them at the maxima it is
+/// emitted with, and its group-shared bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeshLimits {
+    pub outputs: u64,
+    pub shared: u64,
+}
+
+impl MeshLimits {
+    /// The limit it breaks, if any ([`MESH_OUTPUT_LIMIT`],
+    /// [`MESH_GROUP_SHARED_LIMIT`]): the reason a translation refusing it
+    /// gives.
+    pub(crate) fn broken(self) -> Option<&'static str> {
+        match (
+            self.outputs > MESH_OUTPUT_LIMIT,
+            self.shared > MESH_GROUP_SHARED_LIMIT,
+        ) {
+            (false, false) => None,
+            (true, false) => Some("a mesh shader exceeding D3D12's 32 KiB output limit"),
+            (false, true) => Some("a mesh shader exceeding D3D12's 28 KiB group-shared memory limit"),
+            (true, true) => Some(
+                "a mesh shader exceeding both the 32 KiB output limit and the 28 KiB group-shared memory limit",
+            ),
+        }
+    }
+}
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
@@ -393,5 +426,54 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     }
     for (s, v) in state.iter_mut().zip([a, b, c, d]) {
         *s = s.wrapping_add(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(n: u32) -> Vec<SigElement> {
+        (0..n)
+            .map(|r| SigElement {
+                name: "TEXCOORD".into(),
+                index: r,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(r),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mesh_outputs_at_the_lane_count_meet_or_pass_the_cap() {
+        // 128 lanes (the counts brought down to them): 16 four-wide rows
+        // are 32 KiB exactly, a 17th passes it however few the primitives.
+        let at = |vertex: u32, primitive: u32| mesh_output_bytes(&rows(vertex), &rows(primitive), 128, 128);
+        assert_eq!(at(16, 0), MESH_OUTPUT_LIMIT);
+        assert_eq!(at(15, 1), MESH_OUTPUT_LIMIT);
+        assert!(at(17, 0) > MESH_OUTPUT_LIMIT);
+        // The maxima count rounded up to 32: 97 vertices as 128.
+        assert_eq!(mesh_output_bytes(&rows(16), &[], 97, 0), MESH_OUTPUT_LIMIT);
+        assert!(mesh_output_bytes(&rows(16), &[], 129, 0) > MESH_OUTPUT_LIMIT);
+    }
+
+    #[test]
+    fn mesh_limits_break_only_past_d3d12s() {
+        let limits = |outputs, shared| MeshLimits { outputs, shared }.broken();
+        assert_eq!(limits(0, 0), None);
+        assert_eq!(limits(MESH_OUTPUT_LIMIT, MESH_GROUP_SHARED_LIMIT), None);
+        let outputs = limits(MESH_OUTPUT_LIMIT + 1, MESH_GROUP_SHARED_LIMIT);
+        let shared = limits(MESH_OUTPUT_LIMIT, MESH_GROUP_SHARED_LIMIT + 1);
+        let both = limits(MESH_OUTPUT_LIMIT + 1, MESH_GROUP_SHARED_LIMIT + 1);
+        assert!(outputs.is_some() && shared.is_some() && both.is_some());
+        assert!(outputs != shared && shared != both && outputs != both);
+        // the console's largest LDS (64 KiB) passes it
+        assert!(limits(0, 64 * 1024).is_some());
     }
 }

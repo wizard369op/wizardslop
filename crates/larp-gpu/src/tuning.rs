@@ -304,6 +304,7 @@ mod tests {
     fn no_display_diagnostics_or_draw_skipping_defaults() {
         for name in [
             "LARP_RESOLUTION",
+            "LARP_NATIVE_ULTRAWIDE",
             "LARP_UPSCALER",
             "LARP_UPSCALER_SCALE",
             "LARP_FRAME_RATE",

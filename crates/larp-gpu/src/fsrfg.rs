@@ -48,6 +48,13 @@ const NO_SWAP_CHAIN: u32 = 1 << 3;
 /// (4.0.2).
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
+/// The frames one generation makes to each of the title's: one, written to
+/// the first output. The runtime takes a distinct output target for each
+/// frame a generation is asked for (`frame-interpolation-api.md`); only the
+/// first is given here, and nothing of the runtime's is asked for or said
+/// to offer more. [`crate::dlssfg`] offers FSR no more than this.
+pub(crate) const GENERATED: u32 = 1;
+
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
 const TRANSFER_SCRGB: u32 = 2;
@@ -334,7 +341,7 @@ impl Context {
             list: list.as_raw(),
             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
             outputs,
-            count: 1,
+            count: GENERATED,
             reset: f.reset,
             // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
             // as they are in the runtime's linear colour.
