@@ -367,7 +367,7 @@ namespace LarpSlop
                 P("upscaler_mode", new[] { "quality", "balanced", "performance", "ultra performance" }, new[] { 2.0 / 3, 0.58, 0.5, 1.0 / 3 }),
                 P("upscaler_sharpening", sharp, sharpNums),
                 P("frame_generation", new[] { "off", "2x", "3x", "4x" }, new[] { 0.0, 1, 2, 3 }),
-                P("frame_generator", new[] { "dlss", "fsr" }, new[] { 1.0, 2 }),
+                P("frame_generator", new[] { "dlss", "fsr", "xess" }, new[] { 1.0, 2, 3 }),
                 P("texture_detail", new[] { "full", "1 level down", "2 levels down" }, new[] { 0.0, 1, 2 }),
                 P("motion_blur", new[] { "off", "on" }, new[] { 0.0, 1 }),
                 P("gamma", gamma, gammaNums),
@@ -883,6 +883,7 @@ namespace LarpSlop
                   Checked("upscaler", "XeSS") == "xess" && Checked("upscaler", "3") == "xess" && Checked("upscaler", "4") == null &&Checked("upscaler_mode", "Ultra Performance") == "ultra performance" && Checked("upscaler_mode", "0.5") == "performance" &&
                   Checked("upscaler_sharpening", "0.30") == "0.3" && Checked("upscaler_sharpening", "0") == "off" && Checked("upscaler_sharpening", "1.5") == null &&
                   Checked("frame_generation", "3X") == "3x" && Checked("frame_generator", "dlss") == "dlss" && Checked("frame_generator", "0") == null &&
+                  Checked("frame_generator", "XeSS") == "xess" && Checked("frame_generator", "3") == "xess" && Checked("frame_generator", "4") == null &&
                   Checked("texture_detail", "1") == "1 level down" && Checked("texture_detail", "3") == null && Checked("motion_blur", "on") == "on" &&
                   Checked("gamma", "15") == "15" && Checked("gamma", "31") == null && Checked("gamma", "7.5") == null &&
                   SectionOf("upscaler") == PictureSection && SectionOf("gamma") == PictureSection, null);
@@ -961,7 +962,8 @@ namespace LarpSlop
             List<string> odd = new List<string>();
             foreach (string k in run.Keys)
                 if (Array.IndexOf(new string[] { "LARP_LOG", "LARP_PIPELINE_PROGRESS", "LARP_DATA_DIR", "LARP_PLAIN_SAVES", "LARP_FRAME_RATE", "LARP_CACHE_DIR",
-                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION", "LARP_BORDERLESS", "LARP_PIPELINE_SKIP_MS" }, k.ToUpperInvariant()) < 0 ||
+                                                  "LARP_PERF_OVERLAY", "LARP_RESOLUTION", "LARP_BORDERLESS", "LARP_PIPELINE_SKIP_MS" }, k.ToUpperInvariant()) < 0 &&
+                    Array.IndexOf(Switches.SpeedUpSwitches, k.ToUpperInvariant()) < 0 ||
                     Regex.IsMatch(k, "MOUSE|KEY|LAYOUT|STEER|SENS|INVERT|CONTROL", RegexOptions.IgnoreCase)) odd.Add(k);
             check("no control in the run's environment", odd.Count == 0, string.Join(", ", odd.ToArray()));
 

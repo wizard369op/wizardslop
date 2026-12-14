@@ -18,9 +18,13 @@
 //! Their 256-byte buffers keep the original width and take one fresh
 //! aligned slot apiece. A list can outlive many transient copies.
 //!
-//! The default is `both` on tested adapters with enough free memory and
-//! off elsewhere. An explicit empty or unrecognized value, including
-//! `off`, restores committed buffers on both paths.
+//! `LARP_LOAD_SLAB` adds separate, bounded pools for medium uploads and
+//! the small scratch buffer a list takes first. These are opt-in only.
+//! The new pools never consume space in the existing ones.
+//!
+//! The default of `LARP_COPY_SLAB` is `both` on tested adapters with enough
+//! free memory and off elsewhere. An explicit empty or unrecognized value,
+//! including `off`, restores committed buffers for both 64 KiB paths.
 //!
 //! Each kind has slabs of its own (`crate::ownedslab::Slabs`, under its own
 //! [`Rules`]): a copy takes a range of its heap never placed before, so it
@@ -28,13 +32,11 @@
 //! one's description, state and size, and holds its heap (host private
 //! data) until the host destroys it, after the last list holding its copy.
 //! Ranges are never placed again. A buffer is committed as before when
-//! its size differs from the pool's, the heaps kept are at their bound
-//! (twice the live slot bytes and [`SLACK`], subject to each pool's cap),
-//! the card's
-//! budget refuses a heap (`crate::cardmem::may_place`, card heaps only); a
-//! heap could not be made (then the next [`REST`] asks commit before one is
-//! tried again); or the placed buffer, its hold on its heap or its mapping
-//! could not be had.
+//! it falls outside the pool's size range or the pool reaches its limit
+//! (twice live bytes plus slack, subject to a cap). Card heaps must also
+//! pass `crate::cardmem::may_place`. Any failure to make, hold or map a
+//! resource falls back to a committed buffer. After a heap failure, that
+//! pool waits for its configured number of requests before trying again.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -42,13 +44,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0,
-    D3D12_RESOURCE_STATE_COMMON, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, ID3D12Heap, ID3D12Resource,
 };
 
 use crate::ownedslab::{ALIGN, Counts, HEAP, Placed, Rules, Slabs, ask};
 
-/// The one size placed: a copy's buffer is its title buffer's bytes on
-/// 64 KiB, and this is the class the freezes made.
+/// Original copy pools take the smallest aligned buffers only.
 const SLOT: u64 = ALIGN;
 /// What the heaps kept of a kind may hold past twice its copies alive.
 const SLACK: u64 = 32 << 20;
@@ -59,6 +60,20 @@ const CARD_CAP: u64 = 256 << 20;
 const MAPPED_CAP: u64 = 128 << 20;
 pub(crate) const LIST_BYTES: u64 = 256;
 const LIST_CAP: u64 = 64 << 20;
+const MEDIUM: Rules = Rules {
+    least: 2 * ALIGN,
+    most: 2 << 20,
+    cap: 4 * HEAP,
+    rest: 32,
+    slack: HEAP,
+};
+const SCRATCH: Rules = Rules {
+    least: crate::host::SCRATCH_FIRST,
+    most: crate::host::SCRATCH_FIRST,
+    cap: 3 * HEAP,
+    rest: (HEAP / crate::host::SCRATCH_FIRST) as u32,
+    slack: HEAP,
+};
 /// Asks committed on their own after a heap could not be made: one heap's
 /// worth.
 const REST: u32 = (HEAP / SLOT) as u32;
@@ -82,8 +97,10 @@ pub(crate) enum Kind {
     Mapped = 1,
     ListCard = 2,
     ListMapped = 3,
+    Medium = 4,
+    Scratch = 5,
 }
-const KINDS: [Kind; 4] = [Kind::Card, Kind::Mapped, Kind::ListCard, Kind::ListMapped];
+const KINDS: [Kind; 6] = [Kind::Card, Kind::Mapped, Kind::ListCard, Kind::ListMapped, Kind::Medium, Kind::Scratch];
 
 impl Kind {
     fn name(self) -> &'static str {
@@ -92,20 +109,24 @@ impl Kind {
             Kind::Mapped => "mapped",
             Kind::ListCard => "list card",
             Kind::ListMapped => "list mapped",
+            Kind::Medium => "medium upload",
+            Kind::Scratch => "list scratch",
         }
     }
 
-    fn width(self) -> u64 {
+    fn accepts(self, size: u64) -> bool {
         match self {
-            Kind::Card | Kind::Mapped => SLOT,
-            Kind::ListCard | Kind::ListMapped => LIST_BYTES,
+            Kind::Card | Kind::Mapped => size == SLOT,
+            Kind::ListCard | Kind::ListMapped => size == LIST_BYTES,
+            Kind::Medium => (MEDIUM.least..=MEDIUM.most).contains(&size) && size.is_multiple_of(ALIGN),
+            Kind::Scratch => size == SCRATCH.least,
         }
     }
 
     fn pool(self) -> crate::hostmem::Pool {
         match self {
-            Kind::Card | Kind::Mapped => crate::hostmem::Pool::Copies,
-            Kind::ListCard | Kind::ListMapped => crate::hostmem::Pool::Bind,
+            Kind::Card | Kind::Mapped | Kind::Medium => crate::hostmem::Pool::Copies,
+            Kind::ListCard | Kind::ListMapped | Kind::Scratch => crate::hostmem::Pool::Bind,
         }
     }
 }
@@ -155,7 +176,33 @@ static MODE: LazyLock<Mode> = LazyLock::new(|| {
     mode
 });
 
-/// Whether copies of `kind` are placed (`LARP_COPY_SLAB`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Load {
+    objects: bool,
+    scratch: bool,
+}
+
+impl Load {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" => Some(Self::default()),
+            "objects" => Some(Self { objects: true, scratch: false }),
+            "scratch" => Some(Self { objects: false, scratch: true }),
+            "both" => Some(Self { objects: true, scratch: true }),
+            _ => None,
+        }
+    }
+}
+
+static LOAD: LazyLock<Load> = LazyLock::new(|| {
+    let value = std::env::var("LARP_LOAD_SLAB").unwrap_or_default();
+    Load::parse(&value).unwrap_or_else(|| {
+        tracing::warn!("LARP_LOAD_SLAB expects objects, scratch, both or off. Using the usual buffers.");
+        Load::default()
+    })
+});
+
+/// Whether to place command list budget buffers.
 pub(crate) fn list_budgets() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("LARP_LIST_BUDGET_POOL").is_some_and(|v| v == "1"));
@@ -167,13 +214,15 @@ fn on(kind: Kind) -> bool {
         Kind::Card => MODE.card,
         Kind::Mapped => MODE.mapped,
         Kind::ListCard | Kind::ListMapped => list_budgets(),
+        Kind::Medium => LOAD.objects,
+        Kind::Scratch => LOAD.scratch,
     }
 }
 
 static COUNTS: [Counts; KINDS.len()] = [const { Counts::new() }; KINDS.len()];
 
 pub(crate) fn eligible(kind: Kind, size: u64) -> bool {
-    size == kind.width() && on(kind)
+    kind.accepts(size) && on(kind)
 }
 
 static SLABS: [Slabs<ID3D12Heap>; KINDS.len()] = [
@@ -181,6 +230,8 @@ static SLABS: [Slabs<ID3D12Heap>; KINDS.len()] = [
     Slabs::new(&COUNTS[Kind::Mapped as usize], rules(MAPPED_CAP)),
     Slabs::new(&COUNTS[Kind::ListCard as usize], rules(LIST_CAP)),
     Slabs::new(&COUNTS[Kind::ListMapped as usize], rules(LIST_CAP)),
+    Slabs::new(&COUNTS[Kind::Medium as usize], MEDIUM),
+    Slabs::new(&COUNTS[Kind::Scratch as usize], SCRATCH),
 ];
 
 /// Per kind, beside the slabs' counts: copies placed and made, heaps the
@@ -199,7 +250,7 @@ fn more(kind: Kind, what: usize) {
 /// A place for a copy of `kind` of `size` bytes: the heap, the offset and
 /// the place to keep with the copy. `None` (counted) for a copy to commit.
 fn place(kind: Kind, size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    if size != kind.width() {
+    if !kind.accepts(size) {
         COUNTS[kind as usize].count(ask::SIZE);
         return None;
     }
@@ -221,10 +272,13 @@ fn failed(kind: Kind, heap: &ID3D12Heap, offset: u64) {
 /// A buffer object's copy of `size` bytes in the card's memory placed in a
 /// heap shared with others, as `Host::uav_buffer` makes it (its
 /// description, the common state, zeroed), and the place to keep with the
-/// copy. `None` for one to commit as before: [`Kind::Card`] off, or not
-/// placed (see the module).
+/// copy. A refused placement goes through the original committed path.
 pub(crate) fn card_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
-    card(Kind::Card, size)
+    card(upload_kind(size), size)
+}
+
+pub(crate) fn upload_kind(size: u64) -> Kind {
+    if eligible(Kind::Medium, size) { Kind::Medium } else { Kind::Card }
 }
 
 pub(crate) fn list_card() -> Option<(ID3D12Resource, Placed)> {
@@ -269,6 +323,20 @@ pub(crate) fn list_mapped(
     mapped(Kind::ListMapped, LIST_BYTES, clock)
 }
 
+/// For the first scratch chunk of a list. The caller has checked GPU upload
+/// support. A placed buffer, like the committed one, has no UAV flag.
+pub(crate) fn scratch(clock: &mut Option<crate::made::times::Clock<'_>>) -> Option<(ID3D12Resource, *mut u8, Placed)> {
+    mapped(Kind::Scratch, crate::host::SCRATCH_FIRST, clock)
+}
+
+fn mapped_desc(kind: Kind, size: u64) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    let mut desc = crate::poolheap::buffer_desc(size);
+    if kind == Kind::Scratch {
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    }
+    desc
+}
+
 fn mapped(
     kind: Kind,
     size: u64,
@@ -279,7 +347,7 @@ fn mapped(
     }
     let host = crate::host::host()?;
     let (heap, offset, placed) = place(kind, size)?;
-    let desc = crate::poolheap::buffer_desc(size);
+    let desc = mapped_desc(kind, size);
     let mut buffer: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
     // SAFETY: plain creation in a live heap, at a range of it no other
@@ -306,9 +374,13 @@ fn mapped(
     match (made, buffer) {
         (Ok(()), Some(buffer)) if !data.is_null() => {
             more(kind, MADE);
-            crate::host::MADE[2].fetch_add(1, Relaxed);
-            crate::host::MADE[3].fetch_add(size, Relaxed);
-            crate::made::at("placed shared buffer", size);
+            // A list scratch chunk is counted at its caller like a
+            // committed GPU upload. The other kinds are in PC memory.
+            if kind != Kind::Scratch {
+                crate::host::MADE[2].fetch_add(1, Relaxed);
+                crate::host::MADE[3].fetch_add(size, Relaxed);
+                crate::made::at("placed shared buffer", size);
+            }
             Some((buffer, data.cast(), placed))
         }
         (made, _) => {
@@ -349,12 +421,18 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 /// (card heaps) or the host does.
 fn make(kind: Kind, book: &std::sync::Arc<crate::ownedslab::Book>) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
-    if matches!(kind, Kind::Card | Kind::ListCard) && !crate::cardmem::may_place(HEAP) {
+    if matches!(kind, Kind::Card | Kind::ListCard | Kind::Medium | Kind::Scratch)
+        && !crate::cardmem::may_place(HEAP)
+    {
         more(kind, BUDGET);
         return None;
     }
     let properties = match kind {
-        Kind::Card | Kind::ListCard => D3D12_HEAP_PROPERTIES {
+        Kind::Scratch => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        },
+        Kind::Card | Kind::ListCard | Kind::Medium => D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
@@ -378,6 +456,8 @@ fn make(kind: Kind, book: &std::sync::Arc<crate::ownedslab::Book>) -> Option<ID3
             Kind::Mapped => "copy slab heap (mapped)",
             Kind::ListCard => "list budget heap (card)",
             Kind::ListMapped => "list budget heap (mapped)",
+            Kind::Medium => "upload heap (medium copies)",
+            Kind::Scratch => "list scratch heap (GPU upload)",
         },
         HEAP,
     );
@@ -415,11 +495,10 @@ fn counts(kind: Kind) -> (u64, u64, [u64; ask::COUNT], [u64; 3]) {
     (c.live(), c.kept(), c.asks(), more)
 }
 
-/// A line of what the copy slabs did, for a log; `None` when
-/// `LARP_COPY_SLAB` is off.
+/// The enabled pools' counts for the log. Absent when all pools are off.
 pub(crate) fn line() -> Option<String> {
     let mode = *MODE;
-    if mode == OFF && !list_budgets() {
+    if mode == OFF && !list_budgets() && *LOAD == Load::default() {
         return None;
     }
     let mut out = String::from("copy slabs:");
@@ -456,6 +535,121 @@ mod tests {
     }
 
     #[test]
+    fn load_pools_are_independent_and_off_unless_requested() {
+        let off = Some(Load::default());
+        for value in ["", "0", "off", " OFF "] {
+            assert_eq!(Load::parse(value), off);
+        }
+        assert_eq!(Load::parse("OBJECTS"), Some(Load { objects: true, scratch: false }));
+        assert_eq!(Load::parse(" scratch "), Some(Load { objects: false, scratch: true }));
+        assert_eq!(Load::parse("both"), Some(Load { objects: true, scratch: true }));
+        for bad in ["card", "1", "scratch,objects", "any"] {
+            assert_eq!(Load::parse(bad), None);
+        }
+        for (i, &kind) in KINDS.iter().enumerate() {
+            assert_eq!(kind as usize, i);
+        }
+        assert_eq!(Kind::Medium.pool(), crate::hostmem::Pool::Copies);
+        assert_eq!(Kind::Scratch.pool(), crate::hostmem::Pool::Bind);
+    }
+
+    #[test]
+    fn load_pools_take_only_the_requested_widths_and_flags() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(SCRATCH.least, 256 << 10);
+        assert_eq!(SCRATCH.most, SCRATCH.least);
+        for n in 0..=66 {
+            for change in [0, 1, ALIGN - 1] {
+                let size = n * ALIGN + change;
+                assert_eq!(Kind::Medium.accepts(size), (2..=32).contains(&n) && change == 0);
+                assert_eq!(Kind::Scratch.accepts(size), size == 256 << 10);
+                assert_eq!(Kind::Card.accepts(size), size == SLOT);
+                assert_eq!(Kind::Mapped.accepts(size), size == SLOT);
+                assert_eq!(Kind::ListMapped.accepts(size), size == LIST_BYTES);
+            }
+        }
+        let desc = mapped_desc(Kind::Scratch, SCRATCH.least);
+        assert_eq!(desc.Width, 256 << 10);
+        assert_eq!(desc.Flags, D3D12_RESOURCE_FLAG_NONE);
+        for (kind, width) in [(Kind::Mapped, SLOT), (Kind::ListMapped, LIST_BYTES)] {
+            let normal = mapped_desc(kind, width);
+            assert_eq!(normal.Width, width);
+            assert_eq!(normal.Flags, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        }
+    }
+
+    #[test]
+    fn scratch_has_three_heaps_of_unique_small_chunks_then_commits() {
+        let c = counts();
+        let pool = Slabs::new(c, SCRATCH);
+        let mut chunks = Vec::new();
+        for i in 0..192 {
+            let (id, offset, chunk) = pool.place(256 << 10, || Some(i / 64)).unwrap();
+            assert_eq!(id * HEAP + offset, i * (256 << 10));
+            chunks.push(chunk);
+        }
+        assert_eq!(c.live(), 48 << 20);
+        assert_eq!(c.kept(), 48 << 20);
+        assert!(pool.place(256 << 10, || unreachable!()).is_none());
+        assert!(pool.place(4 << 20, || unreachable!()).is_none());
+        drop(chunks);
+        assert_eq!(c.live(), 0);
+    }
+
+    #[test]
+    fn mixed_sizes_keep_a_disjoint_range_even_after_the_copy_is_dropped() {
+        let c = counts();
+        let pool = Slabs::new(c, MEDIUM);
+        let mut made = 0;
+        let mut holds = Vec::new();
+        let mut high = [0; 4];
+        let mut misses = 0;
+        for i in 0..2048 {
+            let size = (2 + (i * 7) % 31) * ALIGN;
+            let Some((heap, offset, placed)) = pool.place(size, || {
+                made += 1;
+                Some(made - 1)
+            }) else {
+                misses += 1;
+                continue;
+            };
+            assert!(offset >= high[heap] && offset.is_multiple_of(ALIGN));
+            assert!(offset + size <= HEAP);
+            high[heap] = offset + size;
+            if i % 5 != 1 {
+                holds.push(placed);
+            }
+        }
+        assert_eq!(made, 4);
+        assert!(misses > 0);
+        assert_eq!(c.kept(), MEDIUM.cap);
+        assert!(c.live() <= c.kept());
+        drop(holds);
+        assert_eq!(c.live(), 0);
+    }
+
+    #[test]
+    fn a_refused_loading_heap_never_prevents_a_committed_fallback() {
+        for rules in [MEDIUM, SCRATCH] {
+            let c = counts();
+            let pool = Slabs::<u32>::new(c, rules);
+            assert!(pool.place(rules.least, || None).is_none());
+            assert_eq!((c.live(), c.kept()), (0, 0));
+            for _ in 0..rules.rest {
+                assert!(pool.place(rules.least, || unreachable!()).is_none());
+            }
+            let (id, at, p) = pool.place(rules.least, || Some(12)).unwrap();
+            assert_eq!(at, 0);
+            assert!(pool.failed(&id, true));
+            drop(p);
+            assert_eq!((c.live(), c.kept()), (0, 0));
+            for _ in 0..=rules.rest {
+                assert!(pool.place(rules.least, || unreachable!()).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn budgets_use_fresh_aligned_slots_and_separate_limits() {
         let card = counts();
         let mapped = counts();
@@ -474,8 +668,8 @@ mod tests {
         assert_eq!(Kind::ListMapped.pool(), crate::hostmem::Pool::Bind);
         assert_eq!(Kind::ListCard.pool(), crate::hostmem::Pool::Bind);
         assert_eq!(Kind::Card.pool(), crate::hostmem::Pool::Copies);
-        assert_eq!(Kind::ListMapped.width(), LIST_BYTES);
-        assert_eq!(Kind::Card.width(), SLOT);
+        assert!(Kind::ListMapped.accepts(LIST_BYTES));
+        assert!(Kind::Card.accepts(SLOT));
     }
 
     #[test]

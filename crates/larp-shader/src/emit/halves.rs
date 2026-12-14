@@ -34,7 +34,9 @@ impl<'a> Lower<'a> {
         (rp.root == RootType::Table && a.dynamic.is_none())
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
+}
 
+impl super::Readers {
     /// Whether every use of `value`, a typed buffer load's result, reads
     /// one 16-bit half of it as a half float: a `v_cvt_f32_f16` source, or
     /// a `v_fma_mix*` source whose `op_sel_hi` bit is set. A use is a read
@@ -42,57 +44,56 @@ impl<'a> Lower<'a> {
     /// register under EXEC reads the old value only to keep it in the lanes
     /// it leaves alone); a phi carries the value on, and its own uses
     /// count. False without a use.
-    pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
-        let p = self.x.p;
+    fn read_only_as_halves(&self, p: &crate::ir::Program, value: Value) -> bool {
         let mut used = false;
         let mut seen = HashSet::from([value]);
         let mut todo = vec![value];
         while let Some(value) = todo.pop() {
-            for b in &p.blocks {
-                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
-                    if seen.insert(phi.value) {
-                        todo.push(phi.value);
-                    }
+            // The index includes implicit reads of a destination's previous
+            // value under EXEC. Only explicit operands count below, as before.
+            for &phi in self.phis.get(&value).into_iter().flatten() {
+                if seen.insert(phi) {
+                    todo.push(phi);
                 }
-                for i in &b.insts {
-                    if !i.reads.iter().any(|r| r.1 == value) {
-                        continue;
-                    }
-                    let operands = crate::ir::operand_reads(p, i);
-                    let regs: Vec<Reg> = i
-                        .reads
-                        .iter()
-                        .filter(|r| r.1 == value && operands.contains(&r.0))
-                        .map(|r| r.0)
-                        .collect();
-                    if regs.is_empty() {
-                        continue;
-                    }
-                    used = true;
-                    let Fields::Valu(v) = &i.fields else {
-                        return false;
-                    };
-                    match i.name() {
-                        "v_cvt_f32_f16" => {}
-                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                            let whole = v.src.iter().enumerate().any(|(k, op)| {
-                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
-                                    && v.opsel_hi >> k & 1 == 0
-                            });
-                            if whole {
-                                return false;
-                            }
+            }
+            for &(b, at) in self.insts.get(&value).into_iter().flatten() {
+                let i = &p.blocks[b].insts[at];
+                let operands = crate::ir::operand_reads(p, i);
+                let regs: Vec<Reg> = i
+                    .reads
+                    .iter()
+                    .filter(|r| r.1 == value && operands.contains(&r.0))
+                    .map(|r| r.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                used = true;
+                let Fields::Valu(v) = &i.fields else {
+                    return false;
+                };
+                match i.name() {
+                    "v_cvt_f32_f16" => {}
+                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                        let whole = v.src.iter().enumerate().any(|(k, op)| {
+                            matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
+                                && v.opsel_hi >> k & 1 == 0
+                        });
+                        if whole {
+                            return false;
                         }
-                        _ => return false,
                     }
+                    _ => return false,
                 }
             }
         }
         used
     }
+}
 
+impl Lower<'_> {
     /// Whether `inst` is a format load of whole dwords (not d16) whose
-    /// every channel is read only as halves ([`Self::read_only_as_halves`]).
+    /// every channel is read only as halves ([`super::Readers::read_only_as_halves`]).
     /// Not a `tbuffer` load: its format is the instruction's, not the
     /// view's, and it is lowered as a raw read with that format's
     /// conversion.
@@ -113,7 +114,7 @@ impl<'a> Lower<'a> {
         };
         (0..count).all(|k| {
             inst.write(Reg::V(reg + k))
-                .is_some_and(|v| self.read_only_as_halves(v))
+                .is_some_and(|v| self.readers.read_only_as_halves(self.x.p, v))
         })
     }
 
@@ -178,5 +179,48 @@ impl<'a> Lower<'a> {
     pub(super) fn half_place(&self, src: &Source, inst: &Inst) -> Option<(u8, u32)> {
         self.table_place(src)
             .filter(|p| self.halves_only.contains(p) && self.moves_halves(inst))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Phi, Program};
+    use crate::resource::Resources;
+
+    // v_cvt_f32_f16 v1, v0, followed by the instruction supplied by the test.
+    fn conversion(then: u32) -> Program {
+        let words = [0x7e02_1700u32, then, 0xbf81_0000];
+        let p = crate::ir::build(&words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(), false, 4).unwrap();
+        assert_eq!(p.blocks[0].insts[0].name(), "v_cvt_f32_f16");
+        p
+    }
+
+    #[test]
+    fn old_destination_is_not_a_numeric_use() {
+        let p = conversion(0x7e00_0302); // v_mov_b32 v0, v2
+        let v = p.blocks[0].insts[0].read(Reg::V(0)).unwrap();
+        let i = &p.blocks[0].insts[1];
+        assert_eq!(i.read(Reg::V(0)), Some(v));
+        let r = super::super::Readers::of(&p, &Resources::default());
+        assert!(r.read_only_as_halves(&p, v));
+        assert!(!r.read_only_as_halves(&p, i.write(Reg::V(0)).unwrap()));
+    }
+
+    #[test]
+    fn follow_a_loop_join_once_and_check_every_consumer() {
+        let mut p = conversion(0x7e04_0301); // v_mov_b32 v2, v1
+        let v = p.blocks[0].insts[0].read(Reg::V(0)).unwrap();
+        let arg = Value(100);
+        p.blocks[0].phis.push(Phi { reg: Reg::V(0), value: v, args: vec![arg, v] });
+        let r = super::super::Readers::of(&p, &Resources::default());
+        assert!(r.read_only_as_halves(&p, arg));
+        assert_eq!(r.phi_at[&v], (0, 0));
+        let mut both = conversion(0x7e04_0300); // v_mov_b32 v2, v0
+        let v = both.blocks[0].insts[0].read(Reg::V(0)).unwrap();
+        both.blocks[0].phis.push(Phi { reg: Reg::V(0), value: v, args: vec![arg, v] });
+        let r = super::super::Readers::of(&both, &Resources::default());
+        assert!(!r.read_only_as_halves(&both, arg));
     }
 }

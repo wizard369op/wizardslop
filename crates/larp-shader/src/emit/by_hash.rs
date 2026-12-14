@@ -529,6 +529,24 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(8);
         any = true;
     }
+    if super::probe_grid(h) {
+        f.u64(13);
+        any = true;
+    }
+    if super::tile_loops(h) {
+        f.u64(14);
+        any = true;
+    }
+    // `LARP_LEGACY_NONZERO`: the same predicate as the clean-up's
+    if super::legacy_nonzero(h) {
+        f.u64(15);
+        any = true;
+    }
+    // `LARP_SCALAR_HOT`: the same predicate as `Shader::new`'s
+    if super::scalar_hot(h) {
+        f.u64(16);
+        any = true;
+    }
     if super::matrix_round(h) {
         f.u64(9);
         any = true;

@@ -52,9 +52,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/grid.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/bitcode/probes.rs"),
+        include_str!("emit/bitcode/tiles.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -106,3 +108,13 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     "LARP_SIZE_HANDLE",
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn targeted_bitcode_sources_are_fingerprinted() {
+        for source in [include_str!("emit/bitcode/grid.rs"), include_str!("emit/bitcode/tiles.rs")] {
+            assert_eq!(super::sources().iter().filter(|s| **s == source).count(), 1);
+        }
+    }
+}

@@ -578,6 +578,8 @@ namespace LarpSlop
             set["compatibilityMode"] = Switches.CompatibilityMode(store);
             set["hasRx7900Xt"] = Catalog.Find(Switches.XtTuning) != null && Compat.HasRx7900Xt(pcFacts);
             set["rx7900XtTuning"] = Switches.Rx7900XtTuning(store);
+            set["hasSpeedUps"] = Switches.HasSpeedUps();
+            set["speedUps"] = Switches.SpeedUps(store);
             set["minimizeOnPlay"] = store.Flag("minimize_on_play", true);
             set["audioLock"] = store.Flag("audio_lock", false);
             set["dspConvolveOff"] = store.Flag("dsp_convolve_off", false);
@@ -856,6 +858,10 @@ namespace LarpSlop
                     if (Catalog.Find(Switches.XtTuning) == null) return "This engine does not support RX 7900 XT optimizations.";
                     store.Set("rx_7900_xt_tuning", value is bool && (bool)value);
                     break;
+                case "speedUps":
+                    if (!Switches.HasSpeedUps()) return "This engine does not support the speed-ups.";
+                    store.Set("speed_ups", value is bool && (bool)value);
+                    break;
                 case "audioLock": store.Set("audio_lock", value is bool && (bool)value); break;
                 case "dspConvolveOff": store.Set("dsp_convolve_off", value is bool && (bool)value); break;
                 case "agilitySystem": store.Set("agility_system", value is bool && (bool)value); break;
@@ -1091,7 +1097,8 @@ namespace LarpSlop
         }
 
         // Which upscalers larp finds here (Switches.Upscalers, Switches.Xess): {fsr, dlss, xess}; DLSS needs the PC check's RTX card.
-        // dlssFg: DLSS frame generation's model too (Switches.DlssFrameGeneration).
+        // dlssFg: DLSS frame generation's model too (Switches.DlssFrameGeneration); xessFg: Intel's XeSS frame generation
+        // runtime, libxess_fg.dll with libxell.dll (Switches.XessFrameGeneration).
         Dictionary<string, object> UpscalersFound()
         {
             Compat.Facts f = pcFacts;
@@ -1103,6 +1110,8 @@ namespace LarpSlop
             d["fsr"] = fsr;
             d["dlss"] = dlss;
             d["xess"] = Switches.Xess(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists, release != null ? release.Root : null);
+            d["xessFg"] = Switches.XessFrameGeneration(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists,
+                                                       release != null ? release.Root : null);
             // DLSS frame generation's model (Settings, Display: 3x and 4x are DLSS's alone; FSR makes one picture, 2x)
             d["dlssFg"] = Switches.DlssFrameGeneration(store.Text("extra", ""), Environment.GetEnvironmentVariable, File.Exists,
                                                        release != null ? release.Root : null, game != null ? game.Dir : null, rtx);

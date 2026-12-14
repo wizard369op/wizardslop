@@ -2192,7 +2192,9 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns. With
     /// `LARP_COPY_SLAB=card` or `both`, one of 64 KiB is placed in a heap
     /// shared with others, in a range never placed before
-    /// (`crate::copyslab`), else committed.
+    /// (`crate::copyslab`). `LARP_LOAD_SLAB=objects` or `both` uses a
+    /// separate pool for 128 KiB through 2 MiB. All other sizes and any
+    /// refused placements keep their own committed buffer.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         use crate::made::times;
         let (start, len) = (object.start as u64, object.len as u64);
@@ -2200,11 +2202,12 @@ impl Shadow {
         let mut clock = times::begin();
         let (buffer, slab) = match crate::copyslab::card_buffer(size) {
             Some((buffer, placed)) => {
-                times::end(clock, times::Class::CardSlab, size, true);
+                let class = if size == 1 << 16 { times::Class::CardSlab } else { times::Class::MediumSlab };
+                times::end(clock, class, size, true);
                 (buffer, Some(placed))
             }
             None => {
-                if clock.is_some() && crate::copyslab::eligible(crate::copyslab::Kind::Card, size) {
+                if clock.is_some() && crate::copyslab::eligible(crate::copyslab::upload_kind(size), size) {
                     times::declined(&mut clock);
                 }
                 (host()?.uav_buffer_timed(crate::hostmem::Pool::Copies, size, clock)?, None)

@@ -406,6 +406,13 @@
   }
   if (hash === 'settings-display-fg') { state.settings.upscalers = { fsr: true, dlss: false, xess: true, dlssFg: false }; CTL.picture = { frame_generation: '4x' }; }
   if (hash === 'settings-display-fg-dlss') { state.settings.upscalers = { fsr: true, dlss: true, xess: true, dlssFg: true }; CTL.picture = { frame_generation: '4x' }; }
+  // FSR 4 upscaling with XeSS frame generation picked on an RDNA 3 card without DLSS: the generator row is offered for
+  // XeSS's runtime alone (libxess_fg.dll and libxell.dll in xess\)
+  if (hash === 'settings-display-fg-xess') {
+    state.settings.upscalers = { fsr: true, dlss: false, xess: true, dlssFg: false, xessFg: true };
+    state.settings.cardGen = 'rdna3'; state.settings.fsrVersion = '4';
+    CTL.picture = { upscaler: 'fsr', frame_generation: '2x', frame_generator: 'xess' };
+  }
   // the most compile threads picked, or those the memory fits; and a count the Extra switches set over it
   if (hash === 'settings-caches-memory') { state.settings.compileThreads = 'memory'; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }
   if (hash === 'settings-caches-max' || hash === 'settings-caches-extra') { state.settings.compileThreads = 'max'; state.caches.pipelines = 6.9e9; state.caches.shaders = 3.9e9; }

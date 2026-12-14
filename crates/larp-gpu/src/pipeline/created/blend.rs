@@ -2,13 +2,16 @@
 //! driver compile at the first draw. Look for switches between two
 //! states that the title has already made on another material. Warm a
 //! few more such pairs for their disk blobs only. Neither these guesses
-//! nor their failures are title creations.
+//! nor their failures are title creations. The optional targets pass
+//! uses remaining slots to anticipate a change of render targets.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use larp_shader::{Container, FourCC};
 
 use super::{Listed, ListedShaders};
+
+mod targets;
 
 const LIMIT: usize = 128;
 const WIDE_LIMIT: usize = 384;
@@ -59,6 +62,91 @@ fn state(s: &[(u32, Vec<u8>)]) -> Option<(&[u8], [&[u8]; 7])> {
 type Pair<'a> = (&'a str, &'a str);
 type Blends<'a> = BTreeMap<&'a [u8], BTreeMap<Pair<'a>, usize>>;
 
+/// Keep today's searches unchanged. "family" can use spare slots in
+/// the wide queue for a second entry name in the same shader family.
+/// "targets" adds guesses for render target changes within that budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Search {
+    Exact,
+    Wide,
+    Family,
+    Targets,
+}
+
+impl Search {
+    pub(crate) fn parse(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("1") => Some(Self::Exact),
+            Some("wide") => Some(Self::Wide),
+            Some("family") => Some(Self::Family),
+            Some("targets") => Some(Self::Targets),
+            _ => None,
+        }
+    }
+}
+
+type Outputs<'a> = BTreeMap<(&'a [u8], &'a str, [&'a [u8]; 7]), Blends<'a>>;
+type Transitions<'a> = BTreeSet<(&'a [u8], &'a [u8])>;
+
+/// Only remove a generated suffix. Different named programs stay apart,
+/// including ones whose names differ by a trailing word or a digit.
+fn stem(name: &str) -> Option<&str> {
+    let (base, id) = name.strip_suffix("_Wrapped")?.rsplit_once('_')?;
+    (base.starts_with("PS_") && base.len() > 3 && id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(base)
+}
+
+/// One exact name must supply all six observations. Require the second
+/// state to have been recorded later for those pairs. The order is a
+/// prediction hint only. It never determines the state used by a draw.
+fn later(source: &BTreeMap<Pair<'_>, usize>, target: &BTreeMap<Pair<'_>, usize>) -> bool {
+    let mut pixels = BTreeSet::new();
+    let mut count = 0;
+    for (pair, first) in source {
+        if target.get(pair).is_some_and(|second| second > first) {
+            count += 1;
+            pixels.insert(pair.1);
+            if count >= 6 && pixels.len() >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Use the other name only to predict which two blends may co-occur.
+/// Both states must already exist on the receiving name. The original
+/// mesh and pixel pair stays together, and its output signature and
+/// every non-blend state byte must match the donor.
+fn extend(outputs: &Outputs<'_>, out: &mut Vec<(usize, usize)>) {
+    let mut transfers = BTreeMap::new();
+    for (&(signature, name, rest), blends) in outputs {
+        let Some(base) = stem(name) else { continue };
+        if !(2..=MAX_BLENDS).contains(&blends.len()) {
+            continue;
+        }
+        for (&from, source) in blends {
+            if source.len() < 6 {
+                continue;
+            }
+            for (&to, target) in blends {
+                if from != to && target.len() >= 6 && later(source, target) {
+                    transfers.entry((signature, base, rest)).or_insert_with(Transitions::new).insert((from, to));
+                }
+            }
+        }
+    }
+    for (&(signature, name, rest), blends) in outputs {
+        if out.len() >= WIDE_LIMIT {
+            return;
+        }
+        let Some(base) = stem(name) else { continue };
+        if let Some(hints) = transfers.get(&(signature, base, rest)) {
+            propose_with(blends, out, true, Some(hints));
+        }
+    }
+}
+
 /// Require repeated transitions when pooling evidence across interpolators.
 /// The two stages always stay together. The pixel program's entry name
 /// and complete output signature still match. Inputs to the pixel program
@@ -79,11 +167,14 @@ fn witnessed(source: &BTreeMap<Pair<'_>, usize>, target: &BTreeMap<Pair<'_>, usi
     false
 }
 
-/// Only try a target already used with three different pixel shaders.
-/// Require a witness for the exact transition in this family, a shader
-/// pair actually seen with both blends. Cap the cross product as well
-/// as the total jobs, even with a list from a different title.
 fn propose(blends: &Blends<'_>, out: &mut Vec<(usize, usize)>, wide: bool) {
+    propose_with(blends, out, wide, None);
+}
+
+/// Only try a target already used with three different pixel shaders.
+/// Cap the cross product as well as the total jobs. The final pass
+/// only tries transitions not covered by the wide search.
+fn propose_with(blends: &Blends<'_>, out: &mut Vec<(usize, usize)>, wide: bool, hints: Option<&Transitions<'_>>) {
     let limit = if wide { WIDE_LIMIT } else { LIMIT };
     if !(2..=MAX_BLENDS).contains(&blends.len()) {
         return;
@@ -97,7 +188,14 @@ fn propose(blends: &Blends<'_>, out: &mut Vec<(usize, usize)>, wide: bool) {
         // A pair may occur in several source states.
         let mut chosen = BTreeSet::new();
         for (other, source) in blends {
-            if other == blend || !witnessed(source, target, wide) {
+            if other == blend {
+                continue;
+            }
+            if let Some(hints) = hints {
+                if !hints.contains(&(*other, *blend)) || witnessed(source, target, true) {
+                    continue;
+                }
+            } else if !witnessed(source, target, wide) {
                 continue;
             }
             for (&pair, &index) in source {
@@ -119,8 +217,9 @@ pub(crate) fn plan(
     list: &[Listed],
     stored: &ListedShaders<'_>,
     replaced: impl Fn(&str, &str) -> bool,
-    wide: bool,
+    search: Search,
 ) -> Vec<(usize, usize)> {
+    let wide = search != Search::Exact;
     let mut signatures = HashMap::new();
     let mut get = |hash, stage| {
         *signatures.entry((hash, stage)).or_insert_with(|| {
@@ -157,6 +256,20 @@ pub(crate) fn plan(
         if out.len() >= WIDE_LIMIT {
             break;
         }
+    }
+    if matches!(search, Search::Family | Search::Targets) {
+        // Exact and wide often name the same recipe. Free that space
+        // before the last pass, without changing the order or removing
+        // any distinct job. The normal key check stays in queue_blends.
+        let mut seen = BTreeSet::new();
+        out.retain(|&(pair, donor)| {
+            let s = list[donor].state.as_deref().and_then(state);
+            seen.insert((&list[pair].shaders, s))
+        });
+        extend(&outputs, &mut out);
+    }
+    if search == Search::Targets {
+        targets::extend(list, stored, replaced, &mut out);
     }
     out
 }
@@ -264,45 +377,171 @@ mod tests {
     }
 
     #[test]
+    fn family_is_explicit_and_only_drops_a_generated_suffix() {
+        assert_eq!(Search::parse(None), None);
+        assert_eq!(Search::parse(Some("0")), None);
+        assert_eq!(Search::parse(Some("1")), Some(Search::Exact));
+        assert_eq!(Search::parse(Some("wide")), Some(Search::Wide));
+        assert_eq!(Search::parse(Some("family")), Some(Search::Family));
+        assert_eq!(Search::parse(Some("targets")), Some(Search::Targets));
+        assert_eq!(Search::parse(Some("targets ")), None);
+        assert_eq!(Search::parse(Some("wide ")), None);
+        assert_eq!(stem("PS_Glass_2_0123abcd_Wrapped"), Some("PS_Glass_2"));
+        for bad in [
+            "_Wrapped",
+            "PS__01234567_Wrapped",
+            "MS_Glass_abcdef01_Wrapped",
+            "PS_Glass_0123456_Wrapped",
+            "PS_Glass_0aBcdefG_Wrapped",
+            "PS_Glass_01234567",
+        ] {
+            assert_eq!(stem(bad), None);
+        }
+    }
+
+    fn observed() -> Blends<'static> {
+        let original = BTreeMap::from([
+            (("m1", "p1"), 0),
+            (("m2", "p1"), 1),
+            (("m3", "p2"), 2),
+            (("m4", "p2"), 3),
+            (("m5", "p3"), 4),
+            (("m6", "p3"), 5),
+        ]);
+        let later = original.iter().map(|(&p, &i)| (p, i + 6)).collect();
+        let mut blends = Blends::new();
+        blends.insert(&[0], original);
+        blends.insert(&[1], later);
+        blends
+    }
+
+    fn second_name() -> Blends<'static> {
+        let mut blends = Blends::new();
+        blends.insert(&[0], BTreeMap::from([(("a", "q0"), 12), (("b", "q1"), 13)]));
+        blends.insert(&[1], BTreeMap::from([(("a", "q2"), 14), (("b", "q3"), 15), (("c", "q4"), 16)]));
+        blends
+    }
+
+    #[test]
+    fn one_name_must_supply_the_evidence_in_order() {
+        let history = observed();
+        let before = &history[&[0][..]];
+        let after = &history[&[1][..]];
+        assert!(later(before, after));
+        assert!(!later(after, before));
+        assert!(!later(before, before));
+        let mut partial = after.clone();
+        partial.insert(("m6", "p3"), 2);
+        assert!(!later(before, &partial));
+
+        let mut outputs = Outputs::new();
+        let rest: [&[u8]; 7] = [&[1]; 7];
+        outputs.insert((&[2], "PS_Lamps_11111111_Wrapped", rest), observed());
+        outputs.insert((&[2], "PS_Lamps_22222222_Wrapped", rest), second_name());
+        let mut out = Vec::new();
+        extend(&outputs, &mut out);
+        // Use the donor from the second name, never the first.
+        assert_eq!(out, [(12, 14), (13, 14)]);
+        out = vec![(0, 0); WIDE_LIMIT - 1];
+        extend(&outputs, &mut out);
+        assert_eq!(out.len(), WIDE_LIMIT);
+        assert_eq!(out.last(), Some(&(12, 14)));
+    }
+
+    #[test]
+    fn changing_the_signature_name_or_other_state_breaks_the_link() {
+        let rest: [&[u8]; 7] = [&[1]; 7];
+        let mut different = rest;
+        different[4] = &[5];
+        for (sig, name, state) in [
+            ([9], "PS_Lamps_22222222_Wrapped", rest),
+            ([2], "PS_Glass_22222222_Wrapped", rest),
+            ([2], "PS_Lamps_22222222_Wrapped", different),
+        ] {
+            let mut outputs = Outputs::new();
+            outputs.insert((&[2], "PS_Lamps_11111111_Wrapped", rest), observed());
+            outputs.insert((&sig, name, state), second_name());
+            let mut out = Vec::new();
+            extend(&outputs, &mut out);
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn no_rare_targets_no_invented_states_and_no_existing_pairs() {
+        let mut b = second_name();
+        let hints = Transitions::from([(&[0][..], &[1][..])]);
+        b.get_mut(&[1][..]).unwrap().remove(&("c", "q4"));
+        let mut out = Vec::new();
+        propose_with(&b, &mut out, true, Some(&hints));
+        assert!(out.is_empty());
+        let mut b = second_name();
+        b.get_mut(&[1][..]).unwrap().insert(("b", "q1"), 17);
+        propose_with(&b, &mut out, true, Some(&hints));
+        assert_eq!(out, [(12, 14)]);
+        b.remove(&[0][..]);
+        out.clear();
+        propose_with(&b, &mut out, true, Some(&hints));
+        assert!(out.is_empty());
+    }
+
+    #[test]
     #[ignore = "read-only replay using LARP_LIST_BENCH_DIR with a private pipeline cache"]
     fn replay_blend_tail() {
         use super::super::{FILE, SHADERS_FILE, parse};
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
         let list = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
-        let stored = ListedShaders::new(&bytes);
-        for (count, wide) in [1, 2, 154, 0].into_iter().flat_map(|count| [(count, false), (count, true)]) {
+        let mut stored = ListedShaders::new(&bytes);
+        let replacements = std::env::var_os("LARP_SHADER_REPLACE").is_some();
+        if replacements {
+            crate::shader_replace::open().unwrap();
+        }
+        let replaced = |hash: &str, stage: &str| replacements && crate::shader_replace::available(hash, stage);
+        let keys: Vec<_> = list.iter().map(Listed::key).collect();
+        for count in [1, 2, 3, 7, 32, 100, 154, 354, 0] {
             let Some(at) = list.len().checked_sub(count) else { continue };
-            let (prefix, tail) = list.split_at(at);
-            let now = std::time::Instant::now();
-            let jobs = plan(prefix, &stored, |_, _| false, wide);
-            let elapsed = now.elapsed();
-            let keys: BTreeSet<_> = jobs
-                .iter()
-                .map(|&(pair, state)| {
-                    let shaders = prefix[pair].shaders.clone();
-                    let state = prefix[state].state.clone();
-                    Listed { shaders, state }.key()
-                })
-                .collect();
-            let hits: Vec<_> = tail
-                .iter()
-                .enumerate()
-                .filter_map(|(i, item)| {
-                    let key = item.key();
-                    keys.contains(&key).then_some((at + i, key))
-                })
-                .collect();
-            println!(
-                "prefix {at}, wide {wide}, jobs {}, keys {}, plan {elapsed:?}, predicted {hits:?}",
-                jobs.len(),
-                keys.len()
-            );
-            assert!(jobs.len() <= if wide { WIDE_LIMIT } else { LIMIT });
-            assert!(plan(prefix, &stored, |_, _| true, wide).is_empty());
-            if wide {
-                let exact = plan(prefix, &stored, |_, _| false, false);
-                assert!(jobs.starts_with(&exact));
+            let prefix = &list[..at];
+            let known: BTreeSet<_> = keys[..at].iter().collect();
+            let mut previous = BTreeSet::new();
+            for search in [Search::Exact, Search::Wide, Search::Family, Search::Targets] {
+                let now = std::time::Instant::now();
+                let jobs = plan(prefix, &stored, replaced, search);
+                let elapsed = now.elapsed();
+                let planned: BTreeSet<_> = jobs
+                    .iter()
+                    .filter_map(|&(pair, state)| {
+                        let shaders: Vec<_> = prefix[pair]
+                            .shaders
+                            .iter()
+                            .map(|(stage, hash)| stored.resolve(stage, hash))
+                            .collect::<Option<_>>()?;
+                        if crate::pipeline::skipped_shader(&shaders).is_some() {
+                            return None;
+                        }
+                        let job = crate::pipeline::make::Pending::new(shaders, Some(prefix[state].graphics()?));
+                        Some(job.key().to_owned())
+                    })
+                    .filter(|k| !known.contains(k))
+                    .collect();
+                let hits: Vec<_> = keys[at..]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, key)| planned.contains(key).then_some((at + i, key)))
+                    .collect();
+                println!(
+                    "prefix {at}, search {search:?}, jobs {}, keys {}, plan {elapsed:?}, predicted {hits:?}",
+                    jobs.len(),
+                    planned.len()
+                );
+                let cap = match search {
+                    Search::Exact => LIMIT,
+                    Search::Wide | Search::Family | Search::Targets => WIDE_LIMIT,
+                };
+                assert!(jobs.len() <= cap);
+                assert!(plan(prefix, &stored, |_, _| true, search).is_empty());
+                assert!(planned.is_superset(&previous));
+                previous = planned;
             }
         }
     }

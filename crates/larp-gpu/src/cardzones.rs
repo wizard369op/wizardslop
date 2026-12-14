@@ -104,6 +104,8 @@ use windows::core::Interface;
 mod before;
 pub(crate) mod dma;
 pub(crate) mod episodes;
+pub(crate) mod mesh;
+mod overlap;
 mod programs;
 use before::{Before, Origin};
 
@@ -188,7 +190,7 @@ struct Stamps {
     back: ID3D12Resource,
     /// `back`, mapped for as long as it lives.
     at: *const u64,
-    /// The heap's timestamps: the bytes of half of `back`, over 8.
+    /// Timestamps per range. Optional mesh statistics follow both ranges.
     count: u32,
 }
 
@@ -201,6 +203,8 @@ struct Mark {
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
+    /// Optional queries paired with the recording and read-back of this list.
+    mesh: Option<Box<mesh::Samples>>,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -247,6 +251,9 @@ impl OnList {
         self.closed_ns.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        if let Some(s) = m.mesh.as_deref_mut() {
+            s.reset();
+        }
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -265,7 +272,7 @@ fn typed_stamps(count: u32, kind: windows::Win32::Graphics::Direct3D12::D3D12_QU
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 8 * 2,
+        Width: mesh::width(count, kind),
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -388,6 +395,9 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
             list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
+    }
+    if let Some(s) = m.mesh.as_deref() {
+        s.resolve(list, stamps);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
@@ -732,6 +742,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
+        if let Some(s) = m.mesh.as_deref() {
+            s.landed(stamps);
+        }
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -848,6 +861,7 @@ struct Span {
 struct Spans {
     parts: Vec<episodes::Part>,
     spans: Vec<Span>,
+    batch: Option<overlap::Batch>,
     reach: u64,
     last: Cow<'static, str>,
     submission: u64,
@@ -855,13 +869,21 @@ struct Spans {
 
 /// [`Spans`] per host queue.
 static SPANS: [Mutex<Spans>; 2] = [const {
-    Mutex::new(Spans { parts: Vec::new(), spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 })
+    Mutex::new(Spans {
+        parts: Vec::new(),
+        spans: Vec::new(),
+        batch: None,
+        reach: 0,
+        last: Cow::Borrowed(""),
+        submission: 0,
+    })
 }; 2];
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
 #[derive(Default)]
 struct Gaps {
+    overlap: Option<overlap::Estimate>,
     all: Sum,
     /// Between two lists of one submission.
     inside: Sum,
@@ -922,11 +944,13 @@ fn between(queue: usize, late: u64, copies: Option<&dma::Snapshot>) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
+    let mut gaps = Gaps::default();
     if queue == 0 && crate::hitch::on() {
+        let spans = &mut *spans;
         episodes::landed(spans.reach, spans.submission, &landed, &spans.parts, copies);
+        gaps.overlap = Some(overlap::Estimate::measure(&mut spans.batch, spans.reach, &landed, &spans.parts));
     }
     spans.parts.clear();
-    let mut gaps = Gaps::default();
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
@@ -1050,6 +1074,7 @@ pub(crate) fn report() {
     crate::hitch::streaming_window();
     crate::queues::report_waits(frames);
     crate::wcheap::report_locks(frames);
+    mesh::report();
     crate::submitzones::times::report(frames);
     let copies = dma::snapshot(frames);
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
@@ -1062,6 +1087,9 @@ pub(crate) fn report() {
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), copies.as_ref());
+        if let (Some(estimate), Some(hz)) = (&gaps.overlap, hz) {
+            estimate.report(frames, hz);
+        }
         let Some(Sums { names: sums, phases }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };

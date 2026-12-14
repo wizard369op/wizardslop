@@ -89,11 +89,14 @@ pub struct Bools {
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
+    implications: Map<(Bool, Bool), bool>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// Give later atoms smaller ranks only for the speculative join check.
+    latest_first: bool,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -130,6 +133,8 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// A speculative first check uses at most 1/32 of the normal node limit.
+const JOIN_CHECK_NODES: usize = 1 << 16;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -139,7 +144,36 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Set<Box<[u32]>>,
+    // Most descriptor proofs use at most four terms. Keep them inline so a large
+    // unsuccessful search does not allocate a small box at each case split.
+    short: Set<[u32; 4]>,
+    long: Set<Box<[u32]>>,
+}
+
+impl Meets {
+    fn short_key(terms: &[u32]) -> Option<[u32; 4]> {
+        // Both constants have already been removed. Every remaining code is
+        // at least four, so padding with zero cannot identify different sets.
+        let mut key = [0; 4];
+        key.get_mut(..terms.len())?.copy_from_slice(terms);
+        Some(key)
+    }
+
+    fn contains(&self, terms: &[u32]) -> bool {
+        match Self::short_key(terms) {
+            Some(key) => self.short.contains(&key),
+            None => self.long.contains(terms),
+        }
+    }
+
+    fn insert(&mut self, terms: &[u32]) {
+        if self.short.len() + self.long.len() < MAX_MEETS {
+            match Self::short_key(terms) {
+                Some(key) => self.short.insert(key),
+                None => self.long.insert(terms.into()),
+            };
+        }
+    }
 }
 
 impl Bools {
@@ -151,11 +185,27 @@ impl Bools {
             ],
             unique: Map::default(),
             memo: Map::default(),
+            implications: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            latest_first: false,
         }
+    }
+
+    /// Keep allocation across rounds of join analysis. Only the two
+    /// terminal nodes have the same identity in the next round.
+    fn reset(&mut self) {
+        self.nodes.truncate(2);
+        self.unique.clear();
+        self.memo.clear();
+        self.implications.clear();
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
+        self.latest_first = false;
     }
 
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
@@ -174,10 +224,12 @@ impl Bools {
             nodes: self.nodes.clone(),
             unique: self.unique.clone(),
             memo: Map::default(),
+            implications: Map::default(),
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            latest_first: self.latest_first,
         }
     }
 
@@ -194,7 +246,7 @@ impl Bools {
         let (v, lo, hi) = other.nodes[x.0 as usize];
         let lo = self.import(other, lo, memo);
         let hi = self.import(other, hi, memo);
-        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.ids[&other.atoms[other.ordinal(v)]];
         let var = self.mk(var, Bool::FALSE, Bool::TRUE);
         let r = self.ite(var, hi, lo);
         memo.insert(x, r);
@@ -205,14 +257,14 @@ impl Bools {
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
-        (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+        (v != TERMINAL).then(|| (self.atoms[self.ordinal(v)], lo, hi))
     }
 
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        vars.sort_unstable_by_key(|&v| self.ordinal(v));
+        vars.into_iter().map(|v| self.atoms[self.ordinal(v)]).collect()
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
@@ -231,11 +283,16 @@ impl Bools {
         vars
     }
 
+    fn ordinal(&self, rank: u32) -> usize {
+        (if self.latest_first { TERMINAL - 1 - rank } else { rank }) as usize
+    }
+
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);
-            (self.atoms.len() - 1) as u32
+            let ordinal = (self.atoms.len() - 1) as u32;
+            if self.latest_first { TERMINAL - 1 - ordinal } else { ordinal }
         });
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
@@ -244,18 +301,23 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        use std::collections::hash_map::Entry;
+        match self.unique.entry((v, lo, hi)) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(_)
+                if self.nodes.len() >= MAX_NODES
+                    || (self.latest_first && self.nodes.len() >= JOIN_CHECK_NODES) =>
+            {
+                self.overflow = true;
+                Bool::FALSE
+            }
+            Entry::Vacant(e) => {
+                let b = Bool(self.nodes.len() as u32);
+                self.nodes.push((v, lo, hi));
+                e.insert(b);
+                b
+            }
         }
-        if self.nodes.len() >= MAX_NODES {
-            // The caller fails once it sees `overflow`.
-            self.overflow = true;
-            return Bool::FALSE;
-        }
-        let b = Bool(self.nodes.len() as u32);
-        self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
-        b
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -379,7 +441,7 @@ impl Bools {
             }
         }
         work.truncate(end);
-        if seen.none.contains(&work[at..]) {
+        if seen.contains(&work[at..]) {
             work.truncate(at);
             return false;
         }
@@ -397,16 +459,38 @@ impl Bools {
                 break;
             }
         }
-        if !found && seen.none.len() < MAX_MEETS {
-            seen.none.insert(work[at..end].into());
+        if !found {
+            seen.insert(&work[at..end]);
         }
         work.truncate(at);
         found
     }
 
+    /// Check both cofactors of the earliest atom. We only need the answer.
+    /// Building a diagram for every counterexample can fill most of the
+    /// node table on large programs with nested branches.
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        if let Some(&answer) = self.implications.get(&(a, b)) {
+            return answer;
+        }
+        // A new uncached query past the cap falls back to the existing
+        // diagram operations, which also memoize shared subproblems.
+        if self.implications.len() >= MAX_NODES / 2 {
+            let nb = self.not(b);
+            return self.and(a, nb) == Bool::FALSE;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        let answer = self.implies(a0, b0) && self.implies(a1, b1);
+        self.implications.insert((a, b), answer);
+        answer
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -421,7 +505,7 @@ impl Bools {
         }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
+        let r = if self.born[self.ordinal(v)] >= from {
             self.or(lo, hi)
         } else {
             self.mk(v, lo, hi)
@@ -483,7 +567,7 @@ impl Bools {
             }
             let lo = go(s, lo, gone, memo);
             let hi = go(s, hi, gone, memo);
-            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            let r = if gone(s.born[s.ordinal(v)]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
             memo.insert(b, r);
             r
         }
@@ -687,6 +771,15 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
+    // A second order only pays for large programs with back edges.
+    if program.blocks.len() >= 256
+        && l.incoming
+            .iter()
+            .enumerate()
+            .any(|(s, edges)| edges.iter().any(|&(q, _)| l.index[s] <= l.index[q]))
+    {
+        l.discover_joins();
+    }
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -846,7 +939,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.reset();
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
@@ -863,6 +956,24 @@ impl<'a> Lanes<'a> {
         self.active.clear();
     }
 
+    // Tentatively check the first round of loop joins with the most
+    // recent variable at the root. Nested conditions then share their
+    // outer tests. Only the same value identities as in a regular failed
+    // round survive. All conditions and guards use the usual order.
+    // On overflow or nonconvergence, discard the entire attempt.
+    fn discover_joins(&mut self) {
+        self.b.latest_first = true;
+        self.masks_in_order();
+        if !self.b.overflow && let Ok(cond) = self.paths() {
+            let (wrong, derived) = self.check_joins(&cond);
+            if !self.b.overflow {
+                self.unresolved.extend(wrong);
+                self.derived_phis.extend(derived);
+            }
+        }
+        self.reset();
+    }
+
     /// Lane masks, branch conditions and forward-edge knowledge, block by
     /// block in reverse postorder; returns EXEC at each instruction reading it.
     fn masks_in_order(&mut self) -> Vec<Vec<Option<Bool>>> {
@@ -877,9 +988,16 @@ impl<'a> Lanes<'a> {
             self.masks.insert((lo, hi), Bool::TRUE);
             self.active.insert(lo);
         }
-        let mut execs: Vec<Vec<Option<Bool>>> =
-            p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
+        let checking = self.b.latest_first;
+        let mut execs: Vec<Vec<Option<Bool>>> = if checking {
+            Vec::new()
+        } else {
+            p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect()
+        };
         for n in 0..self.order.len() {
+            if checking && self.b.overflow {
+                break;
+            }
             let b = self.order[n];
             let mut c = if n == 0 { Bool::TRUE } else { Bool::FALSE };
             for k in 0..self.incoming[b].len() {
@@ -901,7 +1019,9 @@ impl<'a> Lanes<'a> {
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
-                    execs[b][i] = Some(e);
+                    if !checking {
+                        execs[b][i] = Some(e);
+                    }
                     now = Some(e);
                 }
                 self.step(inst, now);
@@ -1038,6 +1158,9 @@ impl<'a> Lanes<'a> {
             .iter()
             .enumerate()
             .map(|(n, block)| {
+                // Each vector instruction normally has the same EXEC as its
+                // neighbour. The block's incoming condition is fixed here.
+                let mut previous = None;
                 block
                     .insts
                     .iter()
@@ -1047,8 +1170,16 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) if b.implies(cond[n], e) => None,
-                        (&Some(e), _) => Some(b.given(e, cond[n])),
+                        (&Some(e), _) => {
+                            if let Some((old, guard)) = previous
+                                && old == e
+                            {
+                                return guard;
+                            }
+                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+                            previous = Some((e, guard));
+                            guard
+                        }
                     })
                     .collect()
             })
@@ -1165,6 +1296,10 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Lowering can clone this table. Keep the canonical nodes and their
+        // identities, but discard temporary queries from the analysis.
+        self.b.implications = Map::default();
+        self.b.memo = Map::default();
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -1750,5 +1885,188 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod implication_tests {
+    use super::*;
+
+    // Build every truth table over three ordered variables, including
+    // cases that skip a variable or reduce to one of the terminals.
+    fn function(b: &mut Bools, vars: &[Bool], truth: u8, prefix: usize) -> Bool {
+        let Some((&test, rest)) = vars.split_first() else {
+            return if (truth >> prefix) & 1 == 0 {
+                Bool::FALSE
+            } else {
+                Bool::TRUE
+            };
+        };
+        let lo = function(b, rest, truth, prefix * 2);
+        let hi = function(b, rest, truth, prefix * 2 + 1);
+        b.ite(test, hi, lo)
+    }
+
+    #[test]
+    fn implication_matches_all_three_variable_truth_tables() {
+        let mut b = Bools::new();
+        let vars = [0, 1, 2].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+        let functions: Vec<_> = (0..=u8::MAX)
+            .map(|t| function(&mut b, &vars, t, 0))
+            .collect();
+        let nodes = b.nodes.len();
+        for (i, &left) in functions.iter().enumerate() {
+            for (j, &right) in functions.iter().enumerate() {
+                assert_eq!(b.implies(left, right), i & !j == 0, "{i} implies {j}");
+            }
+        }
+        assert_eq!(b.nodes.len(), nodes);
+        assert!(!b.overflowed());
+    }
+
+    #[test]
+    fn failed_loop_hint_survives_without_any_of_its_masks() {
+        // The first iteration has all lanes. The back edge has the lanes in s0.
+        let words = [
+            0xbf82_0000u32, // jump to the header
+            0x7e04_0300,    // v_mov_b32 v2, v0
+            0xbefe_0300,    // s_mov_b32 exec_lo, s0
+            0xbf82_fffd,    // jump back to the header
+            0xbf81_0000,
+        ];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&code, false, 4).unwrap();
+        let mut plain = Lanes::new(&p).unwrap();
+        plain.masks_in_order();
+        let cond = plain.paths().unwrap();
+        let (wrong, derived) = plain.check_joins(&cond);
+        assert!(!wrong.is_empty());
+        plain.unresolved.extend(wrong);
+        plain.derived_phis.extend(derived);
+        plain.reset();
+
+        let mut fast = Lanes::new(&p).unwrap();
+        fast.discover_joins();
+        assert_eq!(fast.unresolved, plain.unresolved);
+        assert_eq!(fast.derived_phis, plain.derived_phis);
+        assert!(fast.masks.is_empty() && fast.other.is_empty() && fast.joins.is_empty());
+        assert!(!fast.b.latest_first && fast.b.nodes.len() == 2);
+        assert_eq!(fast.masks_in_order(), plain.masks_in_order());
+        assert_eq!(fast.paths().unwrap(), plain.paths().unwrap());
+        assert_eq!(fast.b.nodes, plain.b.nodes);
+    }
+
+    #[test]
+    fn exceeding_the_hint_limit_leaves_the_normal_budget_intact() {
+        let mut b = Bools::new();
+        b.latest_first = true;
+        for n in 2..JOIN_CHECK_NODES {
+            assert_ne!(b.atom(Atom::Lane(Value(n as u32)), n), Bool::FALSE);
+        }
+        assert!(!b.overflowed());
+        assert_eq!(b.atom(Atom::Uniform(Value(0)), 0), Bool::FALSE);
+        assert!(b.overflowed());
+        b.reset();
+        assert!(!b.overflowed() && !b.latest_first);
+        for n in 0..=JOIN_CHECK_NODES {
+            let x = b.atom(Atom::Lane(Value(n as u32)), n);
+            assert_eq!(b.nodes[x.0 as usize].0, n as u32);
+        }
+        assert!(!b.overflowed());
+    }
+
+    #[test]
+    fn a_join_check_agrees_in_both_orders() {
+        let mut early = Bools::new();
+        let mut late = Bools::new();
+        late.latest_first = true;
+        let make = |b: &mut Bools| {
+            let vars = [0, 1, 2].map(|i| b.atom(Atom::Lane(Value(i)), i as usize));
+            (0..=u8::MAX).map(|t| function(b, &vars, t, 0)).collect::<Vec<_>>()
+        };
+        let expected = make(&mut early);
+        let actual = make(&mut late);
+        let mut import = Map::default();
+        for (&a, &x) in expected.iter().zip(&actual) {
+            assert_eq!(early.support(a), late.support(x));
+            assert_eq!(early.import(&late, x, &mut import), a);
+            for k in 0..=3 {
+                let r = early.forget(a, k, &mut Map::default());
+                let q = late.forget(x, k, &mut Map::default());
+                assert_eq!(r, early.import(&late, q, &mut import));
+            }
+            for (&b, &y) in expected.iter().zip(&actual) {
+                assert_eq!(early.implies(a, b), late.implies(x, y));
+            }
+        }
+        assert!(!early.overflowed() && !late.overflowed());
+    }
+
+    #[test]
+    fn short_keys_keep_length_and_polarity() {
+        let mut m = Meets::default();
+        m.insert(&[4, 8]);
+        m.insert(&[4, 8, 9, 12]);
+        m.insert(&[4, 8, 9, 12, 17]);
+        m.insert(&[4, 8, 9, 12, 17]);
+        assert!(m.contains(&[4, 8]));
+        assert!(!m.contains(&[4, 9]));
+        assert!(!m.contains(&[4, 8, 9]));
+        assert!(m.contains(&[4, 8, 9, 12]));
+        assert!(m.contains(&[4, 8, 9, 12, 17]));
+        assert!(!m.contains(&[4, 8, 9, 12, 16]));
+        assert_eq!((m.short.len(), m.long.len()), (2, 1));
+    }
+
+    #[test]
+    fn shared_meet_cache_preserves_every_three_variable_intersection() {
+        let mut b = Bools::new();
+        let vars = [0, 1, 2].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+        let functions: Vec<_> = (0..=u8::MAX).map(|t| function(&mut b, &vars, t, 0)).collect();
+        let mut m = Meets::default();
+        for (i, &left) in functions.iter().enumerate() {
+            for (j, &right) in functions.iter().enumerate() {
+                let tests = [(left, true), (right, false), (left, true)];
+                assert_eq!(b.meet_seen(&tests, &mut m), i & !j != 0, "{i} with !{j}");
+            }
+        }
+        assert!(!m.short.is_empty());
+    }
+
+    #[test]
+    fn a_long_query_keeps_the_same_case_split_budget() {
+        let mut b = Bools::new();
+        let [x, y, z, w] = [0, 1, 2, 3].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+        let mut m = Meets::default();
+        let request = [(x, true), (y, true), (z, false), (w, false), (w, true)];
+        // Giving up must never store an unproved failure.
+        assert!(b.meet_within(&request, 1, &mut m));
+        assert!(m.short.is_empty() && m.long.is_empty());
+        assert!(!b.meet_seen(&request, &mut m));
+        assert!(!m.long.is_empty() && !m.short.is_empty());
+        assert!(!b.meet_within(&request, 1, &mut m));
+        assert!(b.meet_seen(&request[..4], &mut m));
+    }
+
+    #[test]
+    fn fresh_round_forgets_old_relationships() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Lane(Value(3)), 5);
+        let y = b.atom(Atom::Lane(Value(4)), 6);
+        let both = b.and(x, y);
+        assert!(b.implies(both, y));
+        assert!(!b.implications.is_empty());
+        b.overflow = true;
+        b.reset();
+        assert_eq!(b.nodes.len(), 2);
+        assert!(!b.overflowed());
+        assert!(b.implications.is_empty() && b.memo.is_empty() && b.unique.is_empty());
+        assert!(b.atoms.is_empty() && b.ids.is_empty() && b.born.is_empty());
+        let nx = b.atom(Atom::Uniform(Value(1)), 0);
+        let ny = b.atom(Atom::Uniform(Value(2)), 1);
+        let either = b.or(nx, ny);
+        assert_eq!((nx, ny, either), (x, y, both));
+        assert!(!b.implies(either, ny));
+        assert!(b.implies(ny, either));
     }
 }

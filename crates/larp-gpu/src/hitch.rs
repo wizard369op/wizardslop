@@ -136,6 +136,10 @@ pub(crate) enum K {
     PageClear,
     ViewChange,
     ViewBytes,
+    RtCommittedBytes,
+    RtCommittedNs,
+    RtScratchBytes,
+    RtStructuresBytes,
     RtCommitted,
 }
 
@@ -205,6 +209,10 @@ const NAMES: [&str; COLUMNS] = [
     "64 KiB pages requested cleared",
     "views mapped or unmapped",
     "bytes in those views",
+    "committed RT buffer bytes",
+    "ns making committed RT buffers",
+    "committed RT scratch bytes",
+    "committed RT structure bytes",
     "committed RT requests",
     // (Read from elsewhere.)
     "pipelines made or loaded",
@@ -351,6 +359,29 @@ struct State {
     /// Every time between presents.
     presents: presents::Presents,
     streaming: streaming::Windows,
+    accounted: Option<[u64; 9]>,
+}
+
+/// Instantaneous host-side accounting, not a driver residency query.
+/// Free space is already in the totals, and includes streamed free space.
+fn accounted_bytes(a: &crate::hostmem::Account) -> [u64; 9] {
+    use crate::hostmem::{Place, Pool};
+    let card = |p: Pool| a.pools[p as usize][Place::Card as usize];
+    [
+        a.total(Place::Card),
+        a.total(Place::Pc),
+        card(Pool::RayTracing),
+        card(Pool::Geometry),
+        card(Pool::Copies),
+        card(Pool::Textures),
+        card(Pool::Streamed),
+        a.free[Place::Card as usize],
+        a.streamed_free,
+    ]
+}
+
+fn net_bytes(current: [u64; 9], previous: [u64; 9]) -> [i64; 9] {
+    std::array::from_fn(|i| current[i] as i64 - previous[i] as i64)
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -410,6 +441,7 @@ pub(crate) fn frame(us: u32, end: Instant) {
     let Some(at) = threshold() else { return };
     let ms = us as f32 / 1000.0;
     let now = snapshot();
+    let bytes = crate::cardzones::times().then(|| accounted_bytes(&crate::hostmem::now()));
     crate::made::times::mark_presenter();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(|| {
@@ -422,11 +454,13 @@ pub(crate) fn frame(us: u32, end: Instant) {
             buffers: crate::made::times::Session::new(),
             presents: presents::Presents::new(),
             streaming: streaming::Windows::default(),
+            accounted: bytes,
         }
     });
     // (Private bytes and the working set may fall: a fall is a change of 0.)
     let values: [u64; COLUMNS] = std::array::from_fn(|i| now[i].saturating_sub(state.last[i]));
     state.last = now;
+    let previous = std::mem::replace(&mut state.accounted, bytes);
     if crate::cardzones::times() {
         state.streaming.add(us, &values);
     }
@@ -460,6 +494,15 @@ pub(crate) fn frame(us: u32, end: Instant) {
             working >> 20,
             free_physical() >> 20,
         );
+        if let (Some(current), Some(previous)) = (bytes, previous) {
+            let [card, pc, rt, geometry, copies, textures, streamed, free, stream_free] = net_bytes(current, previous);
+            tracing::info!(
+                target: "larp_gpu::hitch",
+                nth = state.over,
+                "host byte changes, card {card}, PC {pc}, RT {rt}, geometry {geometry}, copies {copies}, \
+                 textures {textures}, streamed {streamed}, free {free}, including streamed free {stream_free}"
+            );
+        }
         let usual: [u64; 2] = std::array::from_fn(|k| {
             let mut column: Vec<u64> = state.ring.iter().map(|f| f.buffers[k]).collect();
             median(&mut column)
@@ -532,9 +575,20 @@ mod tests {
     }
 
     #[test]
+    fn decreases_in_allocated_bytes_are_visible() {
+        let previous = [120, 100, 12, 10, 5, 20, 40, 30, 18];
+        let current = [100, 120, 10, 10, 4, 22, 41, 10, 0];
+        assert_eq!(net_bytes(current, previous), [-20, 20, -2, 0, -1, 2, 1, -20, -18]);
+    }
+
+    #[test]
     fn every_column_has_a_name() {
         assert_eq!(NAMES.len(), COLUMNS);
-        assert_eq!(OURS, 61);
+        assert_eq!(OURS, 65);
+        assert_eq!(NAMES[K::RtCommittedBytes as usize], "committed RT buffer bytes");
+        assert_eq!(NAMES[K::RtCommittedNs as usize], "ns making committed RT buffers");
+        assert_eq!(NAMES[K::RtScratchBytes as usize], "committed RT scratch bytes");
+        assert_eq!(NAMES[K::RtStructuresBytes as usize], "committed RT structure bytes");
         assert_eq!(NAMES[K::MapPagesNs as usize], "ns in physical page change requests");
         assert_eq!(NAMES[K::MipScratchBytes as usize], "zeroed mip scratch bytes");
         assert_eq!(NAMES[K::StorageScratch as usize], "storage destination bytes in mip scratch");

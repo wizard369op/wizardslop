@@ -102,21 +102,31 @@ enum Stop {
     Fail(ShaderError),
 }
 
-pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+/// None asks the initial compute attempt to try jump threading. The
+/// caller can always make the ordinary attempt with this hint disabled.
+pub(crate) fn lower(parts: &Parts, early_thread: bool) -> Result<Option<Lowered>, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
+    // Every retry uses the same program and descriptor analysis.
+    let readers = Readers::of(parts.p, parts.res);
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
-            Ok(l) => return Ok(l),
+        match Lower::new(parts, &readers, &bad, &ask, &together, &wavewise).run() {
+            Ok(l) => return Ok(Some(l)),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
                     });
+                }
+                // Most bad joins settle quickly. When an inactive mask
+                // propagates through a chain, a fresh lowering per join
+                // can take seconds before reaching the same fallback.
+                if try_uniform_edges(early_thread, why, bad.len(), MASK_OPS_ON_NUMBERS.get()) {
+                    return Ok(None);
                 }
             }
             Err(Stop::Ask(sites, held, own)) => {
@@ -209,12 +219,14 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
-/// Who reads each value of a program, and which descriptors each load's dwords make; built once
-/// per lowering for [`Lower::read_as_numbers`], which asks it at every descriptor load. Walking
-/// the whole program there instead (every phi until nothing changes, then every descriptor and
-/// every instruction) made the question grow with the square of the program's size: over half of
-/// all translation time.
+/// Value uses and definitions from one program. Retry decisions change how we emit a
+/// join, never its arguments or its readers. Share this index across all attempts for the
+/// same program, including the queries for numerical and half-float reads.
 struct Readers {
+    /// IR phi location by value.
+    phi_at: HashMap<Value, Site>,
+    /// First resource and sampler uses, needed only for descriptor loads.
+    uses: std::cell::OnceCell<DescriptorUses>,
     /// The phis a value is an argument of.
     phis: HashMap<Value, Vec<Value>>,
     /// The instructions that read a value.
@@ -226,12 +238,15 @@ struct Readers {
 impl Readers {
     fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
+            phi_at: HashMap::new(),
+            uses: std::cell::OnceCell::new(),
             phis: HashMap::new(),
             insts: HashMap::new(),
             taken: HashMap::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
+            for (i, phi) in block.phis.iter().enumerate() {
+                r.phi_at.insert(phi.value, (b, i));
                 for &a in &phi.args {
                     r.phis.entry(a).or_default().push(phi.value);
                 }
@@ -253,9 +268,81 @@ impl Readers {
     }
 }
 
+/// The first resource use of each scalar descriptor load, preferring a
+/// non-scalar instruction. A descriptor may pick several loads or use the
+/// same one twice. Preserve descriptor and leaf order within each class.
+#[derive(Default)]
+struct DescriptorUses {
+    resources: HashMap<Site, (Site, u8)>,
+    samplers: HashSet<Site>,
+}
+
+impl DescriptorUses {
+    fn collect(descriptors: &[crate::resource::Descriptor], scalar: impl Fn(Site) -> bool) -> Self {
+        let mut uses = Self::default();
+        for d in descriptors {
+            for src in d.source.leaves() {
+                let Source::Loaded { load, first } = *src else {
+                    continue;
+                };
+                match d.role {
+                    Role::Sampler => {
+                        uses.samplers.insert(load);
+                    }
+                    Role::Resource => {
+                        let current = uses.resources.entry(load).or_insert((d.site, first));
+                        if scalar(current.0) && !scalar(d.site) {
+                            *current = (d.site, first);
+                        }
+                    }
+                }
+            }
+        }
+        uses
+    }
+}
+
+const MAX_KNOWN: usize = 4;
+
+/// Which lane conditions have already been explored at a join.
+#[derive(Default)]
+struct JoinVisits {
+    short: HashMap<Value, Vec<Vec<(Bool, bool)>>>,
+    full: HashSet<(Value, [(Bool, bool); MAX_KNOWN])>,
+}
+
+impl JoinVisits {
+    fn enter(&mut self, value: Value, known: &[(Bool, bool)]) -> bool {
+        let short = self.short.entry(value).or_default();
+        if short
+            .iter()
+            .any(|prior| prior.iter().all(|c| known.contains(c)))
+        {
+            return false;
+        }
+        // A visit with four different conditions covers another visit
+        // only when their whole sets match. Put those in a hash table to
+        // avoid comparing thousands of paths pairwise. Sort only the key.
+        // Propagation must still forget the oldest condition first.
+        if let Ok(mut key) = <[_; MAX_KNOWN]>::try_from(known) {
+            key.sort_unstable();
+            if key.windows(2).all(|w| w[0] != w[1]) {
+                return self.full.insert((value, key));
+            }
+        }
+        short.push(known.to_vec());
+        true
+    }
+}
+
+fn try_uniform_edges(enabled: bool, why: Why, retries: usize, on_numbers: bool) -> bool {
+    enabled && why == MASK_ELSEWHERE && retries >= 4 && !on_numbers
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    readers: &'a Readers,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -269,10 +356,6 @@ struct Lower<'a> {
     /// The lane booleans as they are lowered ([`Self::boolean`]).
     reordered: Reordered,
     lane_bits: HashMap<Value, V>,
-    /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
-    /// Who reads each value, for [`Self::read_as_numbers`].
-    readers: Readers,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
@@ -2642,18 +2725,13 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
+        readers: &'a Readers,
         bad: &'a HashMap<Value, Why>,
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
     ) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -2940,6 +3018,7 @@ impl<'a> Lower<'a> {
         Lower {
             s,
             x,
+            readers,
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
@@ -2949,8 +3028,6 @@ impl<'a> Lower<'a> {
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
-            phi_at,
-            readers: Readers::of(p, x.res),
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
@@ -4086,7 +4163,7 @@ impl<'a> Lower<'a> {
 
     /// The DXIL form of an IR value.
     fn get(&mut self, v: Value) -> Result<Val, Why> {
-        if self.phi_at.contains_key(&v) {
+        if self.readers.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
         }
         // an operand of an instruction that makes a value of scalars: what the scalars made
@@ -4740,7 +4817,7 @@ impl<'a> Lower<'a> {
     fn mask_op_on_numbers(&mut self, v: Value, depth: u32) -> Option<V> {
         if let Some(&Val::I32(x)) = self.vals.get(&v) {
             // (A join read so is lowered as the number its paths bring.)
-            if self.phi_at.contains_key(&v) {
+            if self.readers.phi_at.contains_key(&v) {
                 self.read_phis.insert(v);
             }
             return Some(x);
@@ -5530,6 +5607,7 @@ impl<'a> Lower<'a> {
                     return Ok(v);
                 }
                 let &(b, i) = self
+                    .readers
                     .phi_at
                     .get(&id)
                     .ok_or("a lane-mask join without a phi")?;
@@ -7692,7 +7770,7 @@ impl<'a> Lower<'a> {
         {
             return true;
         }
-        let Some(&(b, i)) = self.phi_at.get(&v) else {
+        let Some(&(b, i)) = self.readers.phi_at.get(&v) else {
             return false;
         };
         if seen.contains(&v) {
@@ -8556,22 +8634,12 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
-        let by_scalar_load = |u: &(Site, u8)| {
-            matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
-        };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
+        let uses = self.readers.uses.get_or_init(|| {
+            DescriptorUses::collect(&x.res.descriptors, |(b, i)| {
+                matches!(x.p.blocks[b].insts[i].fields, Fields::Smem { .. })
+            })
+        });
+        let use_of = |of: Site| uses.resources.get(&of).copied();
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -8671,13 +8739,7 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
-            if sampler {
+            if uses.samplers.contains(&site) {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
@@ -9252,7 +9314,7 @@ impl<'a> Lower<'a> {
     /// reads the copy is not followed.
     fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
         let p = self.x.p;
-        let r = &self.readers;
+        let r = self.readers;
         // What the load writes, and every phi that merges one of those (the least set closed
         // under that).
         let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
@@ -14392,7 +14454,7 @@ impl<'a> Lower<'a> {
                         if let Some((Atom::Uniform(scc), lo, hi)) = self.x.st.bools.node(when)
                             && matches!((lo, hi), (Bool::FALSE, Bool::TRUE) | (Bool::TRUE, Bool::FALSE))
                             && self.def_block.get(&scc) == Some(&b)
-                            && !self.phi_at.contains_key(&scc)
+                            && !self.readers.phi_at.contains_key(&scc)
                             && let Some(&Val::Bit(x)) = self.vals.get(&scc)
                         {
                             // (`when` is the atom, or its opposite; `taken` here is where
@@ -14655,22 +14717,18 @@ impl<'a> Lower<'a> {
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
-        const MAX_KNOWN: usize = 4;
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        let mut seen = JoinVisits::default();
         while let Some((v, known)) = work.pop() {
-            let Some(&(b, i)) = self.phi_at.get(&v) else {
+            let Some(&(b, i)) = self.readers.phi_at.get(&v) else {
                 continue;
             };
-            let done = seen.entry(v).or_default();
-            // Known of fewer lanes than before: nothing new is live.
-            if done.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+            if !seen.enter(v, &known) {
                 continue;
             }
-            done.push(known.clone());
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
@@ -14714,7 +14772,11 @@ impl<'a> Lower<'a> {
                 }
                 live.insert((v, n));
                 let arg = p.blocks[b].phis[i].args[n];
-                if self.phi_at.contains_key(&arg) {
+                // Each directly read join already has an unconditional visit
+                // in the initial work list. Its empty condition covers every
+                // request we could enqueue here, even before it is popped.
+                // Keep the edge above. Skip only the redundant traversal.
+                if self.readers.phi_at.contains_key(&arg) && !self.read_phis.contains(&arg) {
                     work.push((arg, k));
                 }
             }
@@ -15001,6 +15063,126 @@ mod nearest_half_tests {
             for tail in [1, 0x1fff] {
                 check(0x7f80_0000 | (high << 13) | tail, 0x7e00 | high);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lowering_cost_tests {
+    use super::*;
+    use crate::resource::Descriptor;
+
+    #[test]
+    fn descriptor_uses_preserve_order_and_role() {
+        let a = (1, 0);
+        let b = (1, 1);
+        let c = (1, 2);
+        let load = |load, first| Source::Loaded { load, first };
+        let sources = [
+            Descriptor {
+                site: (0, 0),
+                role: Role::Resource,
+                source: load(a, 7),
+            },
+            Descriptor {
+                site: (1, 0),
+                role: Role::Sampler,
+                source: load(b, 0),
+            },
+            Descriptor {
+                site: (2, 0),
+                role: Role::Resource,
+                source: Source::Phi {
+                    block: 1,
+                    args: vec![
+                        Source::LanePhi {
+                            block: 0,
+                            args: vec![None, Some(load(a, 2)), Some(load(a, 3))],
+                        },
+                        load(b, 4),
+                        Source::Fetched { load: c, first: 5 },
+                    ],
+                },
+            },
+            Descriptor {
+                site: (3, 0),
+                role: Role::Resource,
+                source: load(a, 6),
+            },
+            Descriptor {
+                site: (0, 1),
+                role: Role::Resource,
+                source: load(c, 8),
+            },
+        ];
+        let scalar = |(block, _): Site| block == 0;
+        let uses = DescriptorUses::collect(&sources, scalar);
+        // First non-scalar instruction and its first matching leaf.
+        assert_eq!(uses.resources[&a], ((2, 0), 2));
+        assert_eq!(uses.resources[&b], ((2, 0), 4));
+        // A fetched leaf is not a scalar descriptor load.
+        assert_eq!(uses.resources[&c], ((0, 1), 8));
+        assert_eq!(uses.samplers, HashSet::from([b]));
+        assert_eq!(uses.resources.len(), 3);
+        let all_scalar = DescriptorUses::collect(&sources, |_| true);
+        assert_eq!(all_scalar.resources[&a], ((0, 0), 7));
+    }
+
+    #[test]
+    fn join_history_matches_the_linear_search() {
+        let choices = [
+            (Bool::FALSE, false),
+            (Bool::FALSE, true),
+            (Bool::TRUE, false),
+            (Bool::TRUE, true),
+        ];
+        // Test all full sets and permutations before shorter visits can
+        // subsume them. Conditions are opaque keys in this comparison.
+        let mut seen = JoinVisits::default();
+        let mut history: Vec<(Value, Vec<_>)> = Vec::new();
+        for len in (0..=MAX_KNOWN).rev() {
+            let mut paths = Vec::new();
+            for mut code in 0..4usize.pow(len as u32) {
+                let mut key = Vec::new();
+                for _ in 0..len {
+                    key.push(choices[code % 4]);
+                    code /= 4;
+                }
+                paths.push(key);
+            }
+            paths.sort_by_key(|p| std::cmp::Reverse(p.iter().collect::<HashSet<_>>().len()));
+            for key in paths {
+                for v in [Value(20), Value(30)] {
+                    let covered = history
+                        .iter()
+                        .any(|(prior, k)| *prior == v && k.iter().all(|c| key.contains(c)));
+                    assert_eq!(seen.enter(v, &key), !covered, "{v:?} {key:?}");
+                    if !covered {
+                        history.push((v, key.clone()));
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.full.len(), 2);
+        assert!(!seen.enter(Value(20), &choices));
+    }
+
+    #[test]
+    fn only_chain_failures_on_masks_can_try_threading_early() {
+        for count in 0..=110 {
+            assert_eq!(
+                try_uniform_edges(true, MASK_ELSEWHERE, count, false),
+                count >= 4
+            );
+            assert!(!try_uniform_edges(
+                true,
+                "a descriptor's address or format read as data",
+                count,
+                false
+            ));
+            assert!(!try_uniform_edges(true, LANE_MASK, count, false));
+            assert!(!try_uniform_edges(false, MASK_ELSEWHERE, count, false));
+            assert!(!try_uniform_edges(true, MASK_ELSEWHERE, count, true));
         }
     }
 }

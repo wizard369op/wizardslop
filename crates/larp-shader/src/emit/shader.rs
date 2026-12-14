@@ -372,6 +372,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        let hash = super::by_hash::current_hash();
         Shader {
             m,
             t: Types {
@@ -386,7 +387,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
-            scalar_loads: super::scalar_loads() && super::by_hash::current_hash() != super::PROBE_RAYS,
+            scalar_loads: (hash != super::PROBE_RAYS && super::scalar_loads()) || super::scalar_hot(hash),
             raw_max: super::raw_max(super::by_hash::current_hash()),
             table_offsets: super::table_offsets(),
             matrix_round: super::matrix_round(super::by_hash::current_hash()),
@@ -911,7 +912,10 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            // (`LARP_LEGACY_NONZERO`: a compute program alone, kind 5 below)
+            let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+            let nonzero = compute && super::legacy_nonzero(super::by_hash::current_hash());
+            self.m.optimise(passes, nonzero);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1248,7 +1252,14 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
-        let bitcode = self.m.write();
+        if super::probe_grid(super::by_hash::current_hash()) {
+            self.m.probe_grid();
+        }
+        let bitcode = if super::tile_loops(super::by_hash::current_hash()) {
+            self.m.tile_bitcode()
+        } else {
+            self.m.write()
+        };
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());

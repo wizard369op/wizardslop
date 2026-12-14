@@ -1605,34 +1605,44 @@
         '<span class="range"><input type="range" min="0" max="1" step="0.1" value="' + sharpN + '" data-in="sharp" data-key="sharp" data-dec="1" data-zero="Off" aria-labelledby="l-sharp"' +
         (shWhy || upOff ? ' disabled title="' + esc(shWhy || 'The upscaler is off.') + '"' : '') + '><output data-out="sharp" aria-hidden="true"></output></span>', upOff ? 'is-off' : '');
       // (frame generation, crates\larp-gpu\src\dlssfg.rs: FSR's makes one picture between frames (2x), DLSS's as many as the
-      // card's NGX offers, up to three (4x). The generator is the one picked; Automatic: DLSS where its frame generation is
-      // here (an RTX card and nvngx_dlssg.dll: up.dlssFg), else FSR. A picked generator that isn't here makes nothing: larp
-      // does not swap it for the other. A count above the generator's most runs at its most; the setting is kept as saved.)
-      const gen = pv('frame_generator'), dlssFg = !!(up.dlss && up.dlssFg), fsrFg = up.fsr !== false;
-      const runs = gen === 'dlss' || gen === 'fsr' ? gen : dlssFg ? 'dlss' : 'fsr';
+      // card's NGX offers, up to three (4x). XeSS's (crates\larp-gpu\src\xefg.rs) is Intel's own swap chain, made when the
+      // game starts, and makes as many as Intel's runtime offers on the card; it needs libxess_fg.dll and libxell.dll in
+      // xess\ (up.xessFg). The generator is the one picked; Automatic: DLSS where its frame generation is here (an RTX card
+      // and nvngx_dlssg.dll: up.dlssFg), else FSR. A picked generator that isn't here makes nothing: larp does not swap it
+      // for another. A count above the generator's most runs at its most; the setting is kept as saved.)
+      const gen = pv('frame_generator'), dlssFg = !!(up.dlss && up.dlssFg), fsrFg = up.fsr !== false, xessFg = !!up.xessFg;
+      const runs = gen === 'dlss' || gen === 'fsr' || gen === 'xess' ? gen : dlssFg ? 'dlss' : 'fsr';
       const noDlssFg = 'DLSS frame generation needs an NVIDIA RTX card and its model (nvngx_dlssg.dll) beside larp.exe or the DLSS model.';
       const noFsrFg = 'FSR frame generation needs the fsr folder that comes with LARPSLOP beside larp.exe. Download LARPSLOP again.';
-      const genWhy = runs === 'dlss' ? (dlssFg ? '' : noDlssFg) : (fsrFg ? '' : noFsrFg);
+      const noXessFg = 'XeSS frame generation needs libxess_fg.dll and libxell.dll in the xess folder that comes with LARPSLOP. Download LARPSLOP again.';
+      const genWhy = runs === 'dlss' ? (dlssFg ? '' : noDlssFg) : runs === 'xess' ? (xessFg ? '' : noXessFg) : (fsrFg ? '' : noFsrFg);
       const fgWhy = upOff ? 'Frame generation needs an upscaler: FSR, DLSS or XeSS.' : genWhy;
-      const manyWhy = fgWhy || (runs === 'fsr' ? 'FSR makes one picture between frames: 2x at most.' : '');
+      // (XeSS on a card that isn't Intel's: Intel's runtime makes one picture there, xess_fg_developer_guide, Requirements)
+      const gpuRow = rowsOf(s.compat).gpu, xessOne = runs === 'xess' && !!(gpuRow && gpuRow.vendorId) && gpuRow.vendorId !== '0x8086';
+      const manyWhy = fgWhy || (runs === 'fsr' ? 'FSR makes one picture between frames: 2x at most.'
+        : xessOne ? 'XeSS makes one picture between frames on AMD and NVIDIA cards: 2x at most (3x and 4x on Intel Arc).' : '');
       // (a saved count the generator can't make: kept, and said what runs instead)
       const fgNow = pv('frame_generation'), fgOn = fgNow !== 'default' && fgNow !== 'off';
       // Extra switches override the saved choices. pseg shows those values separately.
       const fgOverridden = px.frame_generation || px.frame_generator || px.upscaler;
       const fgRuns = !fgOn || fgOverridden ? '' : fgWhy ? 'Saved at ' + fgNow + '. ' + fgWhy
-                   : runs === 'fsr' && fgNow !== '2x' ? 'Saved at ' + fgNow + '. FSR can run at 2x at most.' : '';
+                   : runs === 'fsr' && fgNow !== '2x' ? 'Saved at ' + fgNow + '. FSR can run at 2x at most.'
+                   : xessOne && fgNow !== '2x' ? 'Saved at ' + fgNow + '. XeSS runs at 2x on this card.' : '';
       const fgRunsNote = fgRuns ? '<p class="snote">' + icon('bang') + '<span>' + esc(fgRuns + ' The setting is kept.') + '</span></p>' : '';
       h += pseg('frame_generation', 'Frame generation', [
         ['off', 'Off', ''], ['2x', '2x', 'One picture made between each two frames', fgWhy],
-        ['3x', '3x', 'Two pictures between each two frames, by DLSS where the card offers it', manyWhy],
-        ['4x', '4x', 'Three pictures between each two frames, by DLSS where the card offers it', manyWhy],
+        ['3x', '3x', 'Two pictures between each two frames, by DLSS or XeSS where the card offers it', manyWhy],
+        ['4x', '4x', 'Three pictures between each two frames, by DLSS or XeSS where the card offers it', manyWhy],
       ].map((x) => (fgNow === 'default' && x[0] === 'off' ? ['default'].concat(x.slice(1)) : x)),
         small('Makes pictures between the game’s frames: smoother motion, a little more delay. Works best from 40 fps up. ' +
-          'FSR supports 2x. DLSS supports up to 4x depending on the card and driver. F10 changes this in game.') + fgRunsNote);
-      // (both generators here, or a generator picked earlier: Automatic stays reachable)
-      if ((dlssFg && fsrFg) || gen !== 'default' || px.frame_generator) h += pseg('frame_generator', 'Frame generator', [
+          'FSR supports 2x. DLSS supports up to 4x depending on the card and driver; XeSS 2x on AMD and NVIDIA cards, up to 4x on Intel Arc. ' +
+          'F10 changes this in game.') + fgRunsNote);
+      // (two generators here, or a generator picked earlier: Automatic stays reachable. XeSS is never Automatic's pick.)
+      if ((dlssFg && fsrFg) || xessFg || gen !== 'default' || px.frame_generator) h += pseg('frame_generator', 'Frame generator', [
         ['default', 'Automatic', 'Uses DLSS when available, then FSR'], ['dlss', 'DLSS', '', dlssFg ? '' : noDlssFg], ['fsr', 'FSR', '', fsrFg ? '' : noFsrFg],
-      ], small('What makes the pictures between frames. Either works with either upscaler.'));
+        ['xess', 'XeSS', 'Intel XeSS frame generation: its own swap chain, made when the game starts', xessFg ? '' : noXessFg],
+      ], small('What makes the pictures between frames. Each works with any upscaler: FSR 4 upscaling with XeSS frame generation is fine. ' +
+          'XeSS takes over when the game starts; picked in F10, it waits for the next start.'));
       // (larp turns the game's own TAA off while FSR or DLSS upscales, unless the game's settings set it; on: LARP_KEEP_GAME_TAA=1)
       h += srow('Game’s own anti-aliasing', small('While FSR, DLSS or XeSS upscales the picture, the game’s own anti-aliasing (TAA) is off: the upscaler smooths the edges itself. ' +
         'On: the game’s own runs as well, as in earlier versions.'),
@@ -1809,6 +1819,13 @@
         if (compatibility) help = saved ? 'Paused by Compatibility mode. Turn that mode off to resume.' : 'Turn off Compatibility mode to try this setting.';
         h += srow(label, small(help), togHTML(saved && !compatibility, label,
           'data-act="tog" data-set="rx7900XtTuning"', 'rx7900XtTuning', compatibility));
+      }
+      if (set.hasSpeedUps) {
+        const label = 'Speed-ups';
+        let help = 'Faster lighting and probe shaders on AMD cards, and higher game priority while its window is in front. On by default. Turn it off if you see glitches or crashes. Changing this rebuilds a few shaders at the next start.';
+        if (compatibility) help = 'Paused by Compatibility mode. Turn that mode off to resume.';
+        h += srow(label, small(help), togHTML(!!set.speedUps && !compatibility, label,
+          'data-act="tog" data-set="speedUps"', 'speedUps', compatibility));
       }
       h += '<h4 class="sgrp">Your graphics card</h4>';
       h += '<div class="srow col"><div class="sk"><span class="nm">' + esc(CARD_GEN[gen] || 'Fixes for this card') + '</span>' +

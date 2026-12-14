@@ -464,6 +464,23 @@ namespace LarpSlop
             return larpDir != null && (exists(Path.Combine(larpDir, "xess", XessLibrary)) || exists(Path.Combine(larpDir, XessLibrary)));
         }
 
+        // Whether larp finds Intel's XeSS frame generation here (crates\larp-gpu\src\xefg.rs, folder): libxess_fg.dll and
+        // its latency library libxell.dll together, in the folder LARP_XESS_PATH names, else in xess\ beside larp.exe
+        // (LARPSLOP ships them there) or larp.exe's own folder. Whether the card takes it (Intel's runtime checks the
+        // device and driver; on cards other than Intel's it needs shader model 6.4) only the run says. It is a swap chain
+        // of Intel's, made at the game's start: picked or left, it takes effect at the next start.
+        public const string XessFgLibrary = "libxess_fg.dll", XellLibrary = "libxell.dll";
+        public static bool XessFrameGeneration(string extra, Func<string, string> environment, Func<string, bool> exists, string larpDir)
+        {
+            string at = null;
+            foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_XESS_PATH") at = p.Value;
+            if (at == null) at = environment("LARP_XESS_PATH");
+            at = (at ?? "").Trim().TrimEnd('\\', '/');
+            Func<string, bool> both = delegate (string dir) { return exists(Path.Combine(dir, XessFgLibrary)) && exists(Path.Combine(dir, XellLibrary)); };
+            if (at.Length > 0) return both(at);
+            return larpDir != null && (both(Path.Combine(larpDir, "xess")) || both(larpDir));
+        }
+
         // Settings, Display, FSR version: which of the FSR upscalers AMD's runtime offers larp asks for (crates\larp-gpu\
         // src\fsr.rs, pinned_version: a version's name, or its first numbers, as "3.1" for 3.1.6). With none picked the
         // runtime takes its newest. "4" requests the first 4.x provider AMD offers on this device, including RDNA 3.
@@ -661,6 +678,14 @@ namespace LarpSlop
         public static bool CompatibilityMode(Store store) { return Catalog.Find(Compatibility) != null && store.Flag("compatibility_mode", false); }
         public const string XtTuning = "LARP_RX_7900_XT_TUNING";
         public static bool Rx7900XtTuning(Store store) { return Catalog.Find(XtTuning) != null && store.Flag("rx_7900_xt_tuning", false); }
+        // Settings, Advanced, Performance, Speed-ups (on unless turned off): the six optimizations measured on an RX 7900 XTX
+        // (catalog.rs). Four are AMD shader translations that change only their own programs' cache keys; PLAY_PRIORITY
+        // raises the game's CPU priority while its window is in front. Paused by Compatibility mode and a safe launch;
+        // an Extra line for one of them wins, as for every switch.
+        public static readonly string[] SpeedUpSwitches = { "LARP_PROBE_GRID", "LARP_TILE_LOOPS", "LARP_PIXEL_ROUND",
+                                                            "LARP_PLAY_PRIORITY", "LARP_LEGACY_NONZERO", "LARP_SCALAR_HOT" };
+        public static bool HasSpeedUps() { foreach (string n in SpeedUpSwitches) if (Catalog.Find(n) == null) return false; return true; }
+        public static bool SpeedUps(Store store) { return HasSpeedUps() && store.Flag("speed_ups", true); }
 
         public static readonly string[][] Toggles = {
             new string[] { "skip_intro", "LARP_SKIP_INTRO" },
@@ -762,7 +787,11 @@ namespace LarpSlop
             if (KeepPlayingWhileCompiling(store)) e[PipelineSkip] = PipelineSkipMs;
             bool compatibility = CompatibilityMode(store);
             if (compatibility) e[Compatibility] = "1";
-            else if (Rx7900XtTuning(store)) e[XtTuning] = "1";
+            else
+            {
+                if (Rx7900XtTuning(store)) e[XtTuning] = "1";
+                if (SpeedUps(store)) foreach (string n in SpeedUpSwitches) e[n] = "1";
+            }
             if (dred || store.Flag("dred", false)) e[Dred] = "1";
             string ds = Dstorage(store);
             if (ds != DstorageDefault) e[DstorageGb] = ds;
@@ -982,6 +1011,29 @@ namespace LarpSlop
             profile.Set("extra", null);
             check("clean installation needs no manual switches", profile.Text("extra", "") == "" && !defaults.ContainsKey(Compatibility) &&
                   !defaults.ContainsKey("LARP_FRAME_SAMPLES") && !defaults.ContainsKey("LARP_UPSCALER") && !defaults.ContainsKey("LARP_FRAME_GENERATION"), null);
+            if (HasSpeedUps())
+            {
+                bool all = SpeedUps(profile) && profile.Raw("speed_ups") == null;
+                foreach (string n in SpeedUpSwitches) all &= Get(defaults, n) == "1";
+                check("speed-ups are on by default without saving a preference", all, null);
+                profile.Set("extra", "LARP_SCALAR_HOT=0");
+                check("an Extra line wins over one speed-up", Get(ForRun(profile, null, null, null, null), "LARP_SCALAR_HOT") == "0" &&
+                      Get(ForRun(profile, null, null, null, null), "LARP_PROBE_GRID") == "1", null);
+                profile.Set("extra", null);
+                profile.Set("compatibility_mode", true);
+                bool paused = true;
+                foreach (string n in SpeedUpSwitches) paused &= !ForRun(profile, null, null, null, null).ContainsKey(n);
+                check("compatibility pauses the speed-ups without losing the choice", paused && SpeedUps(profile), null);
+                profile.Set("compatibility_mode", null);
+                bool safe = true;
+                foreach (string n in SpeedUpSwitches) safe &= !ForRun(PlaySettings.Safe(profile), null, null, null, null).ContainsKey(n);
+                check("a safe launch leaves the speed-ups out", safe, null);
+                profile.Set("speed_ups", false);
+                bool none = !SpeedUps(profile);
+                foreach (string n in SpeedUpSwitches) none &= !ForRun(profile, null, null, null, null).ContainsKey(n);
+                check("speed-ups off sends none of them", none, null);
+                profile.Set("speed_ups", null);
+            }
             if (Catalog.Find(XtTuning) != null)
             {
                 check("XT tuning requires a choice on new and existing installations", !Rx7900XtTuning(profile) &&
@@ -1040,7 +1092,7 @@ namespace LarpSlop
                       Get(fallback, Compatibility) == "1" && !manual.ContainsKey(Compatibility), string.Join(", ", paused.ToArray()));
                 bool same = true;
                 foreach (KeyValuePair<string, string> pair in manual)
-                    if (!Catalog.Tuned(pair.Key)) same &= Get(fallback, pair.Key) == pair.Value;
+                    if (!Catalog.Tuned(pair.Key) && Array.IndexOf(SpeedUpSwitches, pair.Key) < 0) same &= Get(fallback, pair.Key) == pair.Value;
                 check("compatibility preserves graphics, diagnostics and player preferences", same && Get(fallback, "LARP_UPSCALER") == "xess" &&
                       Get(fallback, "LARP_FRAME_RATE") == "50" && Get(fallback, "LARP_RESOLUTION") == "2560x1440" && Get(fallback, PipelineSkip) == PipelineSkipMs, null);
                 check("compatibility warns about paused values", Note("LARP_RAW_MAX=1", null, true).Contains("Compatibility mode") &&
@@ -1183,6 +1235,20 @@ namespace LarpSlop
             envs.Clear(); files.Clear();
             files.Add(@"c:\ls\libxess.dll");
             check("xess: beside larp.exe", Xess("", envOf, has, @"C:\ls"), null);
+            files.Clear();
+            // XeSS frame generation: libxess_fg.dll and libxell.dll together, where libxess.dll is looked for
+            files.Add(@"c:\ls\xess\libxess_fg.dll");
+            check("xess fg: libxell.dll missing", !XessFrameGeneration("", envOf, has, @"C:\ls"), null);
+            files.Add(@"c:\ls\xess\libxell.dll");
+            check("xess fg: both in xess\\ beside larp.exe", XessFrameGeneration("", envOf, has, @"C:\ls") && !XessFrameGeneration("", envOf, has, null), null);
+            check("xess fg: LARP_XESS_PATH elsewhere", !XessFrameGeneration("LARP_XESS_PATH=E:\\x\\", envOf, has, @"C:\ls"), null);
+            files.Clear();
+            envs["LARP_XESS_PATH"] = @"E:\x";
+            files.Add(@"e:\x\libxess_fg.dll"); files.Add(@"e:\x\libxell.dll");
+            check("xess fg: LARP_XESS_PATH from the environment", XessFrameGeneration("", envOf, has, null), null);
+            envs.Clear(); files.Clear();
+            files.Add(@"c:\ls\libxess_fg.dll"); files.Add(@"c:\ls\libxell.dll");
+            check("xess fg: beside larp.exe", XessFrameGeneration("", envOf, has, @"C:\ls"), null);
             files.Clear();
             // DLSS frame generation's model: beside larp.exe, or in the DLSS model's folder (LARP_DLSS_PATH, else the first of
             // dlss\ and the game's folder that holds nvngx_dlss.dll); only on an RTX card. Without it 3x and 4x are not offered.

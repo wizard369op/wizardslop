@@ -54,6 +54,8 @@ pub(crate) enum Class {
     MappedSlab,
     ListCard,
     ListMapped,
+    MediumSlab,
+    ScratchSlab,
     /// A piece placed in a heap of ours (`crate::heaps`), mapped where the
     /// caller maps it.
     Piece,
@@ -73,6 +75,8 @@ const CLASS_NAMES: [&str; CLASSES] = [
     "mirrored copy, placed",
     "list budget, placed on card",
     "list budget, placed and mapped",
+    "medium uploaded copy, placed",
+    "GPU upload list scratch, placed",
     "piece of a heap of ours",
 ];
 
@@ -693,6 +697,8 @@ mod tests {
         Class::MappedSlab,
         Class::ListCard,
         Class::ListMapped,
+        Class::MediumSlab,
+        Class::ScratchSlab,
         Class::Piece,
     ];
 

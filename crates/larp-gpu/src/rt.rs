@@ -588,7 +588,8 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         return Some(made);
     }
     crate::made::at(what, size);
-    if crate::hitch::on() {
+    let timed = crate::hitch::on();
+    if timed {
         crate::hitch::add(crate::hitch::K::RtCommitted, 1);
     }
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -604,11 +605,24 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    let began = timed.then(std::time::Instant::now);
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
     };
+    if let Some(began) = began {
+        use crate::hitch::{K, add};
+        add(K::RtCommittedNs, began.elapsed().as_nanos() as u64);
+        if r.is_ok() && made.is_some() {
+            add(K::RtCommittedBytes, desc.Width);
+            if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+                add(K::RtStructuresBytes, desc.Width);
+            } else if what == "ray tracing scratch" {
+                add(K::RtScratchBytes, desc.Width);
+            }
+        }
+    }
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);

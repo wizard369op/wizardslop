@@ -3060,11 +3060,11 @@ impl State {
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
+        self.prepare_for(list, indexed, false, |_| {})
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool, ready: impl FnOnce(&HostPipeline)) -> bool {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -3094,6 +3094,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
+        ready(p);
         true
     }
 
@@ -5138,7 +5139,8 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true);
+        let mut event = None;
+        let ran = self.prepare_for(list, false, true, |p| event = crate::cardzones::mesh::pick(p, Some(x)));
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -5150,8 +5152,10 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let sample = event.and_then(|e| crate::cardzones::mesh::begin(list, e));
             // SAFETY: an open list with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            drop(sample);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6878,9 +6882,10 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        let mut event = None;
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            MESH => self.prepare_for(list, false, true, |p| event = crate::cardzones::mesh::pick(p, None)),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -6915,6 +6920,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let sample = event.and_then(|e| crate::cardzones::mesh::begin(list, e));
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6937,6 +6943,7 @@ impl State {
                 )
             }
         };
+        drop(sample);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

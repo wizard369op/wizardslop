@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 
+mod grid;
 pub mod opt;
 mod pairs;
 mod probes;
+mod tiles;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -1461,6 +1463,116 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+
+        // The whole of a scalar buffer instruction's reads as the lowering's
+        // `scalar_raw` makes them with a folded shift: the word's offset is
+        // added first (wrapping), then `scalar_read` takes as many of the
+        // words left as it can. Each word must be read at the byte the
+        // per-word form reads it at: `shifted`, then the raw limit.
+        let inline_end = last - reach;
+        assert_eq!(inline_end, 0xffc0);
+        let reference = |word: u32, shift: u32| word.checked_add(shift).unwrap_or(word).min(last);
+        let bases = [
+            0,
+            2,
+            4,
+            12,
+            inline_end - 16,
+            inline_end - 12,
+            inline_end - 8,
+            inline_end - 4,
+            inline_end,
+            inline_end + 4,
+            last - 16,
+            last - 4,
+            last,
+            last + 4,
+            0x8000_0000,
+            u32::MAX - 15,
+            u32::MAX - 11,
+            u32::MAX - 7,
+            u32::MAX - 3,
+            u32::MAX,
+        ];
+        // Prefixes of fewer than 16 bytes, offsets in the heap view, its reach,
+        // and (for the bound alone) a descriptor past it.
+        let shifts = [0, 4, 8, 12, 16, 0x40, 0x1000, 0x0012_3450, 0x4000_0000, reach - 16, reach - 4, reach, reach + 4, u32::MAX];
+        for base in bases {
+            let fixed = s.m.i32(base);
+            for addr in [fixed, offset] {
+                for count in [1, 2, 3, 4, 8, 16] {
+                    let mut reads = Vec::new();
+                    let mut k = 0;
+                    while k < count {
+                        let byte = if addr == fixed {
+                            s.m.i32(base.wrapping_add(4 * k))
+                        } else {
+                            let off = s.m.i32(4 * k);
+                            s.m.bin(s.entry, Bin::Add, addr, off)
+                        };
+                        let (load, n) = s.scalar_read(s.entry, h, bias, byte, count - k);
+                        assert!((1..=4).contains(&n));
+                        assert!(n <= count - k, "base {base:#x}, count {count}, word {k}: {n} words");
+                        let V::Inst(i) = load else { panic!() };
+                        let Op::Call(_, args) = &s.m.insts[i as usize].op else { panic!() };
+                        assert_eq!(s.m.int_value(args[4]), Some((1 << n) - 1));
+                        reads.push((k, n, args[2]));
+                        k += n;
+                    }
+                    // Only an aligned immediate whose last word stays within the
+                    // inline range is grouped; every other read is one word.
+                    for &(k, n, _) in &reads {
+                        let word = base.wrapping_add(4 * k);
+                        let groups = addr == fixed && word % 4 == 0 && word <= inline_end - 12;
+                        assert_eq!(n, if groups { (count - k).min(4) } else { 1 }, "base {base:#x}, word {k}");
+                    }
+                    for shift in shifts {
+                        for &(k, n, at) in &reads {
+                            let first = scalar_address(&s.m, at, [(bias, shift), (offset, base)]);
+                            for j in 0..n {
+                                let got = first + 4 * j;
+                                assert!(got <= last, "base {base:#x}, shift {shift:#x}, word {}", k + j);
+                                if shift > reach {
+                                    continue;
+                                }
+                                let want = reference(base.wrapping_add(4 * (k + j)), shift);
+                                assert_eq!(got, want, "base {base:#x}, count {count}, shift {shift:#x}, word {}", k + j);
+                            }
+                            if n > 1 && shift <= reach {
+                                // A view ending anywhere within the grouped read: each
+                                // word is inside it exactly when its per-word read is.
+                                let inside = |a: u32, end: u64| u64::from(a) + 4 <= end;
+                                let from = u64::from(first);
+                                for end in (from..=from + 4 * u64::from(n)).step_by(2) {
+                                    for j in 0..n {
+                                        let want = reference(base.wrapping_add(4 * (k + j)), shift);
+                                        assert_eq!(inside(first + 4 * j, end), inside(want, end));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A table's constants row (the lowering's `constants_row`) as one
+        // grouped read: the same bytes as the plain bounded four-word read.
+        use crate::emit::shader::INLINE_ROW;
+        assert_eq!(INLINE_ROW, (inline_end - 12) / 16);
+        for row in [0, 1, 2, INLINE_ROW - 1, INLINE_ROW] {
+            let byte = s.m.i32(row << 4);
+            let (load, n) = s.scalar_read(s.entry, h, bias, byte, 4);
+            assert_eq!(n, 4);
+            let V::Inst(i) = load else { panic!() };
+            let Op::Call(_, args) = &s.m.insts[i as usize].op else { panic!() };
+            assert_eq!(s.m.int_value(args[4]), Some(15));
+            for shift in shifts.into_iter().filter(|&x| x <= reach) {
+                let at = scalar_address(&s.m, args[2], [(bias, shift), (offset, 0)]);
+                assert_eq!(at, shift.wrapping_add(row << 4).min(last), "row {row}, shift {shift:#x}");
+                assert!(at + 12 <= last);
             }
         }
     }

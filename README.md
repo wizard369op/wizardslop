@@ -8,17 +8,34 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Playing with LARPSLOP 0.6.5
+## Playing with LARPSLOP 0.7.0
 
 Extract the entire ZIP into a writable folder, open `larpslop.exe`, choose
 your game folder on the first start and press **Play**.
 
-**Keep your cache when updating.** The shader translator changed in 0.6.5,
+**Keep your cache when updating.** The shader translator changed in 0.7.0,
 so the first start can take longer while shaders compile again. Compatible
 pipeline data can still be reused. Leave the launcher open until the game
 is ready.
 
-### What to try in 0.6.5
+### New in 0.7.0
+
+- **Speed-ups** (Settings → Advanced, on by default): faster shaders for
+  screen probes, tiled lighting and the final lighting gather, and a higher
+  game priority while its window is in front. On the tested RX 7900 XTX
+  (4K output, FSR 4 Quality) the frame rate went from about 39–40 to 42–44
+  fps in the test scenes, and frames slower than 33 ms mostly disappeared.
+  The picture stays the same. Only AMD cards get the shader part. Turn it off if
+  you see glitches or crashes. Compatibility mode and Safe launch pause it.
+- **XeSS frame generation** (experimental): in Settings → Display, turn on
+  **Frame generation** and choose **XeSS** under **Frame generator**. It
+  starts with the game, so a choice made in F10 applies at the next start.
+  It can be combined with FSR 4, DLSS or XeSS upscaling. It generates 2× on AMD and NVIDIA cards and up to 4× on Intel Arc, and
+  uses Intel's XeLL for latency. It has not been tested on hardware yet. If
+  the screen stays black or the game crashes, switch the frame generator
+  back to Automatic.
+
+### Also in 0.6.5
 
 - **Settings → Display** offers Performance (936p), Balanced (1080p) and
   Quality (1440p) presets. Each starts with automatic upscaling, a 30 fps
@@ -187,6 +204,25 @@ of the game.
   driver. If the requested family is unavailable, the runtime chooses a
   version it supports. An explicit `LARP_FSR_VERSION` in Extra switches
   takes priority. The session log reports which version actually ran.
+- **Settings → Advanced → Speed-ups** (from 0.7.0, on by default) sends
+  six optimizations measured on an RX 7900 XTX: AMD shader translations for
+  one screen-probe program, one tiled lighting program, one pixel program
+  and three lighting gathers (`LARP_PROBE_GRID`, `LARP_TILE_LOOPS`,
+  `LARP_PIXEL_ROUND`, `LARP_LEGACY_NONZERO`, `LARP_SCALAR_HOT`), and a higher
+  game priority while its window is in front (`LARP_PLAY_PRIORITY`). The
+  translations change only their own programs and give the same picture.
+  On the tested card (4K output, FSR 4 Quality) the frame rate rose from
+  about 39–40 to 42–44 fps in the test scenes. Compatibility mode and Safe
+  launch leave them out; an Extra switch for one of them wins.
+- XeSS frame generation (from 0.7.0, experimental): Settings, Display,
+  Frame generation on and Frame generator XeSS, or `LARP_FRAME_GENERATOR=xess`.
+  Intel's own swap chain makes the pictures and XeLL lowers latency: 2× on
+  AMD and NVIDIA cards, up to 4× on Intel Arc. It works beside any upscaler,
+  FSR 4 included. It is made when the game starts, so an F10 choice applies
+  at the next start. The zip adds Intel's signed `libxess_fg.dll` and
+  `libxell.dll` (XeSS SDK 3.0.2) and `third-party-programs.txt` in `xess\`.
+  It has not been tested on hardware yet: if the screen stays black or the
+  game closes, set the frame generator back to Automatic.
 - From 0.4 the launcher also has:
   - Settings, Display: the game's picture settings (upscaler and its mode and
     sharpening, frame generation, texture detail, motion blur, brightness),

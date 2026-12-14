@@ -288,15 +288,35 @@ mod sampler {
         }
     }
 
+    /// The panel's frame generation row: the generator that generates and
+    /// its rate (XeSS with its version), or XeSS paused; none while nothing
+    /// generates.
+    fn frame_generation() -> Option<(String, Tone)> {
+        if let Some((version, shown)) = crate::xefg::status() {
+            return Some((format!("XeSS {version} {shown}x"), Tone::Rgb(GENERATED)));
+        }
+        if crate::xefg::wants_inputs() {
+            return Some(("XeSS paused".to_owned(), Tone::Dim));
+        }
+        match (crate::dlssfg::running(), crate::dlssfg::generated_each()) {
+            (Some(generator), each) if each > 0 => Some((format!("{} {}x", generator.name(), each + 1), Tone::Rgb(GENERATED))),
+            _ => None,
+        }
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
+            // Intel's swap chain (`crate::xefg`) shows this many pictures for
+            // each the layer presents.
+            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    Some(xess.map_or(rate, |shown_each| rate * f64::from(shown_each)))
                 }
                 _ => None,
             };
@@ -362,6 +382,11 @@ mod sampler {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
+            }
+            // Frame generation, while one generates or XeSS's waits for
+            // frames: the generator and the pictures to each of the title's.
+            if let Some((text, tone)) = frame_generation() {
+                rows.push(line("frame gen", text, tone));
             }
             // The card's last second, from the frame line.
             let [busy, copied] =

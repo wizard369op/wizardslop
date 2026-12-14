@@ -1272,16 +1272,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// jobs. Keep the work detached from SHARED and from the creation
 /// list. Even a rejected guess cannot become the answer to a draw.
 fn queue_blends(list: &[super::created::Listed], stored: &mut super::created::ListedShaders<'_>) {
-    let wide = match crate::tuning::value("LARP_PIPELINE_BLEND").as_deref() {
-        Some("1") => false,
-        Some("wide") => true,
-        _ => return,
-    };
+    use super::created::blend::Search;
+    let Some(search) = Search::parse(crate::tuning::value("LARP_PIPELINE_BLEND").as_deref()) else { return };
+    let wide = search != Search::Exact;
     if !super::blobs::persistent() {
         return;
     }
     let began = Instant::now();
-    let candidates = super::created::blend::plan(list, stored, crate::shader_replace::available, wide);
+    let candidates = super::created::blend::plan(list, stored, crate::shader_replace::available, search);
     let mut seen = std::collections::HashSet::new();
     let mut queued = 0;
     for &(pair, state) in &candidates {
@@ -1309,6 +1307,8 @@ fn queue_blends(list: &[super::created::Listed], stored: &mut super::created::Li
         candidates = candidates.len(),
         wide,
         queued,
+        family = matches!(search, Search::Family | Search::Targets),
+        targets = search == Search::Targets,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: extra mesh blend variants for the disk cache"
     );
@@ -1458,9 +1458,11 @@ fn progress() {
         let mut said_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut priority = super::play_priority::PlayPriority::default();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             watch_makings();
+            priority.tick();
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1499,6 +1501,8 @@ fn progress() {
                     );
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
+                    } else {
+                        priority.start();
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {

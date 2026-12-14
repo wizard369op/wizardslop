@@ -304,10 +304,219 @@ fn scalar_loads() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SCALAR_LOADS").is_ok_and(|v| v == "1"))
 }
 
-/// Only change this program's rules key if the shorter conversion
-/// is actually used. The wider test covers a small set of compute
-/// programs with repeated binary16 rounding in the recorded scenes.
+/// CS_Gather_Classified_3, by its whole container hash ([`by_hash::hash`]).
+const SCALAR_HOT_GATHER: u64 = 0x915e_d81e_a580_a276;
+/// CS_IrradianceCache_Shade.
+const SCALAR_HOT_SHADE: u64 = 0xa53a_7977_fe76_2268;
+/// CS_FinalGather_1: only together with [`legacy_nonzero`] of it.
+const SCALAR_HOT_FINAL_GATHER: u64 = 0x940c_2635_dc13_12f4;
+
+/// `LARP_SCALAR_HOT=1`: the shared-bound, grouped scalar reads of
+/// [`scalar_loads`] (`Shader::scalar_read`, `scalar_raw`, `constants_row`)
+/// for three compute programs alone, CS_Gather_Classified_3,
+/// CS_IrradianceCache_Shade and CS_FinalGather_1, the last only where
+/// [`legacy_nonzero`] also applies to it. Only with every [`rdna`] float
+/// form, 64-lane host waves, [`join_edges`] and every clean-up pass, and
+/// never under `LARP_SCALAR_LOADS=1`, whose translation of every program
+/// already has them. Off by default. Both the translation (`Shader::new`)
+/// and the per-program cache key ([`by_hash::rules_for`]) call this
+/// function.
+pub(crate) fn scalar_hot(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    scalar_hot_rule(
+        hash,
+        *ON.get_or_init(|| scalar_hot_asked(std::env::var("LARP_SCALAR_HOT").ok().as_deref())),
+        scalar_loads(),
+        host_rdna_float(),
+        lower::host_wave64(),
+        join_edges(),
+        shader_opt(),
+        legacy_nonzero,
+    )
+}
+
+/// Whether the switch's value asks for [`scalar_hot`]: exactly `1`.
+fn scalar_hot_asked(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// [`scalar_hot`] of explicit values: the program's hash, whether the switch
+/// asks for it, whether `LARP_SCALAR_LOADS` is on, the host's float forms,
+/// whether its waves have 64 lanes, [`join_edges`], the clean-up passes, and
+/// [`legacy_nonzero`] (asked of CS_FinalGather_1 alone).
+#[allow(clippy::too_many_arguments)]
+fn scalar_hot_rule(
+    hash: u64,
+    requested: bool,
+    global_scalar: bool,
+    rdna: u32,
+    wave64: bool,
+    join_edges: bool,
+    passes: u32,
+    legacy_nonzero: impl FnOnce(u64) -> bool,
+) -> bool {
+    requested
+        && !global_scalar
+        && rdna == rdna::ALL
+        && wave64
+        && join_edges
+        && passes == bitcode::opt::ALL
+        && match hash {
+            SCALAR_HOT_GATHER | SCALAR_HOT_SHADE => true,
+            SCALAR_HOT_FINAL_GATHER => legacy_nonzero(hash),
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_hot_requires_the_exact_programs_host_passes_and_request() {
+    let all = bitcode::opt::ALL;
+    let on = |h: u64, legacy: bool| scalar_hot_rule(h, true, false, rdna::ALL, true, true, all, |_| legacy);
+    let hot = [SCALAR_HOT_GATHER, SCALAR_HOT_SHADE, SCALAR_HOT_FINAL_GATHER];
+    assert_eq!(hot, [0x915e_d81e_a580_a276, 0xa53a_7977_fe76_2268, 0x940c_2635_dc13_12f4]);
+    for h in hot {
+        assert!(on(h, true), "{h:016x}");
+        // Neighbouring, cut short and lengthened hashes.
+        let near = [
+            h ^ 1,
+            h.wrapping_add(1),
+            h.wrapping_sub(1),
+            h ^ (1 << 63),
+            h ^ (1 << 32),
+            h ^ (1 << 31),
+            h >> 4,
+            h << 4,
+            h >> 32,
+            h & 0xffff_ffff,
+            h & !0xffff,
+            h | 0xf,
+        ];
+        for n in near {
+            for legacy in [false, true] {
+                assert!(!on(n, legacy), "{n:016x}");
+            }
+        }
+    }
+    // The programs the screen left out, the first experiments' own programs
+    // (the probe's, the tile loops' and the pixel rounding's), and others.
+    let others = [
+        0x2dc3_64df_5d32_78b8,
+        0x8cb2_7ccf_2d50_c606,
+        0x5a51_983c_7d66_607b,
+        0x6697_dff1_5287_e544,
+        0x5cf0_0dc3_9042_edaf,
+        0x34fb_51b8_a031_2e82,
+        0x0926_a680_fc26_dcba,
+        0x39f0_e9ae_b156_a61c,
+        0xfd46_5200_3220_8bed,
+        0x659f_e9ca_e59d_bd88,
+        PROBE_RAYS,
+        ROUND_PIXEL,
+        0,
+        u64::MAX,
+    ];
+    for h in others {
+        for legacy in [false, true] {
+            assert!(!on(h, legacy), "{h:016x}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_hot_needs_the_full_host_and_gives_way_to_scalar_loads() {
+    let all = bitcode::opt::ALL;
+    for h in [SCALAR_HOT_GATHER, SCALAR_HOT_SHADE, SCALAR_HOT_FINAL_GATHER] {
+        let rule = |requested, global, rdna, wave64, joins, passes| {
+            scalar_hot_rule(h, requested, global, rdna, wave64, joins, passes, |_| true)
+        };
+        assert!(rule(true, false, rdna::ALL, true, true, all));
+        // Not asked for.
+        assert!(!rule(false, false, rdna::ALL, true, true, all));
+        // `LARP_SCALAR_LOADS=1`: its own translation of every program wins.
+        for requested in [false, true] {
+            assert!(!rule(requested, true, rdna::ALL, true, true, all));
+        }
+        // No RDNA host, or only some of its float forms.
+        assert!(!rule(true, false, 0, true, true, all));
+        for bit in [rdna::MAX_MIN, rdna::LEGACY, rdna::MED3, rdna::FRACT] {
+            assert!(!rule(true, false, bit, true, true, all), "{bit}");
+            assert!(!rule(true, false, rdna::ALL & !bit, true, true, all), "{bit}");
+        }
+        // 32-lane host waves, or the empty edge blocks kept.
+        assert!(!rule(true, false, rdna::ALL, false, true, all));
+        assert!(!rule(true, false, rdna::ALL, true, false, all));
+        // Fewer clean-up passes.
+        assert!(!rule(true, false, rdna::ALL, true, true, 0));
+        assert!(!rule(true, false, rdna::ALL, true, true, bitcode::opt::MODULE));
+        for pass in [1, 2, 4, 8, 16, 32, 64] {
+            assert!(!rule(true, false, rdna::ALL, true, true, all & !pass), "{pass}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_hot_final_gather_follows_legacy_nonzero_alone() {
+    let all = bitcode::opt::ALL;
+    let added = |global: bool, requested: bool, legacy: bool| -> Vec<u64> {
+        [SCALAR_HOT_GATHER, SCALAR_HOT_SHADE, SCALAR_HOT_FINAL_GATHER]
+            .into_iter()
+            .filter(|&h| {
+                scalar_hot_rule(h, requested, global, rdna::ALL, true, true, all, |x| {
+                    assert_eq!(x, SCALAR_HOT_FINAL_GATHER, "legacy_nonzero asked of {x:016x}");
+                    legacy
+                })
+            })
+            .collect()
+    };
+    for legacy in [false, true] {
+        // Neither switch: nothing.
+        assert_eq!(added(false, false, legacy), []);
+        // `LARP_SCALAR_LOADS=1`: never this rule, asked or not.
+        for requested in [false, true] {
+            assert_eq!(added(true, requested, legacy), []);
+        }
+    }
+    // Asked, without and with `LARP_LEGACY_NONZERO`.
+    assert_eq!(added(false, true, false), [0x915e_d81e_a580_a276, 0xa53a_7977_fe76_2268]);
+    assert_eq!(
+        added(false, true, true),
+        [0x915e_d81e_a580_a276, 0xa53a_7977_fe76_2268, 0x940c_2635_dc13_12f4]
+    );
+    // CS_FinalGather_1 is one of legacy_nonzero's programs, so the rule can hold.
+    assert!(LEGACY_NONZERO_PROGRAMS.contains(&SCALAR_HOT_FINAL_GATHER));
+    assert!(!LEGACY_NONZERO_PROGRAMS.contains(&SCALAR_HOT_GATHER));
+    assert!(!LEGACY_NONZERO_PROGRAMS.contains(&SCALAR_HOT_SHADE));
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_hot_is_asked_by_exactly_one() {
+    assert!(scalar_hot_asked(Some("1")));
+    for value in [None, Some(""), Some("0"), Some("01"), Some("true"), Some("on"), Some(" 1"), Some("1 "), Some("2")] {
+        assert!(!scalar_hot_asked(value), "{value:?}");
+    }
+}
+
+/// One additional pixel program with repeated binary16 rounding. Gate
+/// it separately and honor the host policy for the wide compute set.
+/// Both translation and the per-program cache key call this function.
 fn matrix_round(hash: u64) -> bool {
+    static PIXEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mode = tuning::options().matrix_round;
+    if mode == 0 || host_rdna_float() == 0 {
+        return false;
+    }
+    let pixel = hash == ROUND_PIXEL
+        && *PIXEL.get_or_init(|| std::env::var("LARP_PIXEL_ROUND").is_ok_and(|v| v == "1"));
+    round_program(hash, mode, pixel)
+}
+
+const ROUND_PIXEL: u64 = 0x659f_e9ca_e59d_bd88;
+
+fn round_program(hash: u64, mode: u8, pixel: bool) -> bool {
     const ALIGNED: u64 = 0xf842_5d3c_03df_62a0;
     const OTHER: &[u64] = &[
         0x0a5d_4f90_47b3_dce4,
@@ -324,8 +533,23 @@ fn matrix_round(hash: u64) -> bool {
         0xe24d_ff38_7942_41ab,
         0xf753_697c_1c03_772b,
     ];
-    let mode = tuning::options().matrix_round;
-    mode != 0 && (hash == ALIGNED || (mode == 2 && OTHER.contains(&hash))) && host_rdna_float() != 0
+    mode != 0 && (hash == ALIGNED || (mode == 2 && (OTHER.contains(&hash) || (pixel && hash == ROUND_PIXEL))))
+}
+
+#[cfg(test)]
+#[test]
+fn pixel_round_only_extends_the_wide_set_by_one() {
+    for mode in [0, 1, 2] {
+        assert!(!round_program(ROUND_PIXEL, mode, false));
+        assert_eq!(round_program(ROUND_PIXEL, mode, true), mode == 2);
+        for flag in [false, true] {
+            assert_eq!(round_program(0xf842_5d3c_03df_62a0, mode, flag), mode != 0);
+            assert_eq!(round_program(0x7188_3e40_620a_567a, mode, flag), mode == 2);
+            assert!(!round_program(0x7115_e46a_79c7_8f98, mode, flag));
+            assert!(!round_program(0x2302_56e2_0bfd_61ab, mode, flag));
+            assert!(!round_program(ROUND_PIXEL ^ 1, mode, flag));
+        }
+    }
 }
 
 static HOST_NATIVE_PAIRS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -387,6 +611,104 @@ fn probe_joins(hash: u64) -> bool {
         && join_edges()
         && shader_opt() == bitcode::opt::ALL
         && *ON.get_or_init(|| std::env::var("LARP_PROBE_JOINS").is_ok_and(|v| v == "1"))
+}
+
+/// An alternative to changing the joins. This only applies to the
+/// verified compute program on the normal AMD translation path.
+fn probe_grid(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == PROBE_RAYS
+        && host_rdna_float() != 0
+        && join_edges()
+        && shader_opt() == bitcode::opt::ALL
+        && !probe_joins(hash)
+        && *ON.get_or_init(|| std::env::var("LARP_PROBE_GRID").is_ok_and(|v| v == "1"))
+}
+
+/// Keep the nested grid loops of this one compute program compact.
+fn tile_loops(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == 0xfd46_5200_3220_8bed
+        && host_rdna_float() != 0
+        && lower::host_wave64()
+        && join_edges()
+        && shader_opt() == bitcode::opt::ALL
+        && *ON.get_or_init(|| std::env::var("LARP_TILE_LOOPS").is_ok_and(|v| v == "1"))
+}
+
+/// The compute programs whose legacy product guards [`legacy_nonzero`] may
+/// drop: FinalGather 0, FinalGather 1 and RadianceSpatialFilter, by their
+/// whole container hash ([`by_hash::hash`]).
+const LEGACY_NONZERO_PROGRAMS: [u64; 3] = [0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4, 0x8cb2_7ccf_2d50_c606];
+
+/// `LARP_LEGACY_NONZERO=1`: in the programs of [`LEGACY_NONZERO_PROGRAMS`],
+/// a legacy product's zero guard whose compared factor can never be zero
+/// is left out (`bitcode::opt`, `Module::legacy_nonzero`), and the product
+/// is used as it is. Only with the host's own legacy product form
+/// ([`rdna::LEGACY`]) and every clean-up pass. Off by default. Both the
+/// translation and the per-program cache key ([`by_hash::rules_for`]) call
+/// this function.
+fn legacy_nonzero(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    legacy_nonzero_rule(
+        hash,
+        host_rdna_float(),
+        shader_opt(),
+        *ON.get_or_init(|| legacy_nonzero_asked(std::env::var("LARP_LEGACY_NONZERO").ok().as_deref())),
+    )
+}
+
+/// Whether the switch's value asks for [`legacy_nonzero`]: exactly `1`.
+fn legacy_nonzero_asked(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// [`legacy_nonzero`] of explicit values: the program's hash, the host's
+/// float forms, the clean-up passes and whether the switch asks for it.
+fn legacy_nonzero_rule(hash: u64, rdna: u32, passes: u32, asked: bool) -> bool {
+    asked
+        && rdna & rdna::LEGACY != 0
+        && passes == bitcode::opt::ALL
+        && LEGACY_NONZERO_PROGRAMS.contains(&hash)
+}
+
+#[test]
+fn legacy_nonzero_requires_the_exact_programs_host_passes_and_request() {
+    let all = bitcode::opt::ALL;
+    for h in LEGACY_NONZERO_PROGRAMS {
+        assert!(legacy_nonzero_rule(h, rdna::ALL, all, true));
+        assert!(legacy_nonzero_rule(h, rdna::LEGACY, all, true));
+        // Neighbouring hashes.
+        for near in [h ^ 1, h.wrapping_add(1), h.wrapping_sub(1), h ^ (1 << 63), h >> 4, h << 4] {
+            assert!(!legacy_nonzero_rule(near, rdna::ALL, all, true), "{near:016x}");
+        }
+        // Not asked for.
+        assert!(!legacy_nonzero_rule(h, rdna::ALL, all, false));
+        // No RDNA host, or one without the legacy product form.
+        assert!(!legacy_nonzero_rule(h, 0, all, true));
+        assert!(!legacy_nonzero_rule(h, rdna::ALL & !rdna::LEGACY, all, true));
+        for bit in [rdna::MAX_MIN, rdna::MED3, rdna::FRACT] {
+            assert!(!legacy_nonzero_rule(h, bit, all, true));
+        }
+        // Fewer clean-up passes.
+        assert!(!legacy_nonzero_rule(h, rdna::ALL, 0, true));
+        assert!(!legacy_nonzero_rule(h, rdna::ALL, bitcode::opt::MODULE, true));
+        for pass in [1, 2, 4, 8, 16, 32, 64] {
+            assert!(!legacy_nonzero_rule(h, rdna::ALL, all & !pass, true), "{pass}");
+        }
+    }
+    // Unrelated programs, and the other experiments' own programs (the probe
+    // grid's, the tile loops' and the pixel rounding's).
+    for h in [0, u64::MAX, PROBE_RAYS, 0xfd46_5200_3220_8bed, ROUND_PIXEL, 0xf842_5d3c_03df_62a0, 0x2dc3_64df, 0x2dc3_64df_5d32_78b9] {
+        for asked in [false, true] {
+            assert!(!legacy_nonzero_rule(h, rdna::ALL, all, asked), "{h:016x}");
+        }
+    }
+    // Only exactly `1` asks.
+    assert!(legacy_nonzero_asked(Some("1")));
+    for value in [None, Some(""), Some("0"), Some(" 1"), Some("1 "), Some("01"), Some("true"), Some("on"), Some("2")] {
+        assert!(!legacy_nonzero_asked(value), "{value:?}");
+    }
 }
 
 /// `LARP_MESH_STRICT_LIMITS=1`: a mesh program whose translation would still
@@ -905,7 +1227,11 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
-    let original = emit_program(c, native, p, st, io, res);
+    // The cross-wave forms below are only for 64-lane compute programs.
+    // Allow the initial 32-lane attempt to try the uniform-diamond
+    // fallback on either host width. A failed shortcut retries normally.
+    let early_thread = native.stage == HwStage::Cs && !native.wave64;
+    let original = emit_attempt(c, native, p, st, io, res, early_thread);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1097,11 +1423,20 @@ fn emit_forms(
     if edges.is_empty() {
         return original;
     }
-    let p = ir::thread_edges(p, &edges)?;
+    emit_threaded(c, native, p, &edges).map(|(shader, _)| shader)
+}
+
+fn emit_threaded(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    edges: &[(usize, usize, usize)],
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let p = ir::thread_edges(p, edges)?;
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1283,6 +1618,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_attempt(c, native, p, st, io, res, false)
+}
+
+fn emit_attempt(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    early_thread: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1364,7 +1711,25 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let attempt = |early| {
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts, early))
+    };
+    let l = match attempt(early_thread)? {
+        Some(l) => l,
+        None => {
+            let edges = threading::constant_edges(p, st);
+            if !edges.is_empty()
+                && let Ok(made) = emit_threaded(c, native, p, &edges)
+            {
+                return Ok(made);
+            }
+            // The shortcut cannot turn a successful program into a refusal.
+            // Restore the ordinary attempt, including all of its retries.
+            lower::take_needs();
+            lower::take_live_quads();
+            attempt(false)?.expect("a normal lowering has no early exit")
+        }
+    };
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

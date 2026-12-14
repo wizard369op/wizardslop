@@ -1379,7 +1379,7 @@ mod queue_tests {
         release(b);
     }
 
-    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8, larp_gpu::mips::Hold) {
         let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
             kind: larp_gpu::mips::Kind::Whole,
             texinfo: 0x1000,
@@ -1394,17 +1394,19 @@ mod queue_tests {
         let ptr = larp_gpu::mips::read_into(handle, 0, len);
         larp_gpu::mips::issued(handle);
         assert!(larp_gpu::mips::reads_pending(handle));
-        assert!(matches!(
-            larp_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
-        ));
-        (handle, ptr)
+        // Keep the address allocated through the final lookup. Closing the queue
+        // removes the map entry, but without this reference a concurrent test can
+        // immediately receive the same address for its own transient buffer.
+        let Destination::Buffer(hold) = larp_gpu::mips::destination(ptr as usize, len as usize) else {
+            panic!("expected a transient mip buffer");
+        };
+        (handle, ptr, hold)
     }
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),
@@ -1435,7 +1437,7 @@ mod queue_tests {
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
 
         // Reserve 1 byte of staging while submitting a read whose staging size
@@ -1492,7 +1494,7 @@ mod queue_tests {
         let q = queue_for_test();
         close(q);
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),

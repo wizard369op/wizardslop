@@ -147,9 +147,19 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// The mode to give the driver: the one asked for, or off while Intel's
+/// XeSS frame generation swap chain presents (`crate::xefg`), whose own
+/// latency reduction (XeLL) is the one it takes.
+fn effective() -> u8 {
+    if crate::xefg::presents() { Mode::Off as u8 } else { WANTED.load(Relaxed) }
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    if crate::xefg::presents() && WANTED.load(Relaxed) != Mode::Off as u8 {
+        return "Off while Intel XeSS frame generation presents: its own latency reduction (XeLL) runs.".to_owned();
+    }
+    let wanted = effective();
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -163,7 +173,7 @@ pub fn status() -> String {
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<&'static Api> {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = effective();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }

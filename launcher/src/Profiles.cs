@@ -13,7 +13,7 @@ namespace LarpSlop
             "keep_game_taa", "skip_intro", "stretch", "no_tearing", "borderless"
         };
         public static readonly string[] Advanced = {
-            "compatibility_mode", "rx_7900_xt_tuning", "dred", "audio_lock", "dsp_convolve_off", "dsp_gain", "agility_system", "extra"
+            "compatibility_mode", "rx_7900_xt_tuning", "speed_ups", "dred", "audio_lock", "dsp_convolve_off", "dsp_gain", "agility_system", "extra"
         };
         public static readonly string[] Caches = { "compile_threads", "skip_while_compiling", "dstorage_gb" };
         public static readonly string[] Game = { "minimize_on_play", "auto_backups" };
@@ -23,6 +23,7 @@ namespace LarpSlop
         {
             Store copy = saved.Copy();
             foreach (string k in Advanced) copy.Set(k, null);
+            copy.Set("speed_ups", false);  // (on by default, so a cleared value would keep them)
             copy.Set("compile_threads", null);
             copy.Set("skip_while_compiling", null);
             return copy;

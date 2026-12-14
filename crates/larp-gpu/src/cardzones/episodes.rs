@@ -16,8 +16,8 @@ static PENDING: Mutex<VecDeque<Window>> = Mutex::new(VecDeque::new());
 /// together across a whole report so a list needs no new allocation.
 /// No strings or references into a list survive its retirement here.
 pub(super) struct Part {
-    end: u64,
-    kind: Group,
+    pub(super) end: u64,
+    pub(super) kind: Group,
 }
 
 pub(super) fn record(parts: &mut Vec<Part>, marks: &[Mark], t: &[u64]) -> std::ops::Range<usize> {

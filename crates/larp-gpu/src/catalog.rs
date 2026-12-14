@@ -163,7 +163,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("FIRST_PERSON", "the saved setting", "Overrides the setting for this run: on or off, the title's first-person view (on foot and driving; F7 switches it too)."),
     on("FOLD_SENDS", Zero, "The layer's lists sent to the graphics queue ahead of a graphics-queue submission (uploads into texture objects, mip handles' copies, texture event uploads, readback objects' bytes up, card copies brought up to date) go as the first lists of the submission's own ExecuteCommandLists, not one call each (the card idles at each call: 16 to 10.9 calls a frame, the median frame about 0.5 ms shorter). LARP_FOLD_SENDS=0: one call each, as before. The periodic lines count the lists held, folded and sent apart first."),
     value("FRAME_GENERATION", "the saved setting", "Overrides the setting for this run: off, 2x, 3x or 4x pictures generated between the title's frames."),
-    value("FRAME_GENERATOR", "the saved setting", "Overrides the setting for this run: dlss or fsr generates the pictures between the title's frames."),
+    value("FRAME_GENERATOR", "the saved setting", "Overrides the setting for this run: dlss, fsr or xess generates the pictures between the title's frames (xess: Intel's swap chain, made at the start)."),
     value("FRAME_RATE", "the saved setting", "Overrides the setting for this run: 30, 40 or 60 frames a second the title aims for."),
     off("FRAME_SAMPLES", One, "Logs the meter's present intervals in order, in microseconds, every five seconds, with whole counts of recorded draws, drops and exhausted list budgets. No per-draw timing."),
     value("FSR_PATH", r"fsr\ beside larp.exe, else larp.exe's folder, else the game's folder, the first with amd_fidelityfx_loader_dx12.dll", "The folder of amd_fidelityfx_loader_dx12.dll and the effect libraries beside it; with none found, FSR and FSR frame generation are not there."),
@@ -201,8 +201,10 @@ const SWITCHES: &[(&str, About)] = &[
     value("KEPT_MIPS_MB", "what the card's budget leaves", "The most the store of kept mip levels holds, in MiB."),
     value("KEYS_LAYOUT", "the saved setting", "Overrides the setting for this run: pc (the PC keyboard and mouse layout) or pad (each key a pad button, as larp had)."),
     off("KEYS_TRACE", One, "Log seat changes, whether the character changed, and the active control layout. This excludes key presses, button values, stick positions and character identifiers."),
+    off("LEGACY_NONZERO", One, "Experimental AMD shader translation for three lighting compute programs. Drop legacy multiply zero guards whose compared factor is a decoded byte or a whole number plus one half, which is never zero. Requires the legacy product form and the standard optimizations. Changes only those programs' cache keys."),
     value("LIST_BENCH_DIR", "unset", "Tests only (ignored by default): a populated pipeline cache folder the pipeline list's timing test reads."),
     off("LIST_BUDGET_POOL", One, "Experimental placement of command list budget buffers in separate zeroed 16 MiB heaps for mapped and card memory, with a 64 MiB limit on each pool."),
+    value("LOAD_SLAB", "off", "Experimental buffer placement for loading. objects places 128 KiB to 2 MiB uploaded copies in up to 64 MiB of heaps. scratch places the first 256 KiB command list chunks in up to 48 MiB of GPU upload heaps. both enables both."),
     value("LOCAL_SHADOW_QUALITY", "the saved setting", "Experimental shadows from local lights for this run. Accepts only low. Leave unset for the usual quality."),
     value("LOD_SCALE", "the saved setting", "Experimental object detail distance for this run. Accepts only 0.75. Leave unset for the usual distance."),
     value("LOG", "info (diagnostics builds: info,larp=debug)", "The log filter, as tracing's EnvFilter reads it (falls back to RUST_LOG). A release build logs info and above whatever it asks."),
@@ -215,6 +217,7 @@ const SWITCHES: &[(&str, About)] = &[
     off("MEMORY_ORPHANS", One, "The minute memory line's numbered host copies that only their table holds are let go (upstream larp 4778214)."),
     off("MESH_EDGE_FLAGS", One, "A mesh primitive's corner is read as a 9-bit vertex index with its edge flag above it, not as ten bits of index. Part of the shader translations."),
     tuned("MESH_EXPORT_ONCE", One, Adapter, "1", "On AMD, export final triangle indices once per thread in eligible mesh shaders. Changes the shader cache key."),
+    off("MESH_STATS", One, "With LARP_CARD_TIMES, sample mesh and pixel invocation counts when supported. Adds GPU queries and can change timings."),
     off("MESH_STRICT_LIMITS", One, "Skip draws whose translated mesh shader exceeds the 32 KiB output or 28 KiB shared memory limit. Graphics may be missing. Toggling this option changes mesh shader cache keys."),
     value("MOUSE", "the saved setting", "Overrides the setting for this run: 1 or on, the mouse turns the camera (as the right stick, the pointer held in the window); 0 or off, it does not."),
     value("MOUSE_CURVE_POWER", "2", "The mouse look's curve, 0.2 to 8: the stick is the mouse's speed to the 1/this power (1 a straight line, more a quicker start)."),
@@ -233,7 +236,7 @@ const SWITCHES: &[(&str, About)] = &[
     on("OPT_VIEW_MIRROR", Zero, "The host heap's made-view table is sharded, and a slot already holding the same null view is not written again (upstream larp b65a2f4). LARP_OPT_VIEW_MIRROR=0 (or off): as before."),
     value("OWNERLESS_VIEWS", "1048576", "Placed views no shape record holds are kept up to this many, the oldest dropped (0: all, as before upstream larp 97bf394; kept for the run they grew to 16.7 GB in 70 minutes)."),
     off("PERF_OVERLAY", NotZero, "The performance panel is shown from the start (F9 shows and hides it)."),
-    tuned("PIPELINE_BLEND", Value, Adapter, "wide", "Warm mesh blend variants in the persistent disk cache at startup. 1 tries up to 128 recipes. wide extends that to 384 using repeated transitions with the same pixel outputs. Draws always use the pipeline the title requested."),
+    tuned("PIPELINE_BLEND", Value, Adapter, "wide", "Warm mesh blend variants in the persistent disk cache at startup. 1 tries up to 128 recipes. wide extends that to 384 using repeated transitions with the same pixel outputs. family can fill unused slots within that limit from related program names. targets includes family and uses up to 16 remaining slots for matching shaders seen with several render targets and a recorded single-target state. Draws always use the pipeline the title requested."),
     on("PIPELINE_BLOBS", Zero, "Compiled pipelines are kept on disk and loaded from there. LARP_PIPELINE_BLOBS=0: every pipeline is made anew and none is kept (Mesa RADV on RDNA2 under Wine drew corrupted geometry from blobs)."),
     value("PIPELINE_CACHE_DIR", "pipelines in the cache folder", "The folder of the pipeline blobs and lists, in place of the cache's; overrides pipeline_cache_dir of the [layer] section in settings.ini."),
     value("PIPELINE_HOLD_PRIORITY", "below", "normal or below: the priority of the threads that make pipelines while the title is held at its menu; below normal always from then on."),
@@ -244,10 +247,13 @@ const SWITCHES: &[(&str, About)] = &[
     value("PIPELINE_WAIT_MS", "unset", "Milliseconds a frame waits at most for a pipeline it draws with for the first time before the draw is dropped once (0 or unset: it waits until the pipeline is made)."),
     value("PIPELINE_WORKERS", "three quarters of the processors, 2 to 24", "How many threads make host pipelines (1 to 24; 1: one driver compile at a time)."),
     off("PIX", Set, "PIX's capture libraries are loaded before the device is made."),
+    off("PIXEL_ROUND", One, "On AMD with MATRIX_ROUND=wide, use the same shorter nearest-even conversion in one pixel shader. Only its translation changes."),
     off("PLAIN_SAVES", One, "Saves are written and read unencrypted (a patch of one function of the title, refused on any other build of it)."),
+    off("PLAY_PRIORITY", One, "On native Windows after startup compilation, raise the game from Normal to Above normal while its window is in front. Restore Normal when it loses focus. This can give other applications less CPU time."),
     off("PRELOAD", NotZero, "The run only makes the pipelines the lists of earlier runs name, then leaves before any input once the lists and blobs are on disk."),
     value("PRELOAD_FLUSH_S", "120", "With LARP_PRELOAD: the seconds it waits at most for the blob writer before leaving."),
     value("PRIORITY_TRIAL", "off", "With LARP_TITLE_PRIORITY_CAP only. highest caps only highest at normal. below takes highest to below normal, above normal to normal. Time critical and every other priority stay as before."),
+    off("PROBE_GRID", One, "Experimental AMD translation for one screen probe shader. Walk the same eight neighboring cells in order. Requires JOIN_EDGES and the standard optimizations. PROBE_JOINS takes precedence."),
     off("PROBE_JOINS", One, "Experimental AMD shader translation. Groups the exits of the screen probe ray activation shader. Requires JOIN_EDGES and the standard optimization passes. Changes only that program's cache key."),
     value("PROMPTS", "the saved setting (auto)", "Overrides the setting for this run: the game's button pictures, chosen at the start: auto (PlayStation symbols with a PlayStation pad connected, key caps with no pad, else the game's own), xbox (the game's own), playstation, or keys (key caps of the keys bound in the settings, LMB and RMB for the mouse)."),
     tuned("RAW_MAX", One, Adapter, "1", "On AMD, use unsigned maximum to check raw address overflow while retaining the address bound. Changes the shader cache key."),
@@ -274,6 +280,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("RT_POSITIONS_MB", "512", "The size of the ray tracing positions pool, in MiB (1 to 4095)."),
     off("RT_WHOLE", Set, "Ray tracing's buffers are made whole, not reserved and mapped piece by piece, whatever the device has (for a frame capture)."),
     off("RX_7900_XT_TUNING", One, "Try the RX 7900 XTX optimizations on a 20 GB RX 7900 XT. Requires wave sizes 32 and 64 and byte-offset views. Driver and memory checks still apply. May rebuild shaders. Paused by Compatibility mode."),
+    off("SCALAR_HOT", One, "Experimental AMD shader translation for three lighting compute programs. Shares address bounds and groups adjacent scalar reads from raw views, as SCALAR_LOADS does, in those programs alone; the final gather only with LEGACY_NONZERO too. Requires the standard AMD float forms, 64-lane waves and optimizations. Ignored under SCALAR_LOADS. Changes only those programs' cache keys."),
     off("SCALAR_LOADS", One, "Experimental shader translation. Shares address bounds and groups adjacent scalar reads from raw views. Changing this setting recompiles shaders."),
     value("SCATTER_UPLOADS", "off", "Experimental. Batch disjoint small fed-heap uploads with a shader on a dedicated compute or direct upload queue. Requires copy batching. Unset keeps the copy queue."),
     value("SDL_PATH", "the program's folder", "The folder SDL3.dll is loaded from, for pads XInput does not see."),
@@ -305,6 +312,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("TEXTURE_RESERVE", "off", "Use report to count recurring committed texture requests and their CPU time. Use 1 to prepare unused, identical textures on a worker when the card has room. An experiment, at most eight spares."),
     off("TEXTURE_STRIP", One, "Place repeated 256 by 1 RGBA32 float textures in fresh slots of zeroed heaps. Experimental, up to 64 MiB. Use committed textures on any failure."),
     value("THROTTLE_EASE", "the saved setting", "Overrides the setting for this run: the milliseconds the throttle key takes from none to full throttle in a vehicle, and as long back, so tapping it holds the throttle part-way; 0 or off at once, up to 2000."),
+    off("TILE_LOOPS", One, "Experimental AMD shader compilation. Keep three loops compact in one tiled compute program. May change that program's cache key."),
     on("TITLE_PRIORITIES", Zero, "The title's idle and lowest threads run at below normal priority. LARP_TITLE_PRIORITIES=0: as the title sets them."),
     tuned("TITLE_PRIORITY_CAP", Asked, Runtime, "1", "The title's above-normal and highest threads run at normal priority; time critical stays. Named in LARP_AB, the priorities of every thread the title gave one are capped or given back within half a second of a phase's turn."),
     on("TITLE_WATCHDOG", Zero, "The title's own watchdog, which ends the process when frames have stood for 30 seconds. LARP_TITLE_WATCHDOG=0: it is told to quit, so a real hang stays a hang instead of ending."),
@@ -328,7 +336,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("WORKER_STACK_MB", "64 under Wine, the system's elsewhere", "The stack of each thread that makes pipelines, in MiB (0: the system's). Reserved, not committed."),
     off("WRITERS", One, "Diagnostics builds: who writes write-watched title memory is named (read-only blocks and faults). A run with it says nothing about frame time."),
     value("XESS_JITTER", "the title's", "negate: XeSS is given the title's jitter flipped, for a picture that crawls or shimmers under XeSS."),
-    value("XESS_PATH", r"xess\ beside larp.exe, else larp.exe's folder, the first with libxess.dll", "The folder of Intel's libxess.dll; with none found, XeSS is not there."),
+    value("XESS_PATH", r"xess\ beside larp.exe, else larp.exe's folder, the first with libxess.dll", "The folder of Intel's libxess.dll, and of libxess_fg.dll and libxell.dll for XeSS frame generation; with none found, XeSS is not there."),
     value("XMA_DUMP", "unset", "Diagnostics builds: a folder; the context words (<n>-<index>.ctx) and first input buffer (.xma) of the first 32 voices enabled are saved there, to test the decoder outside the title."),
     off("XMA_FLUSH_TAIL", NotZero, "A voice whose XMA input runs out plays its overlap tail, windowed to nothing, rather than keeping it for a context that may go on from it (a title that writes over the overlap buffer never picks a kept tail up, so the voice ends on a cut)."),
     value("XMA_PRIORITY", "1", "-2 to 2: the XMA decoder thread's priority (1: above normal, so the layer's helper and submission threads don't starve it and the audio doesn't lag or stutter; 0 keeps it out of everything's way)."),
@@ -421,6 +429,25 @@ mod tests {
                 Reads::Value => {}
             }
         }
+    }
+
+    #[test]
+    fn new_experiments_remain_explicit() {
+        for name in ["LEGACY_NONZERO", "MESH_STATS", "PIXEL_ROUND", "PLAY_PRIORITY", "PROBE_GRID", "SCALAR_HOT", "TILE_LOOPS"] {
+            let about = about(name).unwrap();
+            assert_eq!(about.reads, Reads::One, "{name}");
+            assert_eq!(about.default, "off", "{name}");
+            assert_eq!(about.tuning, None, "{name}");
+        }
+        let load = about("LOAD_SLAB").unwrap();
+        assert_eq!(load.reads, Reads::Value);
+        assert_eq!(load.default, "off");
+        assert_eq!(load.tuning, None);
+        let blend = about("PIPELINE_BLEND").unwrap();
+        assert_eq!(blend.reads, Reads::Value);
+        assert_eq!(blend.default, "auto");
+        assert_eq!(blend.tuning, Some((Adapter, "wide")));
+        assert_eq!(about("MATRIX_ROUND").unwrap().tuning, Some((Adapter, "wide")));
     }
 
     /// The files of the port itself, which name switches that are not ones

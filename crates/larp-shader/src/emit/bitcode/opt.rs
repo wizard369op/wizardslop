@@ -39,6 +39,12 @@
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
+//!
+//! One more, for a few programs by hash (`emit::legacy_nonzero`,
+//! `LARP_LEGACY_NONZERO`): [`Module::legacy_nonzero`] leaves out a legacy
+//! product's zero guard whose compared factor is never zero, after the
+//! passes above and before [`DEAD`]. Exact as well: the guard's select gives
+//! the product it guards for every input.
 
 use std::collections::HashMap;
 
@@ -233,8 +239,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one), and
+    /// with `legacy_nonzero` (`emit::legacy_nonzero` of the program, which
+    /// asks for every pass) [`Module::legacy_nonzero`] before [`DEAD`].
+    pub(crate) fn optimise(&mut self, passes: u32, legacy_nonzero: bool) {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -249,9 +257,175 @@ impl Module {
                 }
             }
         }
+        // (Before the dead code leaves: after it, the function table is
+        // compacted and instructions out of their blocks keep stale numbers.)
+        if legacy_nonzero {
+            self.legacy_nonzero();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// The bits of a binary32 constant given as one (not as a cast).
+    fn f32_bits(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize] {
+            (ty, Const::Float(bits)) if self.types[ty.0 as usize] == TypeDef::Float => Some(*bits),
+            _ => None,
+        }
+    }
+
+    fn is_f32(&self, ty: Ty) -> bool {
+        self.types[ty.0 as usize] == TypeDef::Float
+    }
+
+    /// Whether `v` is a 32-bit integer.
+    fn is_i32(&self, v: V) -> bool {
+        self.int_bits(self.type_of(v)) == Some(32)
+    }
+
+    /// Proof A of [`Module::legacy_nonzero`]: `x` is a byte decoded to
+    /// [-1, 1] as the console's code writes it,
+    ///
+    /// ```text
+    /// %u = and i32 %input, 255            ; either way round
+    /// %f = uitofp i32 %u to float
+    /// %x = call float @dx.op.tertiary.f32(i32 46, float 0x3F80101020000000, float %f, float -1.0)
+    /// ```
+    ///
+    /// (FMad of binary32 `0x3c008081`, about 2/255, and `0xbf800000`).
+    /// `%f` is one of the 256 whole numbers 0 to 255, each exact; for each,
+    /// the result with one rounding (fused) and with two (product, then
+    /// sum) is a normal number at least 0.0039 from zero: never zero, a
+    /// denormal, an infinity or no number (the tests try all 512).
+    fn byte_decoded(&self, x: V) -> bool {
+        let V::Inst(xi) = x else { return false };
+        let inst = &self.insts[xi as usize];
+        let Op::Call(f, args) = &inst.op else { return false };
+        let &[code, k, f_of_u, c] = &args[..] else { return false };
+        if self.funcs[*f as usize].name != "dx.op.tertiary.f32"
+            || !self.is_f32(inst.ty)
+            || self.int_k(code) != Some((32, 46))
+            || self.f32_bits(k) != Some(0x3c00_8081)
+            || self.f32_bits(c) != Some(0xbf80_0000)
+        {
+            return false;
+        }
+        let V::Inst(fi) = f_of_u else { return false };
+        let Op::Cast(Cast::UiToFp, u) = self.insts[fi as usize].op else { return false };
+        if !self.is_f32(self.insts[fi as usize].ty) || !self.is_i32(u) {
+            return false;
+        }
+        let V::Inst(ui) = u else { return false };
+        let Op::Bin(Bin::And, p, q) = self.insts[ui as usize].op else { return false };
+        self.int_k(p) == Some((32, 255)) || self.int_k(q) == Some((32, 255))
+    }
+
+    /// Proof B of [`Module::legacy_nonzero`]: `x` is a whole number plus
+    /// one half,
+    ///
+    /// ```text
+    /// %f = uitofp i32 %input to float
+    /// %x = fadd float 5.000000e-01, %f     ; either way round
+    /// ```
+    ///
+    /// Every unsigned 32-bit number converts to a finite binary32 number of
+    /// at least 0, and +0.5 added to it gives a finite normal one of at
+    /// least 0.5 (where rounding takes the half away, the sum is the number,
+    /// 2^24 or more).
+    fn half_offset(&self, x: V) -> bool {
+        let V::Inst(xi) = x else { return false };
+        let inst = &self.insts[xi as usize];
+        let Op::Bin(Bin::Add, p, q) = inst.op else { return false };
+        if !self.is_f32(inst.ty) {
+            return false;
+        }
+        let whole = |v: V| {
+            let V::Inst(i) = v else { return false };
+            let Op::Cast(Cast::UiToFp, n) = self.insts[i as usize].op else { return false };
+            self.is_f32(self.insts[i as usize].ty) && self.is_i32(n)
+        };
+        let half = |v: V| self.f32_bits(v) == Some(0x3f00_0000);
+        (half(p) && whole(q)) || (half(q) && whole(p))
+    }
+
+    /// The product a legacy product's zero guard (`lower`'s `legacy_mul`,
+    /// [`crate::emit::rdna::LEGACY`]) gives for every input, if instruction
+    /// `i` is one whose compared factor is never zero:
+    ///
+    /// ```text
+    /// %p = fmul float %a, %b
+    /// %z = fcmp oeq float %x, 0.000000e+00  ; %x is %a or %b
+    /// %r = select i1 %z, float 0.000000e+00, float %p
+    /// ```
+    ///
+    /// with `%x` of [`Self::byte_decoded`] or [`Self::half_offset`]: `%z`
+    /// never holds, so `%r` is `%p` whatever the other factor is (a zero of
+    /// either sign, a denormal, an infinity, any NaN). Both zeros are +0
+    /// (bits 0). The operands are read through `repl`.
+    fn nonzero_guard(&self, repl: &[Option<V>], i: u32) -> Option<V> {
+        let inst = &self.insts[i as usize];
+        let Op::Select(z, zero, p) = inst.op else { return None };
+        let (z, zero, p) = (resolve(repl, z), resolve(repl, zero), resolve(repl, p));
+        if !self.is_f32(inst.ty) || self.f32_bits(zero) != Some(0) {
+            return None;
+        }
+        let V::Inst(pi) = p else { return None };
+        let product = &self.insts[pi as usize];
+        let Op::Bin(Bin::Mul, a, b) = product.op else { return None };
+        if !self.is_f32(product.ty) {
+            return None;
+        }
+        let (a, b) = (resolve(repl, a), resolve(repl, b));
+        let V::Inst(zi) = z else { return None };
+        let Op::Cmp(pred::OEQ, x, k) = self.insts[zi as usize].op else { return None };
+        let (x, k) = (resolve(repl, x), resolve(repl, k));
+        if self.f32_bits(k) != Some(0) || !self.is_f32(self.type_of(x)) || (x != a && x != b) {
+            return None;
+        }
+        (self.byte_decoded(x) || self.half_offset(x)).then_some(p)
+    }
+
+    /// Leaves out the zero guards of legacy products whose compared factor
+    /// is never zero ([`Self::nonzero_guard`]): every use of such a guard's
+    /// select, in the blocks reached from the entry (joins and branch
+    /// conditions too), reads the guarded product instead. The selects and
+    /// comparisons stay where they are for [`DEAD`] (a comparison something
+    /// else reads stays). Returns whether anything changed.
+    pub(super) fn legacy_nonzero(&mut self) -> bool {
+        let reached = self.reached();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Some(p) = self.nonzero_guard(&repl, i) {
+                    repl[i as usize] = Some(p);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for (_, blk) in blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 
     /// Per function: what a call of it does.
@@ -1376,6 +1550,629 @@ impl Module {
         for md in &mut self.mds {
             if let MdDef::Value(_, V::Func(f)) = md {
                 *f = new[*f as usize];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decoded byte as `lower` writes it, or with one detail off.
+    #[derive(Clone, Copy)]
+    struct Byte {
+        mask: u32,
+        /// The mask is the `and`'s first operand.
+        mask_first: bool,
+        cast: Cast,
+        /// The width of the masked integer.
+        bits: u32,
+        name: &'static str,
+        opcode: u32,
+        coefficient: u32,
+        add: u32,
+    }
+
+    const BYTE: Byte = Byte {
+        mask: 255,
+        mask_first: false,
+        cast: Cast::UiToFp,
+        bits: 32,
+        name: "dx.op.tertiary.f32",
+        opcode: 46,
+        coefficient: 0x3c00_8081,
+        add: 0xbf80_0000,
+    };
+
+    /// A whole number plus one half, or with one detail off.
+    #[derive(Clone, Copy)]
+    struct Half {
+        cast: Cast,
+        bits: u32,
+        half: u32,
+        /// The half is the sum's first operand.
+        half_first: bool,
+    }
+
+    const HALF: Half = Half { cast: Cast::UiToFp, bits: 32, half: 0x3f00_0000, half_first: true };
+
+    /// Where the compared factor comes from.
+    #[derive(Clone, Copy)]
+    enum Proof {
+        Byte(Byte),
+        Half(Half),
+        /// A float the program reads, about which nothing is known.
+        Plain,
+    }
+
+    /// A product's guard as `legacy_mul` writes it, or with one detail off.
+    #[derive(Clone, Copy)]
+    struct Guard {
+        pred: u8,
+        /// The bits of the zero compared with, and of the zero selected.
+        compared: u32,
+        selected: u32,
+        /// The select's values the other way round.
+        inverted: bool,
+        /// The compared factor is the product's second.
+        second: bool,
+        /// Another value of the same kind is compared, not the factor.
+        unrelated: bool,
+    }
+
+    const GUARD: Guard =
+        Guard { pred: pred::OEQ, compared: 0, selected: 0, inverted: false, second: false, unrelated: false };
+
+    struct Fixture {
+        m: Module,
+        entry: usize,
+        f32t: Ty,
+        /// The next input's number.
+        next: u32,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut m = Module::default();
+            let entry = m.new_block();
+            let f32t = m.float();
+            Fixture { m, entry, f32t, next: 0 }
+        }
+
+        fn declare(&mut self, name: &str, ret: Ty, params: Vec<Ty>, attr: Attr) -> V {
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m.function(name, fty, Some(attr), false)
+        }
+
+        /// A value of type `ty` the program reads: each a different one.
+        fn input(&mut self, block: usize, ty: Ty) -> V {
+            let i32t = self.m.int(32);
+            let f = self.declare(&format!("input.{}", ty.0), ty, vec![i32t], Attr::ReadOnly);
+            let n = self.m.i32(self.next);
+            self.next += 1;
+            self.m.call(block, f, vec![n])
+        }
+
+        /// A call with an effect that reads `v`.
+        fn sink(&mut self, block: usize, v: V) {
+            let ty = self.m.type_of(v);
+            let void = self.m.void();
+            let f = self.declare(&format!("sink.{}", ty.0), void, vec![ty], Attr::NoUnwind);
+            self.m.call(block, f, vec![v]);
+        }
+
+        /// (the integer input, the decoded byte)
+        fn byte(&mut self, block: usize, d: Byte) -> (V, V) {
+            let int = self.m.int(d.bits);
+            let input = self.input(block, int);
+            let mask = self.m.int_const(int, i64::from(d.mask));
+            let (p, q) = if d.mask_first { (mask, input) } else { (input, mask) };
+            let u = self.m.bin(block, Bin::And, p, q);
+            let f32t = self.f32t;
+            let f = self.m.cast(block, d.cast, u, f32t);
+            let i32t = self.m.int(32);
+            let fmad = self.declare(d.name, f32t, vec![i32t, f32t, f32t, f32t], Attr::ReadNone);
+            let (code, k, c) = (self.m.i32(d.opcode), self.m.f32(d.coefficient), self.m.f32(d.add));
+            (input, self.m.call(block, fmad, vec![code, k, f, c]))
+        }
+
+        /// (the integer input, the number plus a half)
+        fn half(&mut self, block: usize, d: Half) -> (V, V) {
+            let int = self.m.int(d.bits);
+            let input = self.input(block, int);
+            let f32t = self.f32t;
+            let f = self.m.cast(block, d.cast, input, f32t);
+            let h = self.m.f32(d.half);
+            let x = if d.half_first {
+                self.m.bin(block, Bin::Add, h, f)
+            } else {
+                self.m.bin(block, Bin::Add, f, h)
+            };
+            (input, x)
+        }
+
+        fn proof(&mut self, block: usize, p: Proof) -> (V, V) {
+            match p {
+                Proof::Byte(d) => self.byte(block, d),
+                Proof::Half(d) => self.half(block, d),
+                Proof::Plain => {
+                    let t = self.f32t;
+                    let x = self.input(block, t);
+                    (x, x)
+                }
+            }
+        }
+
+        /// `x` times `other` and its guard: [product, comparison, select].
+        fn guard(&mut self, block: usize, x: V, other: V, g: Guard, unrelated: V) -> [V; 3] {
+            let (a, b) = if g.second { (other, x) } else { (x, other) };
+            let p = self.m.bin(block, Bin::Mul, a, b);
+            let compared = if g.unrelated { unrelated } else { x };
+            let k = self.m.f32(g.compared);
+            let z = self.m.cmp(block, g.pred, compared, k);
+            let zero = self.m.f32(g.selected);
+            let r = if g.inverted {
+                self.m.select(block, z, p, zero)
+            } else {
+                self.m.select(block, z, zero, p)
+            };
+            [p, z, r]
+        }
+    }
+
+    /// One guarded product, its result kept: the fixture, the compared
+    /// factor's input, the other factor and [product, comparison, select].
+    fn case(proof: Proof, g: Guard) -> (Fixture, V, V, [V; 3]) {
+        let mut s = Fixture::new();
+        let entry = s.entry;
+        let (input, x) = s.proof(entry, proof);
+        let t = s.f32t;
+        let other = s.input(entry, t);
+        let (_, unrelated) = s.proof(entry, proof);
+        let guarded = s.guard(entry, x, other, g, unrelated);
+        s.sink(entry, guarded[2]);
+        s.m.terminate(entry, Term::Ret);
+        (s, input, other, guarded)
+    }
+
+    /// What the calls with an effect read, in block order.
+    fn sunk(m: &Module) -> Vec<V> {
+        let reached = m.reached();
+        m.blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reached[*b])
+            .flat_map(|(_, blk)| &blk.body)
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name.starts_with("sink.") => Some(args[0]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The instructions left in the blocks reached.
+    fn live(m: &Module) -> Vec<V> {
+        let reached = m.reached();
+        m.blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reached[*b])
+            .flat_map(|(_, blk)| blk.phis.iter().chain(&blk.body))
+            .map(|&i| V::Inst(i))
+            .collect()
+    }
+
+    /// The bits of `v` for the inputs in `env`, an FMad with one rounding
+    /// (`fused`) or two.
+    fn eval(m: &Module, v: V, env: &HashMap<V, u32>, fused: bool) -> u32 {
+        if let Some(&x) = env.get(&v) {
+            return x;
+        }
+        let e = |v: V| eval(m, v, env, fused);
+        let f = |v: V| f32::from_bits(eval(m, v, env, fused));
+        match v {
+            V::Const(i) => match &m.consts[i as usize].1 {
+                Const::Int(x) => *x as u32,
+                Const::Float(bits) => *bits,
+                c => panic!("{c:?}"),
+            },
+            V::Inst(i) => {
+                let inst = &m.insts[i as usize];
+                let float = m.is_f32(inst.ty);
+                match &inst.op {
+                    Op::Bin(Bin::Mul, a, b) if float => (f(*a) * f(*b)).to_bits(),
+                    Op::Bin(Bin::Add, a, b) if float => (f(*a) + f(*b)).to_bits(),
+                    Op::Bin(Bin::And, a, b) => e(*a) & e(*b),
+                    Op::Cast(Cast::UiToFp, x) => (e(*x) as f32).to_bits(),
+                    Op::Cmp(pred::OEQ, a, b) => u32::from(f(*a) == f(*b)),
+                    Op::Select(c, t, x) => {
+                        if e(*c) & 1 != 0 {
+                            e(*t)
+                        } else {
+                            e(*x)
+                        }
+                    }
+                    // (the FMad: every other call is an input)
+                    Op::Call(_, args) => {
+                        let (a, b, c) = (f(args[1]), f(args[2]), f(args[3]));
+                        (if fused { a.mul_add(b, c) } else { a * b + c }).to_bits()
+                    }
+                    op => panic!("{op:?}"),
+                }
+            }
+            v => panic!("{v:?}"),
+        }
+    }
+
+    /// The other factor: zeros of both signs, denormals, normals,
+    /// infinities and NaNs of several encodings.
+    const OTHERS: [u32; 16] = [
+        0,
+        0x8000_0000,
+        1,
+        0x8000_0001,
+        0x007f_ffff,
+        0x0080_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0000,
+        0x7f80_0001,
+        0xffc0_0001,
+        0x7fff_ffff,
+        0xffff_ffff,
+    ];
+
+    fn step(x: u32) -> u32 {
+        x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+    }
+
+    /// The edges of the conversion to binary32.
+    const WHOLE: [u32; 10] =
+        [0, 1, (1 << 23) - 1, 1 << 23, (1 << 24) - 1, 1 << 24, (1 << 24) + 1, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+
+    /// Inputs for each proof: every byte, with and without bits above it;
+    /// the edges of the conversion and a deterministic spread.
+    fn inputs(proof: Proof) -> Vec<u32> {
+        match proof {
+            Proof::Byte(_) => (0..=255u32).flat_map(|n| [n, n | 0xffff_ff00, n | 0x0001_2300]).collect(),
+            _ => {
+                let mut all = WHOLE.to_vec();
+                let mut x = 0x2dc3_64dfu32;
+                for _ in 0..512 {
+                    x = step(x);
+                    all.push(x);
+                }
+                all
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_bytes_are_normal_and_never_zero() {
+        let k = f32::from_bits(0x3c00_8081);
+        // As DXC prints the binary32 constant: in double precision.
+        assert_eq!(f64::from(k).to_bits(), 0x3F80_1010_2000_0000);
+        assert_eq!((-1.0f32).to_bits(), 0xbf80_0000);
+        let mut least = f32::MAX;
+        for n in 0..=255u32 {
+            let f = n as f32;
+            assert_eq!(f as u32, n);
+            for x in [k.mul_add(f, -1.0), k * f - 1.0] {
+                assert!(x.is_finite() && x.is_normal() && x != 0.0, "{n}: {x:e}");
+                least = least.min(x.abs());
+            }
+        }
+        assert!(least > 0.0039 && least < 0.004, "{least:e}");
+        // The two nearest zero, either side of it.
+        for (n, low, high) in [(127.0f32, -0.004f32, -0.0039f32), (128.0, 0.0039, 0.004)] {
+            for x in [k.mul_add(n, -1.0), k * n - 1.0] {
+                assert!(x > low && x < high && x.is_normal(), "{n}: {x:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn whole_numbers_plus_a_half_are_normal_and_never_zero() {
+        assert_eq!(0.5f32.to_bits(), 0x3f00_0000);
+        let check = |n: u32| {
+            let x = n as f32 + 0.5;
+            assert!(x.is_finite() && x.is_normal() && x >= 0.5, "{n:#x}: {x:e}");
+        };
+        for n in WHOLE {
+            check(n);
+        }
+        let mut x = 0x940c_2635u32;
+        for _ in 0..100_000 {
+            x = step(x);
+            check(x);
+        }
+    }
+
+    #[test]
+    fn both_proofs_are_found_with_the_factor_either_side() {
+        let proofs = [
+            Proof::Byte(BYTE),
+            Proof::Byte(Byte { mask_first: true, ..BYTE }),
+            Proof::Half(HALF),
+            Proof::Half(Half { half_first: false, ..HALF }),
+        ];
+        for proof in proofs {
+            for second in [false, true] {
+                let (mut s, _, _, [p, z, r]) = case(proof, Guard { second, ..GUARD });
+                assert!(s.m.legacy_nonzero());
+                // The very product, and the guard left for the dead code.
+                assert_eq!(sunk(&s.m), [p]);
+                assert!(live(&s.m).contains(&r) && live(&s.m).contains(&z));
+                s.m.drop_dead();
+                let left = live(&s.m);
+                assert!(left.contains(&p) && !left.contains(&r) && !left.contains(&z));
+                assert_eq!(sunk(&s.m), [p]);
+            }
+        }
+    }
+
+    #[test]
+    fn rewritten_guards_select_the_same_bits() {
+        for proof in [Proof::Byte(BYTE), Proof::Half(HALF)] {
+            for second in [false, true] {
+                let (mut s, input, other, [p, _, r]) = case(proof, Guard { second, ..GUARD });
+                assert!(s.m.legacy_nonzero());
+                assert_eq!(sunk(&s.m), [p]);
+                for n in inputs(proof) {
+                    for y in OTHERS {
+                        let env = HashMap::from([(input, n), (other, y)]);
+                        for fused in [false, true] {
+                            let product = eval(&s.m, p, &env, fused);
+                            assert_eq!(eval(&s.m, r, &env, fused), product, "{n:#x} {y:#x} {fused}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_shapes_are_left_as_they_are() {
+        let mut cases = Vec::new();
+        for d in [
+            Byte { mask: 127, ..BYTE },
+            Byte { mask: 511, ..BYTE },
+            Byte { mask: 0xff00, ..BYTE },
+            Byte { cast: Cast::SiToFp, ..BYTE },
+            Byte { bits: 16, ..BYTE },
+            Byte { bits: 64, ..BYTE },
+            Byte { coefficient: 0x3c00_8080, ..BYTE },
+            Byte { coefficient: 0x3c00_8082, ..BYTE },
+            Byte { coefficient: 0x3c00_8081 ^ 0x0040_0000, ..BYTE },
+            Byte { coefficient: 0x3c80_8081, ..BYTE },
+            Byte { name: "dx.op.binary.f32", ..BYTE },
+            Byte { name: "dx.op.tertiary.f16", ..BYTE },
+            Byte { opcode: 45, ..BYTE },
+            Byte { opcode: 47, ..BYTE },
+            Byte { add: 0x3f80_0000, ..BYTE },
+            Byte { add: 0xbf80_0001, ..BYTE },
+            Byte { add: 0x8000_0000, ..BYTE },
+        ] {
+            cases.push((Proof::Byte(d), GUARD));
+        }
+        for d in [
+            Half { cast: Cast::SiToFp, ..HALF },
+            Half { bits: 16, ..HALF },
+            Half { bits: 64, ..HALF },
+            Half { half: 0x3eff_ffff, ..HALF },
+            Half { half: 0x3f00_0001, ..HALF },
+            Half { half: 0xbf00_0000, ..HALF },
+            Half { half: 0x3f80_0000, ..HALF },
+        ] {
+            cases.push((Proof::Half(d), GUARD));
+        }
+        for proof in [Proof::Byte(BYTE), Proof::Half(HALF)] {
+            for g in [
+                Guard { compared: 0x8000_0000, ..GUARD },
+                Guard { selected: 0x8000_0000, ..GUARD },
+                Guard { inverted: true, ..GUARD },
+                Guard { pred: pred::UEQ, ..GUARD },
+                Guard { pred: pred::OGE, ..GUARD },
+                Guard { pred: pred::OLE, ..GUARD },
+                Guard { pred: pred::UNE, ..GUARD },
+                Guard { unrelated: true, ..GUARD },
+                Guard { unrelated: true, second: true, ..GUARD },
+            ] {
+                cases.push((proof, g));
+            }
+        }
+        cases.push((Proof::Plain, GUARD));
+        cases.push((Proof::Plain, Guard { second: true, ..GUARD }));
+        for (n, &(proof, g)) in cases.iter().enumerate() {
+            let (mut s, _, _, [_, _, r]) = case(proof, g);
+            let before = s.m.write();
+            assert!(!s.m.legacy_nonzero(), "case {n}");
+            assert_eq!(s.m.write(), before, "case {n}");
+            assert_eq!(sunk(&s.m), [r], "case {n}");
+            // The whole clean-up with and without the switch.
+            let (mut with, ..) = case(proof, g);
+            let (mut without, ..) = case(proof, g);
+            with.m.optimise(MODULE, true);
+            without.m.optimise(MODULE, false);
+            assert_eq!(with.m.write(), without.m.write(), "case {n}");
+        }
+    }
+
+    #[test]
+    fn without_the_switch_the_clean_up_is_as_before() {
+        /// `optimise` as it was before the switch.
+        fn before(m: &mut Module, passes: u32) {
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                for _ in 0..4 {
+                    let mut changed = m.merge(passes);
+                    if passes & FOLD != 0 {
+                        changed |= m.prune();
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            if passes & DEAD != 0 {
+                m.drop_dead();
+            }
+        }
+        for proof in [Proof::Byte(BYTE), Proof::Half(HALF), Proof::Plain] {
+            for passes in [MODULE, DEAD, FOLD | DEAD, REUSE | FACTS | DEAD, LOADS | FIXED, 0] {
+                for second in [false, true] {
+                    let (mut a, ..) = case(proof, Guard { second, ..GUARD });
+                    let (mut b, ..) = case(proof, Guard { second, ..GUARD });
+                    a.m.optimise(passes, false);
+                    before(&mut b.m, passes);
+                    assert_eq!(a.m.write(), b.m.write(), "{passes}");
+                }
+            }
+        }
+        // With it, the guard alone goes.
+        let (mut a, _, _, [p, _, r]) = case(Proof::Half(HALF), GUARD);
+        let (mut b, ..) = case(Proof::Half(HALF), GUARD);
+        a.m.optimise(MODULE, true);
+        b.m.optimise(MODULE, false);
+        assert_ne!(a.m.write(), b.m.write());
+        assert_eq!(sunk(&a.m), [p]);
+        assert_eq!(sunk(&b.m), [r]);
+        assert!(!live(&a.m).contains(&r) && live(&b.m).contains(&r));
+    }
+
+    /// Guards with uses in several blocks, at joins and in a chain:
+    /// (the fixture, [byte input, half input, other, other 2], the guarded
+    /// products' values by name).
+    struct Graph {
+        s: Fixture,
+        inputs: [V; 4],
+        blocks: [usize; 3],
+        p1: V,
+        z1: V,
+        r1: V,
+        p1b: V,
+        r1b: V,
+        xh: V,
+        p2: V,
+        z2: V,
+        r2: V,
+        z3: V,
+        r3: V,
+        j1: V,
+        j2: V,
+    }
+
+    fn graph() -> Graph {
+        let mut s = Fixture::new();
+        let t = s.f32t;
+        let entry = s.entry;
+        let [left, right, join] = [s.m.new_block(), s.m.new_block(), s.m.new_block()];
+        let (byte_in, xa) = s.byte(entry, BYTE);
+        let (half_in, xh) = s.half(entry, HALF);
+        let (o1, o2, plain) = (s.input(entry, t), s.input(entry, t), s.input(entry, t));
+        // Two guards on one comparison, which a call reads too.
+        let [p1, z1, r1] = s.guard(entry, xa, o1, GUARD, xa);
+        let p1b = s.m.bin(entry, Bin::Mul, o2, xa);
+        let zero = s.m.f32(0);
+        let r1b = s.m.select(entry, z1, zero, p1b);
+        s.sink(entry, z1);
+        // A guarded product of a guard's result.
+        let p2 = s.m.bin(entry, Bin::Mul, r1, xh);
+        let z2 = s.m.cmp(entry, pred::OEQ, xh, zero);
+        let r2 = s.m.select(entry, z2, zero, p2);
+        // A neighbouring guard whose factor may be zero; the branch reads its
+        // comparison.
+        let [_, z3, r3] = s.guard(entry, plain, o1, GUARD, plain);
+        s.sink(entry, r1);
+        s.sink(entry, r1b);
+        s.m.terminate(entry, Term::CondBr(z3, left, right));
+        // Uses in a block below, and at the join.
+        s.sink(left, r1);
+        s.sink(left, r2);
+        s.m.terminate(left, Term::Br(join));
+        s.m.terminate(right, Term::Br(join));
+        let j1 = s.m.phi(join, t);
+        s.m.set_phi(j1, vec![(r1, left), (r3, right)]);
+        let j2 = s.m.phi(join, t);
+        s.m.set_phi(j2, vec![(r2, left), (r1, right)]);
+        s.sink(join, j1);
+        s.sink(join, j2);
+        s.m.terminate(join, Term::Ret);
+        Graph {
+            s,
+            inputs: [byte_in, half_in, o1, o2],
+            blocks: [left, right, join],
+            p1,
+            z1,
+            r1,
+            p1b,
+            r1b,
+            xh,
+            p2,
+            z2,
+            r2,
+            z3,
+            r3,
+            j1,
+            j2,
+        }
+    }
+
+    fn at(v: V) -> usize {
+        let V::Inst(i) = v else { panic!("{v:?}") };
+        i as usize
+    }
+
+    #[test]
+    fn every_use_reads_the_product_and_the_rest_stays() {
+        let original = graph();
+        let mut g = graph();
+        g.s.m.optimise(MODULE, true);
+        let m = &g.s.m;
+        let [left, right, _] = g.blocks;
+        // Uses in the block, below it and at the joins; the comparison that
+        // a call reads stays, as do the neighbouring guard and its branch.
+        assert_eq!(sunk(m), [g.z1, g.p1, g.p1b, g.p1, g.p2, g.j1, g.j2]);
+        let Op::Phi(rows) = &m.insts[at(g.j1)].op else { panic!() };
+        assert_eq!(rows, &vec![(g.p1, left), (g.r3, right)]);
+        let Op::Phi(rows) = &m.insts[at(g.j2)].op else { panic!() };
+        assert_eq!(rows, &vec![(g.p2, left), (g.p1, right)]);
+        assert!(matches!(m.insts[at(g.p2)].op, Op::Bin(Bin::Mul, a, b) if a == g.p1 && b == g.xh));
+        assert!(matches!(m.term(g.s.entry), Some(Term::CondBr(c, l, r)) if c == g.z3 && l == left && r == right));
+        let kept = live(m);
+        for v in [g.p1, g.z1, g.p1b, g.p2, g.z3, g.r3, g.j1, g.j2] {
+            assert!(kept.contains(&v), "{v:?}");
+        }
+        for v in [g.r1, g.r1b, g.r2, g.z2] {
+            assert!(!kept.contains(&v), "{v:?}");
+        }
+        // The same bits as the program before, where the comparisons and
+        // products can be evaluated (not the joins).
+        let before = [original.z1, original.r1, original.r1b, original.r1, original.r2];
+        let after = sunk(m);
+        let after = &after[..5];
+        let [byte_in, half_in, o1, o2] = g.inputs;
+        assert_eq!(g.inputs, original.inputs);
+        for n in [0, 1, 127, 128, 255, 0xffff_ff80] {
+            for h in [0, 1, 1 << 24, u32::MAX] {
+                for y in OTHERS {
+                    for y2 in [0, 0x8000_0000, 0x7f80_0000, 0x7fc0_0001] {
+                        let env = HashMap::from([(byte_in, n), (half_in, h), (o1, y), (o2, y2)]);
+                        for fused in [false, true] {
+                            for (&a, &b) in before.iter().zip(after) {
+                                assert_eq!(
+                                    eval(&original.s.m, a, &env, fused),
+                                    eval(m, b, &env, fused),
+                                    "{n:#x} {h:#x} {y:#x} {y2:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

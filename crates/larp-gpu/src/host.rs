@@ -3231,6 +3231,9 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    // The resource holds the heap itself. This also keeps the live-byte
+    // count until the chunk leaves both its list and the spare pool.
+    _placement: Option<crate::ownedslab::Placed>,
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
     /// ([`fill_late`]); an upload heap's buffer may only be read.
     card: bool,
@@ -3262,7 +3265,7 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk: most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
-const SCRATCH_FIRST: u64 = 256 << 10;
+pub(crate) const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
@@ -3297,14 +3300,31 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
-fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, Option<crate::ownedslab::Placed>)> {
+    use crate::copyslab;
+    use crate::made::times;
+
+    let mut placement = None;
+    let made = if copyslab::eligible(copyslab::Kind::Scratch, size) && host.supports_gpu_upload() {
+        let mut clock = times::begin();
+        if let Some((buffer, data, placed)) = copyslab::scratch(&mut clock) {
+            times::end(clock, times::Class::ScratchSlab, size, true);
+            placement = Some(placed);
+            Some((buffer, data))
+        } else {
+            times::declined(&mut clock);
+            host.card_mapped_timed(Pool::Bind, size, false, clock)
+        }
+    } else {
+        host.card_mapped_buffer(Pool::Bind, size)
+    };
+    if let Some((buffer, data)) = made {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
-        return Some(made);
+        return Some((buffer, data, placement));
     }
-    host.upload_buffer(Pool::Bind, size)
+    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, None))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -3350,7 +3370,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = scratch_buffer(host, size)?;
+    let (buffer, data, placement) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3365,6 +3385,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        _placement: placement,
         card,
     })
 }
@@ -11938,7 +11959,8 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len)?;
+            let (buffer, data, placement) = scratch_buffer(host, len)?;
+            debug_assert!(placement.is_none());
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -14100,10 +14122,17 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
-            p.meter.frame(p.hwnd);
-            return Some(false);
+        // Intel's swap chain generates instead (`crate::xefg`): one generator
+        // at a time. The frame's colour without the interface, where the
+        // interface is no plane, is taken here as `dlssfg::present` takes it.
+        let xess = crate::xefg::presents();
+        let hudless_copy = if xess { crate::hudless::presented(&shown.texture) } else { None };
+        if !xess {
+            let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+            if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -14161,6 +14190,62 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
+            }
+            if xess {
+                // XeSS frame generation: the frame's inputs, tagged where the
+                // title's picture is in the back buffer, copied or drawn
+                // scaled, and no interface plane is over it yet. With planes
+                // to come, the back buffer now is the picture without the
+                // interface, of the back buffer's size as Intel's swap chain
+                // asks (after larp-amd 53134c91, Not4Eric's fix for pictures
+                // of another size). Without, the colour copied in front of
+                // the title's interface composite (`crate::hudless`) where it
+                // has the back buffer's format: as it is where it has the
+                // back buffer's size, else drawn scaled into a texture of
+                // that size as the picture is into the back buffer
+                // (`xefg::scaled_hudless`); else none.
+                let copy_fits = |t: &ID3D12Resource| {
+                    let d = t.GetDesc();
+                    (d.Width, d.Height, d.Format) == (u64::from(width), height, format)
+                };
+                let scaled = match hudless_copy.as_ref() {
+                    Some(t) if over.is_empty() && t.GetDesc().Format == format && !copy_fits(t) => {
+                        let (made, before) = crate::xefg::scaled_hudless([width, height], format);
+                        if let Some(before) = before {
+                            // Until the lists that drew into it have run.
+                            retire(before);
+                        }
+                        made.filter(|target| {
+                            list.ResourceBarrier(&[transition(
+                                t,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            let drawn = crate::planes::record(self, list, target, [width, height], format, t, format, false);
+                            list.ResourceBarrier(&[transition(
+                                t,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            drawn
+                        })
+                    }
+                    _ => None,
+                };
+                let hudless = if !over.is_empty() {
+                    Some((&back, state))
+                } else if let Some(target) = scaled.as_ref() {
+                    Some((target, D3D12_RESOURCE_STATE_RENDER_TARGET))
+                } else {
+                    hudless_copy.as_ref().filter(|t| copy_fits(t)).map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST))
+                };
+                crate::xefg::tag(list, hudless, [width, height], format);
+                if let Some(copy) = hudless_copy.clone() {
+                    // Until the list that may read it has run.
+                    retire(copy);
+                }
+            }
+            if drawn {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
@@ -14220,7 +14305,9 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::xefg::after_present();
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -14289,9 +14376,14 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Intel's XeSS frame generation swap chain where XeSS is the frame
+            // generator and the card takes it (`crate::xefg`): it shows and
+            // paces the pictures it generates itself; else ours.
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let swap_chain = match crate::xefg::swap_chain(&factory, self.device.as_raw(), queue, hwnd, &desc) {
+                Some(intel) => intel,
+                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+            };
             crate::hostmem::swap_chain(&swap_chain, BUFFERS);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -14299,8 +14391,11 @@ impl Host {
             // title's picture. The layer takes the key itself
             // ([`alt_enter`]). On the factory the swap chain names as its
             // parent, which is the one whose association counts.
+            // (Intel's swap chain, `crate::xefg`, is made on our factory: that
+            // one where it names no parent.)
             let associated = swap_chain
                 .GetParent::<IDXGIFactory1>()
+                .or_else(|_| factory.cast::<IDXGIFactory1>())
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
@@ -14365,6 +14460,14 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True only for this process's foreground presentation window.
+pub(crate) fn picture_in_front() -> bool {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    // SAFETY: read-only queries on the presentation window. During an
+    // activation change a null foreground window also counts as inactive.
+    !hwnd.0.is_null() && unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -14682,8 +14785,15 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.supports_gpu_upload() {
+            return None;
+        }
+        self.card_mapped_timed(pool, size, uav, crate::made::times::begin())
+    }
+
+    fn supports_gpu_upload(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
+        *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -14694,11 +14804,17 @@ impl Host {
                 )
             };
             asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
-            return None;
-        }
-        let mut clock = crate::made::times::begin(); // `LARP_HITCH_MS`
+        })
+    }
+
+    #[track_caller]
+    fn card_mapped_timed(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        mut clock: Option<crate::made::times::Clock<'_>>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
