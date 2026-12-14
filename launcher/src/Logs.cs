@@ -913,7 +913,7 @@ namespace LarpSlop
                     (ini ? "settings.ini is the game's settings file as it is at the export (the F10 menu's and Settings' Controls and Display), not necessarily the session's.\r\n" : "") +
                     "pc.txt is this PC at the export.\r\n" +
                     (launcherLog.Length > 0 ? "launcher.log is LARPSLOP's own log (its newest part): updates, the PC check, every Play.\r\n" : "") +
-                    (pcCheck != null ? "pc-check.json is the PC check's facts and verdict, as Settings' PC check shows them.\r\n" : "") +
+                    (pcCheck != null ? "pc-check.json contains local system information and startup checks.\r\n" : "") +
                     (hide ? "The Windows user name, the computer name and folders outside the game's folder are replaced with <user>, <pc> and <folder>.\r\n"
                           : "Nothing was hidden: user name, computer name and folders are as they were.\r\n"));
             }

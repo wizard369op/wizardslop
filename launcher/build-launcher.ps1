@@ -36,11 +36,12 @@ if (-not $Version) {
 if ($Version -notmatch '^\d{1,6}\.\d{1,6}(\.\d{1,6})?$') { throw "The version '$Version' is not 1.2 or 1.2.3." }
 $utf8 = New-Object System.Text.UTF8Encoding $false
 
-# ---- 1. The page: one file, app.css and app.js inlined, the preview parts left out, a strict content policy ----
+# ---- 1. The page: one file, both stylesheets and app.js inlined, the preview parts left out, a strict content policy ----
 $ui = Join-Path $here 'ui'
 $html = [IO.File]::ReadAllText((Join-Path $ui 'index.html'), $utf8)
 $html = [regex]::Replace($html, '<!--preview-->.*?<!--/preview-->\r?\n?', '', 'Singleline')
 $css = [IO.File]::ReadAllText((Join-Path $ui 'app.css'), $utf8)
+$art = [IO.File]::ReadAllText((Join-Path $ui 'midnight.css'), $utf8)
 $js = [IO.File]::ReadAllText((Join-Path $ui 'app.js'), $utf8)
 $fontsCss = ''
 $fontsDir = Join-Path $ui 'fonts'
@@ -56,6 +57,7 @@ if (Test-Path (Join-Path $fontsDir 'fonts.css')) {
 $csp = '<meta http-equiv="Content-Security-Policy" content="default-src ''none''; style-src ''unsafe-inline''; script-src ''unsafe-inline''; img-src data:; font-src data:">'
 $html = $html.Replace('<meta charset="utf-8">', "<meta charset=""utf-8"">`n$csp")
 $html = $html.Replace('<link rel="stylesheet" href="app.css">', "<style>`n$fontsCss`n$css`n</style>")
+$html = $html.Replace('<link rel="stylesheet" href="midnight.css">', "<style>`n$art`n</style>")
 $html = $html.Replace('<script src="app.js"></script>', "<script>`n$js`n</script>")
 if ($html.Contains('src="preview.js"') -or $html.Contains('fonts.googleapis')) { throw 'The page still loads a preview part.' }
 [IO.File]::WriteAllText((Join-Path $obj 'page.html'), $html, $utf8)
@@ -167,7 +169,7 @@ if ($PrivateTest) { $args_ += '/define:PRIVATETEST' }
 $args_ += $sources
 & $csc @args_
 if ($LASTEXITCODE -ne 0) { throw "csc ended with code $LASTEXITCODE" }
-Write-Host ("Built {0} ({1:N0} KB), LARPSLOP {2}" -f $exe, ((Get-Item $exe).Length / 1KB), $Version)
+Write-Host ("Built {0} ({1:F0} KB), LARPSLOP {2}" -f $exe, ((Get-Item $exe).Length / 1KB), $Version)
 if ($UpdateTest) { Write-Host 'This is an update TEST build: its updater takes LARPSLOP_TEST_FEED and LARPSLOP_TEST_KEY. Never ship it.' }
 
 # ---- 5. The self-test ----

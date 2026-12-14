@@ -3,9 +3,7 @@
 // To the host: chrome.webview.postMessage({cmd, ...}).
 // From it: {type: 'state' | 'tab' | 'log' | 'exporting' | 'exported', ...}.
 //
-// The page: a painted scene, the stage lower left (wordmark, verdict, one figure line, actions, one line under them)
-// and drawers from the right. Each drawer is a spec registered with LarpSlop.drawer(id, spec) (see "drawers" below);
-// the PC check, Settings and the Log are all this file's.
+// The home screen, Settings, System information and Log share the host's state.
 (function () {
   'use strict';
 
@@ -29,10 +27,6 @@
   const n = (x) => (x == null || isNaN(x) ? '' : nf.format(x));
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   const SEP = '<span class="sep">·</span>';
-  function joinAnd(list) {
-    if (list.length < 2) return list.join('');
-    return list.slice(0, -1).join(', ') + ' and ' + list[list.length - 1];
-  }
   function plural(x, one, many) { return n(x) + ' ' + (x === 1 ? one : many); }
   // a length of time in a few words: 40 s, 12 min, 1 h 5 min
   function mins(s) {
@@ -70,7 +64,6 @@
     return String(s || '').replace(/\((R|TM|tm|r)\)/g, '').replace(/\s+CPU\b/, '').replace(/\s*@.*$/, '')
       .replace(/\s+\d+-Core Processor/i, '').replace(/\s+with Radeon.*$/i, '').replace(/\s+Processor$/i, '').replace(/\s+/g, ' ').trim();
   }
-  const noMaker = (s) => cleanName(s).replace(/^(AMD|NVIDIA|Intel)\s+/i, '');
   function osName(r) {
     const m = /^(Windows (?:10|11))\b/.exec(r.product || '');
     const base = m ? m[1] : r.product || 'Windows';
@@ -93,10 +86,8 @@
     disc: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.3"/>',
     monitor: '<rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20h6M12 16.5V20"/>',
     pad: '<path d="M7.6 7.5h8.8a4.6 4.6 0 0 1 4.5 5.4l-.5 2.7a2.7 2.7 0 0 1-4.7 1.3L14 15h-4l-1.7 1.9a2.7 2.7 0 0 1-4.7-1.3l-.5-2.7a4.6 4.6 0 0 1 4.5-5.4z"/><path d="M8.5 10.3v3M7 11.8h3"/><circle cx="15.6" cy="11.3" r=".6" fill="currentColor"/><circle cx="17" cy="12.8" r=".6" fill="currentColor"/>',
-    stack: '<ellipse cx="12" cy="6.2" rx="7" ry="2.7"/><path d="M5 6.2v5.6c0 1.5 3.1 2.7 7 2.7s7-1.2 7-2.7V6.2"/><path d="M5 11.8v5.9c0 1.5 3.1 2.7 7 2.7s7-1.2 7-2.7v-5.9"/>',
     code: '<path d="M9 7.5L4.5 12 9 16.5M15 7.5l4.5 4.5-4.5 4.5"/>',
     info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.2"/><path d="M12 7.9v.1" stroke-width="2.4"/>',
-    minus: '<path d="M6.5 12h11"/>',
     bang: '<path d="M12 6.5v7"/><path d="M12 17.4v.1" stroke-width="2.6"/>',
     spin: '<path d="M12 3.5a8.5 8.5 0 1 1-8.5 8.5"/>',
     stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
@@ -106,17 +97,7 @@
     chevU: '<path d="M6.5 14.5l5.5-5.5 5.5 5.5"/>',
     search: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l4.5 4.5"/>',
     copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.2a1.7 1.7 0 0 0-1.7-1.7H6.2a1.7 1.7 0 0 0-1.7 1.7v7.6a1.7 1.7 0 0 0 1.7 1.7h2.3"/>',
-    // the PC check's parts, one glyph each (card memory has none: it belongs to the card)
-    gpu: '<path d="M3 4.5v15"/><rect x="5.6" y="6.3" width="15.4" height="10.4" rx="1.8"/><circle cx="14.6" cy="11.5" r="2.9"/><path d="M8.6 9.4v4.2"/><path d="M8.4 16.7v2.6h6v-2.6"/>',
-    cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><rect x="9.7" y="9.7" width="4.6" height="4.6" rx=".8"/><path d="M9.8 3.6v2.9M14.2 3.6v2.9M9.8 17.5v2.9M14.2 17.5v2.9M3.6 9.8h2.9M3.6 14.2h2.9M17.5 9.8h2.9M17.5 14.2h2.9"/>',
-    ram: '<rect x="2.8" y="6.6" width="18.4" height="9" rx="1.6"/><path d="M6.8 9.6v3M10.3 9.6v3M13.7 9.6v3M17.2 9.6v3"/><path d="M5.6 15.6v2.8M8.6 15.6v2.8M15.4 15.6v2.8M18.4 15.6v2.8"/>',
-    win: '<rect x="3.2" y="4.6" width="17.6" height="14.8" rx="2.4"/><path d="M3.2 8.9h17.6"/><path d="M6.3 6.75h.01M8.7 6.75h.01" stroke-width="2.2"/>',
-    drive: '<rect x="3.2" y="6.4" width="17.6" height="11.2" rx="2.4"/><path d="M3.2 12.6h17.6"/><path d="M16.8 15.1h.01" stroke-width="2.4"/>',
     pkg: '<path d="M12 3.6l7.6 4.1v8.6L12 20.4l-7.6-4.1V7.7z"/><path d="M4.6 7.8L12 11.9l7.4-4.1M12 11.9v8.4"/>',
-    bus: '<path d="M4 8.8h14.4M15.6 5.9l2.9 2.9-2.9 2.9"/><path d="M20 15.2H5.6M8.4 12.3l-2.9 2.9 2.9 2.9"/>',
-    page: '<path d="M6.5 3.6h7.4l3.6 3.6v13.2h-11z"/><path d="M13.6 3.6v3.9h3.9"/><path d="M9.2 12.2h5.6M9.2 15.6h5.6"/>',
-    shield: '<path d="M12 3.6l6.8 2.7v5.2c0 4.2-2.8 7.4-6.8 8.9-4-1.5-6.8-4.7-6.8-8.9V6.3z"/>',
-    ext: '<path d="M8.4 15.6l7.2-7.2M9.8 8.4h5.8v5.8"/>',
     star: '<path d="M12 3.9l2.63 5.32 5.87.86-4.25 4.14 1 5.85L12 17.3l-5.25 2.77 1-5.85L3.5 10.08l5.87-.86z"/>',
     undo: '<path d="M9 5.5L5 9.5l4 4"/><path d="M5 9.5h9a4.75 4.75 0 0 1 0 9.5h-3"/>',
   };
@@ -131,384 +112,37 @@
     '<rect x="9" y="8" width="5" height="14.5" rx="2.5" fill="url(#mk-g)"/><rect x="19" y="8" width="4.2" height="9" rx="2.1" fill="url(#mk-g)"/></g>' +
     '<rect x="3" y="3" width="26" height="26" rx="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
 
-  // ================================================================ the PC check, in words
-
-  // the tested PC and what larp measured on it (Compat.Reference); the host's state.compat.reference wins when it is there
-  const REF = { card: 'AMD Radeon RX 7900 XTX', cpu: 'AMD Ryzen 7 7800X3D', ram: 32, firstStartMin: 15, driveMin: 2, driveFps: 30, driveDrawsMax: 9700,
-                spinCap: 60, spinMs: 24.4, spinFps: 41 };
-  const PART = { gpu: 'graphics card', cpu: 'processor', vram: 'card memory', ram: 'memory', os: 'Windows version', vcrt: 'Visual C++ runtime',
-                 disk: 'free space', files: 'larp’s files', game: 'copy of the game', commit: 'page file', sac: 'Smart App Control' };
-  const TRY_WORD = { gpu: 'card', cpu: 'processor', os: 'Windows version' };
-  const HARD = ['gpu', 'cpu', 'ram', 'os'];                        // a fail here needs other hardware (or Windows)
-
+  // The hardware probe informs automatic settings. Only concrete launch problems need a response.
   function rowsOf(c) { const R = {}; ((c && c.rows) || []).forEach((r) => { R[r.id] = r; }); return R; }
-  const untried = (r) => !!r && r.status === 'ok' && (r.id === 'gpu' || r.id === 'cpu' || r.id === 'os');
-  const avxOff = (r) => { const m = (r && r.missing) || []; return m.length === 1 && m[0] === 'OS-AVX'; };
-  const vendorOf = (r) => (r && r.vendorId === '0x10de' ? 'NVIDIA' : r && r.vendorId === '0x8086' ? 'Intel' : '');
 
-  // what a processor lacks, by its most known name
-  const lacksName = (r) => { const m = ((r && r.missing) || []).filter((x) => x !== 'OS-AVX'); return m.indexOf('AVX2') >= 0 ? 'AVX2' : m[0] || 'instructions'; };
-
-  // the home line's tail for a part that falls short: "<part> <state>", like every other tail
-  function warnShort(r) {
-    switch (r.reason) {
-      case 'vram-mid': case 'vram-low': return 'only ' + r.gb + ' GB of card memory';
-      case 'ram-mid': case 'ram-low': return 'only ' + r.gb + ' GB of memory';
-      case 'few-threads': return 'only ' + r.threads + ' threads';
-      case 'no-v3': return avxOff(r) ? 'AVX off in Windows' : 'processor lacks ' + lacksName(r);
-      case 'rdna2-hang': case 'rdna4-crash': return 'a known card problem';
-      case 'no-rt11': return 'no ray tracing tier 1.1';
-      case 'disk-low': return 'only ' + gbText(r.freeGb) + ' free';
-      case 'pagefile-small': return 'small page file';
-      case 'sac-on': return 'Smart App Control on';
-      case 'no-media': return 'no Media Feature Pack';
-      case 'wave-other': return 'untried kind of card';
-      case 'no-barriers': return 'enhanced barriers not reported';
-      default: return PART[r.id] || r.id;
-    }
-  }
-  function warnLong(r) {
-    switch (r.reason) {
-      case 'vram-mid': case 'vram-low': return 'its ' + r.gb + ' GB of card memory';
-      case 'ram-mid': case 'ram-low': return 'its ' + r.gb + ' GB of memory';
-      case 'few-threads': return 'the processor’s ' + r.threads + ' threads';
-      case 'no-v3': return avxOff(r) ? 'AVX being off in Windows' : 'the processor’s missing ' + lacksName(r);
-      case 'rdna2-hang': case 'rdna4-crash': return 'a known problem of these cards';
-      case 'no-rt11': return 'the missing ray tracing tier 1.1';
-      case 'disk-low': return 'the free space';
-      case 'pagefile-small': return 'the small page file';
-      case 'sac-on': return 'Smart App Control';
-      case 'no-media': return 'the missing Media Feature Pack';
-      case 'wave-other': return 'this kind of graphics card';
-      case 'no-barriers': return 'the enhanced barriers Windows doesn’t report';
-      default: return 'the ' + (PART[r.id] || r.id);
-    }
-  }
-
-  // The verdict: {k, cls, word, reason (the home line's tail), title and say (the drawer's), again (a check runs)}.
-  function judge(c) {
-    const R = rowsOf(c);
-    const checking = !c || c.state === 'checking';
-    if (!c || !c.verdict) {
-      if (checking) return { k: 'checking', cls: 'is-wait', word: 'Checking your PC…', R: R };
-      return { k: 'none', cls: 'is-none', word: 'Not checked', reason: 'couldn’t read this PC', title: 'Couldn’t check this PC', say: 'You can still try Play.', R: R };
-    }
-    const rows = c.rows || [];
-    const v = { k: c.verdict, R: R, again: checking };
-    if (c.verdict === 'tested') {
-      return Object.assign(v, { cls: 'is-ok', word: 'Tested', reason: 'same card and processor', say: 'Same graphics card and processor as the PC it was tested on.' });
-    }
-    if (c.verdict === 'cant') {
-      const fails = rows.filter((r) => r.status === 'fail');
-      const hard = fails.filter((r) => HARD.indexOf(r.id) >= 0);
-      v.fails = fails;
-      v.cls = 'is-bad';
-      if (hard.length) {
-        v.word = 'Can’t run';
-        v.reason = hardShort(hard);
-        v.say = hardSay(hard);
-      } else {
-        v.fixable = true;
-        v.word = 'Can’t run yet';
-        v.reason = fails.length === 1 ? '1 thing to fix' : fails.length + ' things to fix';
-        v.say = fails.length === 1 ? 'Fix the thing below, then check again.' : 'Fix the ' + fails.length + ' things below, then check again.';
+  function blocker(r) {
+    switch (r.id) {
+      case 'gpu': {
+        const needs = { 'no-card': 'No DirectX 12 graphics card detected', 'no-sm66': 'Shader Model 6.6 required',
+          'no-tier3': 'Resource binding tier 3 required', 'no-mesh': 'Mesh shaders required', 'no-waveops': 'Wave operations required' };
+        return [needs[r.reason] || 'DirectX 12 Ultimate required', 'Update Windows and your graphics driver.'];
       }
-      return v;
-    }
-    // The card or the processor couldn't be read (the host then says "should"): no verdict worth the name. It never
-    // blocks Play.
-    const lost = ['gpu', 'cpu'].filter((id) => !R[id] || R[id].status === 'unknown');
-    if (lost.length) {
-      return Object.assign(v, { k: 'none', cls: 'is-none', word: 'Not checked', reason: 'couldn’t read the ' + lost.map((id) => TRY_WORD[id]).join(' or '),
-        title: lost.length > 1 ? 'Couldn’t check this PC' : 'Couldn’t check the ' + PART[lost[0]], say: 'You can still try Play.' });
-    }
-    // should: say what is untried; else what falls short; else what could not be checked
-    v.cls = 'is-warn';
-    v.word = 'Should run';
-    const tried = rows.filter(untried);
-    const warns = rows.filter((r) => r.status === 'warn');
-    const unknown = rows.filter((r) => r.status === 'unknown' && !(r.id === 'vram' && R.gpu && R.gpu.status !== 'ok' && R.gpu.status !== 'tested'));
-    if (tried.length) {
-      const w = tried.map((r) => TRY_WORD[r.id]);
-      v.say = 'It has everything the game needs, but this ' + joinAnd(w) + (tried.length > 1 ? ' haven’t' : ' hasn’t') + ' been tried yet.';
-      v.reason = joinAnd(w) + ' untested';
-    } else if (warns.length) {
-      v.say = 'It has everything the game needs, but ' + warnLong(warns[0]) + ' may hold it back.';
-      v.reason = warnShort(warns[0]);
-    } else if (unknown.length) {
-      const w = unknown.map((r) => PART[r.id] || r.id);
-      v.say = 'It should run, but the ' + joinAnd(w) + ' couldn’t be checked.';
-      v.reason = unknown.length === 1 ? w[0] + ' not checked' : 'some parts not checked';
-    } else {
-      v.say = 'It has everything the game needs.';
-      v.reason = 'everything it needs';
-    }
-    return v;
-  }
-
-  // can't run, the home line's tail: "card and processor too old", "too little memory"; more than two kinds: the parts
-  function hardShort(hard) {
-    const old = [], other = [];
-    hard.forEach((r) => {
-      if (r.id === 'gpu') { if (r.reason === 'no-card') other.push('no usable card'); else old.push('card'); }
-      else if (r.id === 'cpu') other.push(avxOff(r) ? 'AVX off in Windows' : 'processor lacks AVX2');
-      else if (r.id === 'ram') other.push('too little memory');
-      else if (r.id === 'os') { if (r.reason === 'os-32bit') other.push('32-bit Windows'); else old.push('Windows'); }
-    });
-    const list = (old.length ? [joinAnd(old) + ' too old'] : []).concat(other);
-    if (list.length <= 2) return list.join(', ');
-    const SAY = { gpu: 'card', cpu: 'processor', ram: 'memory', os: 'Windows' };
-    return joinAnd(hard.map((r) => SAY[r.id])) + ' fall short';
-  }
-
-  // a processor that fails: the game's code uses AVX and AVX2 throughout
-  const cpuSay = (c) => (avxOff(c) ? 'Windows has AVX turned off, and the game needs it.' : 'The processor lacks AVX2, which the game needs.');
-  function hardSay(hard) {
-    const has = (id) => hard.filter((r) => r.id === id)[0];
-    const g = has('gpu'), c = has('cpu'), m = has('ram'), o = has('os');
-    const out = [];
-    if (g && g.reason === 'no-card') out.push('No graphics card the game can use was found.');
-    else if (g) out.push('The graphics card is too old for the game.');
-    if (c) out.push(cpuSay(c));
-    if (m) out.push('This PC has too little memory.');
-    if (o) out.push(o.reason === 'os-32bit' ? 'The game needs 64-bit Windows.' : 'This Windows is too old for the game.');
-    return out.slice(0, 2).join(' ');
-  }
-
-  // the free space the disk row means: the cache folder's drive alone when that one is too full (freeGb adds both
-  // drives when the caches are on two)
-  function freeOf(r) { return r.reason === 'disk-full' && r.cacheFreeGb != null ? r.cacheFreeGb : r.freeGb; }
-  // the reasons that stop the game; on a part that can't run, the only notes it keeps
-  const FAIL = { 'no-card': 1, 'no-avx2': 1, 'no-sm66': 1, 'no-tier3': 1, 'no-mesh': 1, 'no-waveops': 1, 'ram-tiny': 1, 'os-old': 1, 'os-32bit': 1,
-                 'vcrt-missing': 1, 'disk-full': 1, 'larp-missing': 1, 'files-missing': 1, 'game-missing': 1, 'game-version': 1, 'game-dlls': 1 };
-  // the reasons that say a part works by the rules but is not the tested one
-  const UNTRIED = { 'intel-emulated': 1, 'vendor-other': 1, 'rdna-untested': 1, 'wave32': 1, 'wave-other': 1, 'win10-untested': 1 };
-  // a card, processor or Windows not tried yet, also when it falls short as well (its row then shows the worse status)
-  const notTried = (r) => !!r && (r.status === 'ok' || r.status === 'warn') && (r.id === 'gpu' || r.id === 'cpu' || r.id === 'os') &&
-    (r.status === 'ok' || (r.reasons || []).some((x) => UNTRIED[x]) || (r.id === 'cpu' && !/7800X3D/i.test(r.name || '')));
-  // the warnings that cost speed (the others may get in the game's way)
-  const SLOW = { 'vram-mid': 1, 'vram-low': 1, 'ram-mid': 1, 'ram-low': 1, 'few-threads': 1 };
-  // well under the tested PC's card memory or memory: the Series S's lighter settings ask less of both (a card with
-  // 12 GB or more, or a PC with 24 GB, is not sent to them); whether the game runs as one (Settings, Display)
-  const LIGHTER = { 'vram-low': 1, 'ram-low': 1 };
-  const seriesS = (s) => !!(s && s.settings && s.settings.console === 'series-s');
-
-  // ---------------------------------------------------------------- "Your PC": the parts, in words
-
-  // The parts in one fixed order (a status never moves a row): [row id, part glyph, label]. Card memory has no glyph:
-  // it belongs to the card (its size beside the name, or a sub-row under it when it falls short). Then the rows the
-  // host adds, each only when it has something to say.
-  const PARTS = [
-    ['gpu', 'gpu', 'Graphics card'], ['vram', null, 'Card memory'], ['cpu', 'cpu', 'Processor'], ['ram', 'ram', 'Memory'],
-    ['os', 'win', 'Windows'], ['disk', 'drive', 'Free space'],
-    ['vcrt', 'pkg', 'Runtime'], ['files', 'folder', 'larp’s files'], ['commit', 'page', 'Page file'], ['sac', 'shield', 'Smart App Control'],
-    ['game', 'disc', 'Your copy'],
-  ];
-  const MAIN = { gpu: 1, vram: 1, cpu: 1, ram: 1, os: 1, disk: 1 };
-
-  // a row's status on the page: tested, ok (fine), new (works by the rules, not tried yet), warn, bad, unk
-  function stOf(r) {
-    switch (r.status) {
-      case 'fail': return 'bad';
-      case 'warn': return 'warn';
-      case 'unknown': return 'unk';
-      case 'tested': return 'tested';
-      default: return r.id === 'gpu' || r.id === 'cpu' || r.id === 'os' ? 'new' : 'ok';
+      case 'cpu': return [(r.missing || []).includes('OS-AVX') ? 'AVX is disabled in Windows' : 'This processor lacks AVX2'];
+      case 'ram': return ['Low system memory', gbText(r.gb) + ' of RAM detected.'];
+      case 'os': return ['64-bit Windows 10 version 1909 or later required'];
+      case 'vcrt': return ['Visual C++ runtime missing', '', 'vcredist', 'Get from Microsoft'];
+      case 'disk': return ['Low disk space', gbText(r.cacheFreeGb ?? r.freeGb) + ' free on the cache drive.', 'pickCache', 'Use another drive'];
+      case 'files': return [r.reason === 'larp-missing' ? 'larp.exe is missing' : 'Launcher files missing', 'Extract the entire ZIP again.'];
+      case 'game': return [r.reason === 'game-version' ? 'Unsupported game version' : r.reason === 'game-dlls' ? 'Incomplete game files' : 'Game not found',
+        '', 'pickGame', 'Choose folder'];
+      default: return ['Missing requirement', r.id];
     }
   }
 
-  // the status word beside the glyph (none for a fine part: the glyph says it)
-  function tagOf(r, st) {
-    if (st === 'new') return 'Not tried yet';
-    if (st === 'unk') return 'Couldn’t check';
-    if (st === 'bad') {
-      switch (r.reason) {
-        case 'no-card': return 'Not usable';
-        case 'no-avx2': return avxOff(r) ? 'AVX off' : 'Lacks AVX2';
-        case 'ram-tiny': return 'Too little';
-        case 'os-32bit': return '32-bit';
-        case 'vcrt-missing': case 'larp-missing': case 'files-missing': return 'Missing';
-        case 'disk-full': return 'Full';
-        case 'game-missing': return 'Not found';
-        case 'game-dlls': return 'Incomplete';
-        case 'game-version': return 'Other version';
-        default: return 'Too old';
-      }
-    }
-    if (st === 'warn') {
-      switch (r.reason) {
-        case 'no-v3': return avxOff(r) ? 'AVX off' : 'Lacks ' + lacksName(r);
-        case 'rdna2-hang': case 'rdna4-crash': return 'Known problem';
-        case 'no-rt11': return 'No ray tracing';
-        case 'pagefile-small': return 'Small';
-        case 'sac-on': return 'May block it';
-        case 'no-media': return 'Missing';
-        case 'few-threads': return 'Few threads';
-        case 'wave-other': return 'Missing effects';
-        case 'no-barriers': return 'May not start';
-        case 'vram-mid': case 'vram-low': case 'ram-mid': case 'ram-low': case 'disk-low': return 'Low';
-        default: return 'Falls short';
-      }
-    }
-    return '';
-  }
-
-  // the cache folder's drive letter, when the free space is that one drive's
-  function driveOf(r, s) {
-    // (the shown path starts %LOCALAPPDATA% for the default folder: the host sends its drive)
-    const m = /^([A-Za-z]):/.exec((s.paths && (s.paths.cacheDrive || s.paths.cache)) || '');
-    return m && (r.sameDrive === true || r.localFreeGb == null || r.reason === 'disk-full') ? m[1].toUpperCase() + ':' : '';
-  }
-
-  // what this PC has, in the value column
-  function valueOf(id, r, s) {
-    switch (id) {
-      case 'gpu': return r.name ? cleanName(r.name) : r.status === 'fail' ? 'None found' : '';
-      case 'cpu': return cleanName(r.name).replace(/^\d+(?:st|nd|rd|th) Gen\s+/i, '');      // (13th Gen Intel Core i5: Intel Core i5)
-      case 'vram': case 'ram': return r.gb != null ? r.gb + ' GB' : '';
-      case 'os': return r.product || r.displayVersion ? osName(r) : '';
-      case 'disk': { const f = freeOf(r), d = driveOf(r, s); return f != null ? gbText(f) + (d ? ' on ' + d : '') : ''; }
-      case 'vcrt': return 'Microsoft Visual C++';
-      case 'files': return r.reason === 'larp-missing' ? 'larp.exe' : joinAnd(r.missing || []);
-      case 'commit': return 'Fixed size';
-      case 'sac': return 'On';
-      case 'game': { const g = s.game || {}; if (r.reason === 'game-missing') return ''; return g.version ? 'Version ' + g.version : g.dir ? String(g.dir).split(/[\\/]/).filter(Boolean).pop() : ''; }
-      default: return '';
-    }
-  }
-  // the short form on the shared line of fine parts
-  function fineOf(id, r, s) {
-    if (id === 'ram') return r.gb + ' GB memory';
-    if (id === 'disk') { const d = driveOf(r, s); return gbText(freeOf(r)) + ' free' + (d ? ' on ' + d : ''); }
-    return valueOf(id, r, s);
-  }
-
-  // One note per reason, in the player's words: a string (one line per fact when an array), {t, then} where `then`
-  // (what it means for play) is left out on a PC that can't run, or {t, act: [action, label, aria, glyph]} for a fix.
-  const DX12U_NEED = 'It needs a <span class="nw">DirectX 12 Ultimate</span> card: <span class="nw">Radeon RX 6000</span>, ' +
-    '<span class="nw">GeForce RTX 20</span>, <span class="nw">Intel Arc</span> or newer.';
-  function noteOf(reason, r, R) {
-    switch (reason) {
-      case 'rdna-untested': return 'It’s an AMD card like the tested one.';
-      case 'wave32': { const v = vendorOf(r); return 'On ' + (v ? v + ' cards' : 'this kind of card') + ' a few effects may be missing.'; }
-      case 'wave-other': return 'A few effects will likely be missing on this card.';
-      case 'rdna2-hang': return ['GPU hangs are reported on some <span class="nw">RX 6000</span> cards. LARPSLOP’s fixes for them are on by default, but not every card is confirmed yet.',
-        'If the game stops with “the card hung”, play once with crash data and export the report.'];
-      case 'rdna4-crash': return ['A driver crash before the menu was reported on <span class="nw">RX 9000</span> cards. LARPSLOP carries fixes for it, not yet confirmed by a player.',
-        'If it still crashes, export the report from the Log.'];
-      case 'no-rt11': return 'It lacks DirectX ray tracing tier 1.1, so larp turns the game’s ray tracing off.';
-      case 'sm-unknown': return 'Its shader model can’t be read here: this Windows’ own DirectX 12 knows 6.5 at most. The newer one larp brings reads it when the game starts.';
-      case 'barriers-unknown': return 'Whether it has DirectX 12 enhanced barriers, which larp needs, can’t be read here: this Windows’ DirectX 12 is older than the one larp brings.';
-      case 'two-cards': return 'This PC also has ' + esc(joinAnd(r.others || [])) + '. larp uses the card Windows lists first; to choose it, add larp.exe in Windows’ Settings, System, Display, Graphics.';
-      case 'no-card': return [DX12U_NEED, 'Install or update the graphics driver first.'];
-      case 'no-sm66': case 'no-tier3': case 'no-mesh': case 'no-waveops':
-        // (on Windows before 2004 the card may be fine: Windows' own DirectX 12 answers the shader model here)
-        return r.oldWindows ? [DX12U_NEED, 'If the card is newer than that, update Windows and the graphics driver.'] : DX12U_NEED;
-      case 'no-barriers': return ['Windows’ own DirectX 12 says it lacks enhanced barriers, which larp needs. The newer DirectX 12 larp brings may still find them; if not, the game won’t start.', 'Updating the graphics driver may add them.'];
-      case 'intel-emulated': return 'A few of the game’s instructions are AMD-only and take a slower path on Intel.';
-      case 'vendor-other': return 'It’s neither AMD nor Intel.';
-      case 'few-threads': return { t: 'Has ' + r.threads + ' threads; the game was made for 14', then: ', so it may run slower.' };
-      case 'no-avx2':
-        if (avxOff(r)) return 'Windows has AVX turned off. The game’s code uses AVX and AVX2 throughout, so it stops at once.';
-        return 'It lacks AVX2, which the game’s code uses throughout: it stops at once. Every <span class="nw">Intel Core</span> from 4th gen on and every ' +
-          '<span class="nw">AMD Ryzen</span> has it.';
-      case 'no-v3': {
-        if (avxOff(r)) return 'Windows has AVX turned off. The processor the game was made for has it; if the game uses it, it stops at once.';
-        const names = ((r && r.missing) || []).filter((x) => x !== 'OS-AVX');
-        const say = names.indexOf('AVX2') >= 0 ? ['AVX2'] : names;
-        const it = say.length > 1 ? 'them' : 'it';
-        return 'It lacks ' + esc(joinAnd(say)) + ', which the processor the game was made for has; if the game uses ' + it + ', it stops at once. Every ' +
-          '<span class="nw">Intel Core</span> from 4th gen on and every <span class="nw">AMD Ryzen</span> has ' + it + '.';
-      }
-      case 'vram-mid': return { t: 'Less than the tested card’s 24 GB. How much the game needs isn’t measured', then: ', so it may stutter.' };
-      case 'vram-low': {
-        const td = ((S && S.controls && S.controls.picture) || {}).texture_detail;
-        if (td && td !== 'default' && td !== 'full') return 'Well under the tested card’s 24 GB. Texture detail is lowered (Settings, Display) to save card memory.';
-        return { t: 'Well under the tested card’s 24 GB. If the game stutters, lower the texture detail: it saves much of the card’s memory.',
-          act: ['lowerTextures', 'Lower texture detail', 'Lower the texture detail one level (Settings, Display)'] };
-      }
-      case 'ram-mid': return { t: 'A little under the tested PC’s 32 GB.', then: ' It may stutter.' };
-      case 'ram-low': return { t: 'Well under the tested PC’s 32 GB.', then: ' It may stutter, or run out of memory.' };
-      case 'ram-tiny': return 'The game is made for 13.5 GB of memory, more than this PC has.';
-      case 'win10-untested': return 'Tested on Windows 11 only.';
-      case 'no-media': return 'The Media Feature Pack is missing, and the game plays its videos with it: it may stop there. Add it in Settings, Apps, Optional features.';
-      case 'os-old': return 'The game needs Windows 10 version 1909 or newer.';
-      case 'os-32bit': return 'The game needs 64-bit Windows.';
-      case 'vcrt-missing': return { t: 'The game can’t start without it.', act: ['vcredist', 'Get it', 'Get the Visual C++ runtime from Microsoft (opens the browser)', 'ext'] };
-      case 'disk-low': { const g = (S && S.settings && S.settings.dstorageGb) || '256'; return { t: 'larp keeps what the game streams in the cache folder, up to ' + g + ' GB, so it grows as you play. Free some space' + (g === '256' ? ', or lower the stream cache limit in Settings, Caches.' : '.'), act: ['pickCache', 'Use another drive'] }; }
-      case 'disk-full': return { t: 'On the tested PC the first start left about 12 GB in the cache folder. Free some space.', act: ['pickCache', 'Use another drive'] };
-      case 'larp-missing': return 'larp.exe isn’t next to LARPSLOP. Unpack the whole zip again.';
-      case 'files-missing': return ['larp.exe needs these beside it: ' + esc(joinAnd(r.missing || [])) + '.', 'Unpack the whole zip again.'];
-      case 'pagefile-small': return 'The game takes a lot of memory, page file included. Let Windows manage the page file size.';
-      case 'sac-on': return 'It may block the game, which isn’t signed. Not tried yet.';
-      case 'game-missing': return { t: 'Choose the folder again.', act: ['pickGame', 'Choose folder'] };
-      case 'game-dlls': return 'Some of the game’s files are missing. Copy the whole folder again.';
-      case 'game-version': return 'This copy is a different version from the one LARPSLOP runs.';
-      default: return null;
-    }
-  }
-
-  // "Your PC" for the drawer: {rows, fine}. rows: {id, ic, k, v, x, st, tag, sub, lines[], act}; fine: the short forms
-  // of the parts with nothing to say. The card and the processor always get a row (the verdict is about them); the
-  // other parts only when they are not fine. `cant`: the PC can't run it whatever is fixed (no consequences, no fixes).
-  function pcRows(s, cant) {
-    const R = rowsOf(s.compat), g = R.gpu, vr = R.vram;
-    // card memory: its own row when it falls short, unless the card itself blocks the game (a new card brings its own)
-    const vramRow = !!(vr && vr.status === 'warn' && !(g && g.status === 'fail'));
-    const rows = [], fine = [];
-    PARTS.forEach((P) => {
-      const id = P[0], r = R[id];
-      if (!r || (id === 'vram' && !vramRow)) return;
-      const st = stOf(r);
-      if ((st === 'ok' || st === 'tested') && id !== 'gpu' && id !== 'cpu') {
-        if (MAIN[id] && fineOf(id, r, s)) fine.push(fineOf(id, r, s));
-        return;
-      }
-      const row = { id: id, ic: P[1], k: P[2], v: valueOf(id, r, s), st: st, tag: tagOf(r, st), sub: id === 'vram', lines: [], act: null };
-      if (id === 'gpu' && !vramRow && vr && vr.gb != null) row.x = vr.gb + ' GB';
-      const seen = {};
-      (r.reasons || []).forEach((rs) => {
-        // a part that stops the game says only why (not "may run slower" too), and which card larp takes
-        if (st === 'bad' && !FAIL[rs] && rs !== 'two-cards') return;
-        const t = noteOf(rs, r, R);
-        if (!t) return;
-        let lines;
-        if (typeof t === 'string') lines = [t];
-        else if (Array.isArray(t)) lines = t;
-        else {
-          // the consequence goes on a PC that can't run: nothing to expect of it
-          lines = [t.then ? (cant ? (/[.!?]$/.test(t.t) ? t.t : t.t + '.') : t.t + t.then) : t.t];
-          if (t.act && !cant && !row.act) row.act = t.act;
-        }
-        lines.forEach((l) => { if (!seen[l]) { seen[l] = 1; row.lines.push(l); } });
-      });
-      // short of card memory or memory: the Series S's lighter settings (Settings, Display) are one press away
-      if (!cant && (r.reasons || []).some((rs) => LIGHTER[rs])) {
-        if (seriesS(s)) row.lines.push('The game runs as a Series S, with its lighter settings.');
-        else if (!row.act && !(s.settings || {}).seriesSBlocked) row.act = ['seriesS', 'Use Series S', 'Run the game as a Series S, with its lighter settings: less detail and less memory'];
-      }
-      // an AMD processor of another model: nothing to warn of, but it is not the tested one
-      if (id === 'cpu' && st === 'new' && !(r.reasons || []).length) row.lines.push('It’s an AMD processor like the tested one.');
-      rows.push(row);
-    });
-    return { rows: rows, fine: fine };
-  }
-
-  // can't run, on the home screen: "<part> · <why>", the fix as a button where there is one
-  function blockers(v) {
-    return (v.fails || []).map((r) => {
-      switch (r.id) {
-        case 'gpu': return { name: noMaker(r.name) || 'Graphics card', why: r.reason === 'no-card' ? (r.name ? 'no DirectX 12' : 'none found') : 'too old' };
-        case 'ram': return { name: r.gb + ' GB of memory', why: 'too little' };
-        case 'os': return { name: osName(r), why: r.reason === 'os-32bit' ? 'needs 64-bit' : 'too old' };
-        case 'vcrt': return { name: 'Visual C++ runtime', why: 'missing', act: ['vcredist', 'Get it'] };
-        case 'disk': return { name: gbText(freeOf(r)) + ' free', why: 'too little room', act: ['pickCache', 'Use another drive'] };
-        case 'files': return { name: 'larp’s files', why: 'missing' };
-        case 'game': return { name: 'Your copy', why: r.reason === 'game-version' ? 'a different version' : r.reason === 'game-dlls' ? 'files missing' : 'not found',
-                              act: r.reason === 'game-missing' ? ['pickGame', 'Choose folder'] : null };
-        default: return { name: PART[r.id] || r.id, why: 'a problem' };
-      }
-    });
+  function blockers(s) {
+    const fails = ((s.compat || {}).rows || []).filter((r) => r.status === 'fail');
+    if (!fails.length) return '';
+    return '<ul class="blockers" role="alert">' + fails.map((r) => {
+      const [name, why, act, label] = blocker(r);
+      return '<li>' + icon('x') + '<span><b>' + esc(name) + '</b>' +
+        (why ? SEP + '<span class="why">' + esc(why) + '</span>' : '') + '</span>' +
+        (act ? sbtn(label, act) : '') + '</li>';
+    }).join('') + '</ul>';
   }
 
   // ================================================================ sessions, in words
@@ -531,13 +165,13 @@
     'version': 'This copy is a different version from the one LARPSLOP runs.',
     'files': 'larp.exe couldn’t read its shader-replace folder. Unpack the whole zip again.',
     'driver': 'The graphics driver crashed. Updating it may help.',
-    'title': 'The game’s own code crashed. Export the log and send it.',
-    'self': 'larp.exe hit a bug. Export the log and send it.',
-    'panic': 'larp.exe stopped on a bug of its own. Export the log and send it.',
-    'abort': 'larp.exe stopped on an internal error. Export the log and send it.',
-    'oldgpu': 'The graphics card or its driver lacks DirectX 12 enhanced barriers, which larp needs. Updating the driver may help.',
-    'nodevice': 'No DirectX 12 device could be made. The D3D12 folder beside larp.exe may be missing, or the card or its driver too old.',
-    'nomesh': 'The graphics card can’t draw parts of the game (no mesh shaders at shader model 6.6).',
+    'title': 'The game crashed.',
+    'self': 'LARPSLOP encountered an internal error.',
+    'panic': 'LARPSLOP encountered an internal error.',
+    'abort': 'LARPSLOP encountered an internal error.',
+    'oldgpu': 'A required graphics feature is missing. Try updating your graphics driver.',
+    'nodevice': 'DirectX 12 couldn’t start. Check the installation and graphics driver.',
+    'nomesh': 'The game needs a graphics card that supports mesh shaders.',
   };
   const REMOVED = { '0x887A0006': 'the card hung', '0x887A0007': 'the card was reset', '0x887A0020': 'a driver error', '0x887A0005': 'the card was removed' };
   // Windows' exit codes, 101 for a panic in larp.exe, 3 for its host abort
@@ -569,43 +203,26 @@
     if (!x || !x.at || x.at === endedSeen || s.busy) return null;
     return /^(crashed|failed|norelease|nofiles|larptree)$/.test(x.how || '') ? x : null;
   }
-  // a stopped card or a crashed driver, on a run without the crash data (LARP_D3D12_DRED): worth one more run with it
-  const wantsDred = (x) => !!(x && x.cause && (x.cause.id === 'gpu-removed' || x.cause.id === 'driver') && !x.dred);
+  // Keep driver codes, stack details and session figures in the crash dialog and log.
   function troubleWords(x) {
-    const c = x.cause, det = [];
-    let say;
-    if (x.how === 'norelease') say = 'larp.exe isn’t next to LARPSLOP. Unpack the whole zip again.';
-    else if (x.how === 'nofiles') {
-      say = 'Files larp.exe needs aren’t next to it.';
-      det.push('Missing: ' + joinAnd(x.missing || []), 'Unpack the whole zip again.');
-    } else if (x.how === 'larptree') {
-      say = 'The cache folder is inside larp’s source folder, where larp.exe writes nothing.';
-      det.push('Choose another in Settings, Game.');
-    } else if (x.how === 'failed') { say = 'The game didn’t start.'; det.push(x.log ? 'The log says why.' : String(x.text || '')); }
-    else if (c && c.id === 'error') say = 'larp.exe stopped: ' + String(c.line || 'an error').replace(/^\s*Error:\s*/i, '');
-    else if (c && CAUSE[c.id]) say = CAUSE[c.id];
-    else say = 'The game stopped with an error.';
-    if (x.how === 'crashed') {
-      if (x.seconds >= 10) det.push('After ' + mins(x.seconds));
-      if (c && c.id === 'gpu-removed' && c.reason) det.push(c.reason + (REMOVED[c.reason] ? ', ' + REMOVED[c.reason] : ''));
-      else if (c && c.module && c.id !== 'title') det.push('in ' + c.module);      // (the title's own module name means nothing)
-      else if (!c && x.code) det.push(codeText(x.code));
-      if (c && c.where) det.push('Card was in: ' + c.where);                       // (the crash data's markers, larp's "card was in")
-      if (c && (c.id === 'gpu-removed' || c.id === 'driver') && cardMemText(x.stats)) det.push(cardMemText(x.stats));
-    }
-    return { say: say, det: det, clamp: !!(c && c.id === 'error') };
+    if (x.how === 'norelease') return 'larp.exe is missing. Extract the entire ZIP again.';
+    if (x.how === 'nofiles') return 'Some launcher files are missing. Extract the entire ZIP again.';
+    if (x.how === 'larptree') return 'Choose a cache folder outside the source folder in Settings → Advanced → Caches.';
+    if (x.how === 'failed') return 'The game didn’t start.';
+    return CAUSE[(x.cause || {}).id] || 'The game stopped with an error.';
   }
 
   // ================================================================ the stage
 
   // A slot's HTML is replaced only when it changed; the focus stays on the same control (by data-key or data-act).
-  function patch(el, html) {
+  function patch(el, html, beforeFocus) {
     if (el.__html === html) return false;
     const a = document.activeElement;
     const had = a && a !== document.body && el.contains(a);
     const key = had ? a.getAttribute('data-key') || a.getAttribute('data-act') : null;
     el.innerHTML = html;
     el.__html = html;
+    if (beforeFocus) beforeFocus();
     if (had) {
       const f = (key && (el.querySelector('[data-key="' + key + '"]') || el.querySelector('[data-act="' + key + '"]'))) ||
                 el.querySelector('button:not([disabled]), [tabindex="0"]');
@@ -614,60 +231,12 @@
     return true;
   }
 
-  function verdictHTML(v) {
-    if (v.k === 'checking') {
-      return '<button class="verdict is-none" type="button" data-act="drawer" data-drawer="pc" data-key="verdict" aria-label="Checking your PC. Open PC check">' +
-        icon('spin', 'spin') + '<b>Checking your PC…</b></button>';
-    }
-    const lead = v.again ? icon('spin', 'spin') : '<span class="dot"></span>';
-    return '<button class="verdict ' + v.cls + '" type="button" data-act="drawer" data-drawer="pc" data-key="verdict" aria-label="' +
-      esc(v.word + ', ' + v.reason + '. Open PC check') + '">' + lead + '<b>' + esc(v.word) + '</b><span class="tail">' + SEP + esc(v.reason) + '</span>' +
-      icon('chevR', 'go') + '</button>';
-  }
-
-  function sessionLine(s) {
-    const x = lastGame(s);
-    // (larp's own figure on the tested PC: a 2-minute drive averaged 30 fps)
-    if (!x) return '<p class="figure"><span class="k">Tested PC</span><span class="n">30 fps</span> on average on a 2-minute drive</p>';
-    // (the line opens that session's log; its id: the session list's, or the run that just ended)
-    const id = x.id || x.log || '';
-    const wrap = (inner, words) => id
-      ? '<p class="figure"><button class="figure-btn" type="button" data-act="openLog" data-id="' + esc(id) + '" data-key="last-session" title="Open this session’s log"' +
-        ' aria-label="' + esc('Last session, ' + words + '. Open its log') + '"><span class="k">Last session</span>' + inner + icon('chevR', 'go') + '</button></p>'
-      : '<p class="figure"><span class="k">Last session</span>' + inner + '</p>';
-    if (x.how === 'failed') return wrap('didn’t start', 'didn’t start');
-    const parts = ['<span class="n">' + mins(x.seconds) + '</span>'], said = [mins(x.seconds)];
-    if (x.stats) { parts.push('<span><span class="n">' + fps(x.stats.fpsAvg) + ' fps</span> on average</span>'); said.push(fps(x.stats.fpsAvg) + ' fps on average'); }
-    const end = { closed: 'closed normally', stopped: 'you stopped it', crashed: 'ended with an error', unknown: 'end not recorded' }[x.how];
-    if (end) { parts.push(end); said.push(end); }
-    return wrap(parts.join(SEP), said.join(', '));
-  }
-
   function effectiveUpscaler(s) {
     const set = s.settings || {}, raw = ((set.pictureExtra || {}).upscaler || '').split('=')[1] || '';
     const pick = ({ 0: 'off', 1: 'dlss', 2: 'fsr', 3: 'xess' })[raw] || raw.toLowerCase();
     return /^(off|dlss|fsr|xess)$/.test(pick) ? pick : ((s.controls || {}).picture || {}).upscaler || 'default';
   }
-  function cacheLine(s) {
-    const g = s.game || {}, c = s.caches || {};
-    // (the game copy's version, said as the copy's: LARPSLOP's own is in Settings, About)
-    const ver = 'Your copy' + (g.version ? ' <span class="n">' + esc(g.version) + '</span>' : '');
-    const t = c.kept ? '' : 'the first start compiles pipelines, about <span class="n">15 min</span>';
-    const set = s.settings || {}, choice = effectiveUpscaler(s);
-    const size = set.resolutionExtra || set.resolution || 'Game resolution';
-    const fsr = set.fsrVersionExtra || set.fsrVersion;
-    const useFsr = choice === 'fsr' || (choice === 'default' && !(set.upscalers || {}).dlss && (set.upscalers || {}).fsr);
-    const up = useFsr && fsr && fsr !== 'auto' ? 'FSR ' + esc(fsr) + ' requested' :
-      { dlss: 'DLSS', fsr: 'FSR', xess: 'XeSS', off: 'Upscaling off' }[choice] || 'Auto upscaling';
-    const rate = (set.frameRateExtra || set.frameRate || '30') + ' fps cap';
-    return '<p><button type="button" class="play-settings" data-act="displaySettings" title="Open Display settings">' +
-      esc(size.replace(/(\d)x(\d)/, '$1 × $2')) + SEP + up + SEP + rate + '</button>' +
-      (!s.firstStart && !s.busy && !playWhy(s) ? SEP + '<button class="play-settings" type="button" data-act="playSafe" title="Play once without troubleshooting overrides">Safe launch</button>' : '') +
-      '<br>' + ver + (t ? SEP + t : '') + '</p>';
-  }
-
-  // under the bar while pipelines compile (no time left: the early pace says nothing about the rest)
-  const COMPILE_NOTE = 'Compiling can be slow at first, then speeds up. The pipelines are kept, so later starts take seconds.';
+  const FIRST_START = 'The first start can take several minutes.';
 
   // the first start's one choice, kept until the folder is accepted
   let wantShortcut = true;
@@ -675,22 +244,11 @@
     return '<label class="opt"><button class="tog sm" type="button" role="switch" data-act="shortcut-choice" aria-checked="' + wantShortcut + '"><i></i></button>Add a desktop shortcut</label>';
   }
 
-  // what the game is doing on its way to its menu, in one line under the verdict
-  function compileLine(b) {
-    const N = (x) => '<span class="n">' + n(x) + '</span>';
+  function compileNote(b) {
     const c = b.compile;
-    if (!c) return 'The game opens in its own window in a few seconds.';
-    return N(c.made) + ' of ' + N(c.of) + ' pipelines compiled' + SEP + 'kept for next time';
-  }
-  // a pipeline the driver takes long over (larp says so after a while), and one larp stopped waiting for (after 2 min)
-  function slowNote(b) {
-    const c = b.compile;
-    if (!c || !(c.slow > 0 || c.letGo > 0)) return '';
-    const t = c.letGo > 0
-      ? plural(c.letGo, 'pipeline', 'pipelines') + ' took the driver too long and ' + (c.letGo > 1 ? 'were' : 'was') + ' let go: the game goes on without ' + (c.letGo > 1 ? 'them' : 'it') +
-        ', and a few things may be missing until ' + (c.letGo > 1 ? 'they are' : 'it is') + ' made.'
-      : plural(c.slow, 'pipeline is', 'pipelines are') + ' taking the driver unusually long. The game stops waiting for ' + (c.slow > 1 ? 'them' : 'it') + ' after 2 minutes.';
-    return '<p class="snote stage-note">' + icon('info') + '<span>' + esc(t) + '</span></p>';
+    if (c && c.letGo > 0) return 'Some graphics may take longer to appear.';
+    if (c && c.slow > 0) return 'Still working. Some steps take longer than others.';
+    return b.first ? FIRST_START : c ? 'This can take a few minutes.' : '';
   }
 
   function slab(label, ic, act, why) {
@@ -729,7 +287,7 @@
   }
 
   function renderStage(s) {
-    const v = judge(s.compat);
+    const issues = blockers(s);
     const b = s.busy, st = b && b.stage;
     const g = s.game || {};
     const prep = st === 'starting' || st === 'compiling';
@@ -738,27 +296,17 @@
     const t = trouble(s);
     let figure, actions, below;
 
-    if (st === 'running') {
-      const copy = '<p>' + (b.safe ? 'Safe launch' + SEP : '') + (g.version ? 'Your copy <span class="n">' + esc(g.version) + '</span>' + SEP : '') +
-        'started ' + hhmm(b.since) + (b.fsr ? SEP + esc(b.fsr) : '') + '</p>';
-      if (b.compile) {
-        figure = '<p class="figure">' + compileLine(b) + '</p>' + slowNote(b);
-        actions = prepActions();
-        below = '<p>' + esc(COMPILE_NOTE) + '</p>';
-      } else {
-        figure = '<p class="figure">The game runs in its own window.</p>';
-        actions = '<div class="play is-on" role="status"><span class="live-dot" aria-hidden="true"></span>Playing' + SEP + '<span class="clock" data-clock="run">' +
-          clockText(since(b.since)) + '</span></div><button class="btn tall" type="button" data-act="stopGame">' + icon('stop') + 'Stop</button>';
-        below = copy;
-      }
-    } else if (prep) {
-      figure = '<p class="figure">' + compileLine(b) + '</p>' + slowNote(b);
+    if (bar) {
+      figure = '';
       actions = prepActions();
-      below = b.compile || b.first ? '<p>' + esc(COMPILE_NOTE) + '</p>' : g.version ? '<p>Your copy <span class="n">' + esc(g.version) + '</span></p>' : '';
+      below = '<p>' + compileNote(b) + '</p>';
+    } else if (st === 'running') {
+      figure = '';
+      actions = '<div class="play is-on" role="status"><span class="live-dot" aria-hidden="true"></span>Playing' + SEP + '<span class="clock" data-clock="run">' +
+        clockText(since(b.since)) + '</span></div><button class="btn tall" type="button" data-act="stopGame">' + icon('stop') + 'Stop</button>';
+      below = b.safe ? '<p>Safe launch</p>' : '';
     } else if (t) {
-      const w = troubleWords(t);
-      figure = '<div class="cause" role="alert">' + icon('x') + '<p class="say' + (w.clamp ? ' clamp' : '') + '">' + esc(w.say) + '</p>' +
-        (w.det.length ? '<p class="det">' + w.det.map(esc).join(SEP) + '</p>' : '') +
+      figure = '<div class="cause" role="alert">' + icon('x') + '<p class="say">' + esc(troubleWords(t)) + '</p>' +
         ((t.how === 'crashed' || t.how === 'failed') ? '<p class="cause-more"><button class="btn sm quiet" type="button" data-act="crashDetails" data-key="crash-details"' +
           ' data-id="' + esc(t.log || '') + '">' + icon('chevR') + '<span>What happened and what to try</span></button></p>' : '') + '</div>';
       // a cause with its own fix: the fix takes the slab (Play again would end the same way), Play steps aside
@@ -770,61 +318,48 @@
         if (t.how === 'failed') {
           if (t.log) actions += '<button class="btn tall" type="button" data-act="openLog" data-id="' + esc(t.log) + '">' + icon('log') + 'Open log</button>';
         } else if (t.log) {
-          // a card or driver that stopped, without the crash data: one more run with it says where (DRED, for a report)
-          if (wantsDred(t)) actions += '<button class="btn tall" type="button" data-act="playDred"' + (playWhy(s) ? ' aria-disabled="true"' : '') +
-            ' title="Plays once more with the graphics card’s crash data on (a little slower). If it stops again, Export log has where it stopped.">' +
-            icon('play') + 'Play with crash data</button>';
           actions += '<button class="btn tall" type="button" data-act="export" data-id="' + esc(t.log) + '">' + icon('down') + 'Export log</button>';
         }
       }
-      below = g.set ? cacheLine(s) : '';
-    } else if (v.k === 'cant') {
-      const L = blockers(v);
-      figure = '<ul class="blockers">' + L.map((x) => '<li>' + icon('x') + '<span><b>' + esc(x.name) + '</b>' + SEP + '<span class="why">' + esc(x.why) + '</span></span>' +
-        (x.act ? '<button class="btn sm" type="button" data-act="' + x.act[0] + '">' + esc(x.act[1]) + '</button>' : '') + '</li>').join('') + '</ul>';
-      const busy = s.compat && s.compat.state === 'checking';
+      below = '';
+    } else if (issues && !st) {
+      figure = issues;
+      const busy = s.compat.state === 'checking';
       actions = '<button class="btn tall" type="button" data-act="recheck"' + (busy ? ' aria-disabled="true"' : '') + '>' +
         icon(busy ? 'spin' : 'refresh', busy ? 'spin' : '') + (busy ? 'Checking…' : 'Check again') + '</button>' +
-        '<button class="btn tall quiet" type="button" data-act="play">Try anyway</button>';
+        (s.release ? '<button class="btn tall quiet" type="button" data-act="play"' + (playWhy(s) ? ' aria-disabled="true"' : '') + '>Try anyway</button>' : '');
       below = s.firstStart ? shortcutOpt() : '';
     } else if (s.firstStart && !g.set) {
       figure = s.setupError
         ? '<p class="figure is-error" role="alert">' + icon('x') + esc(setupWords(s.setupError)) + '</p>'
-        : '<p class="figure">LARPSLOP runs your own Xbox Series X copy. No game files come with it.</p>';
+        : '<p class="figure">You’ll need your own Xbox Series X copy of the game.</p>';
       actions = slab('Choose game folder', 'folder', 'pickGame', '');
       below = shortcutOpt();
     } else {
       if (!s.release) figure = '<p class="figure is-error" role="alert">' + icon('x') + 'larp.exe isn’t next to LARPSLOP. Unpack the whole zip again.</p>';
       else if (s.firstStart && s.setupError) figure = '<p class="figure is-error" role="alert">' + icon('x') + esc(setupWords(s.setupError)) + '</p>';
       else if (s.firstStart) figure = '<p class="figure">Found your copy' + (g.version ? ', version <span class="n">' + esc(g.version) + '</span>' : '') + '.</p>';
-      else figure = sessionLine(s);
+      else figure = '';
       if (st === 'clearing') actions = '<div class="play is-on" role="status">' + icon('spin', 'spin') + 'Clearing ' + esc(b.what) + '…</div>';
       else if (st === 'moving') actions = '<div class="play is-on" role="status">' + icon('spin', 'spin') + moveText(b) + '</div>';
       else actions = slab('Play', 'play', 'play', playWhy(s));
       // (the game an earlier launcher ran, offered: another can be chosen before it is kept)
       if (s.firstStart && g.offered && st !== 'clearing' && st !== 'moving') actions += '<button class="btn tall quiet" type="button" data-act="pickGame">Choose another folder</button>';
-      below = s.firstStart ? shortcutOpt() : cacheLine(s);
+      below = s.firstStart ? shortcutOpt() : !st && s.release && !(s.caches || {}).kept
+        ? '<p>' + FIRST_START + '</p>' : '';
     }
 
-    stage.dataset.mode = st === 'running' ? 'running' : prep ? 'preparing' : t ? 'ended' : v.k === 'cant' ? 'cant' : s.firstStart ? 'first' : 'home';
-    patch($('#s-verdict'), verdictHTML(v));
+    stage.dataset.mode = st === 'running' ? 'running' : prep ? 'preparing' : t ? 'ended' : issues && !st ? 'cant' : s.firstStart ? 'first' : 'home';
     patch($('#s-figure'), figure);
     patch($('#s-actions'), actions);
     patch($('#s-below'), below);
     if (bar) meter(b);
-    renderBar(v);
   }
 
   // the host's words for a folder with no game in it, said shorter
   function setupWords(e) {
     if (/executable is not in that folder/i.test(e)) return 'The game isn’t in that folder or the folders inside it. Choose another.';
     return e;
-  }
-
-  function renderBar(v) {
-    const pip = $('.tools [data-drawer="pc"] .pip');
-    pip.className = 'pip ' + (v.k === 'checking' || v.again ? 'is-wait' : v.cls || '');
-    $('.tools [data-drawer="pc"]').setAttribute('aria-label', v.k === 'checking' ? 'PC check: checking' : 'PC check: ' + v.word);
   }
 
   // ---------------------------------------------------------------- updates (the host's Update.cs)
@@ -928,7 +463,7 @@
       lead: 'LARPSLOP closes, puts the new version in its folder and opens again, in a few seconds. Your saves, settings and caches stay as they are.',
       wide: !!u.notes,
       body: (u.notes ? notesBox(u.notes, 'What’s new in ' + u.version) : '') +
-        '<p class="dlg-note">A new larp.exe can make the next start compile the pipelines again, about 15 minutes on the tested PC.</p>' +
+        '<p class="dlg-note">After an update, the next start may take longer while shaders compile.</p>' +
         '<p class="dlg-note">' + (u.auto ? 'Not now: it goes in by itself the next time LARPSLOP starts.' : 'Not now: Settings, About has it.') + '</p>' +
         '<button class="btn sm quiet dlg-link" type="button" data-act="updPage">What’s new in ' + esc(u.version) + icon('ext') + '</button>',
       yes: 'Restart and update', no: 'Not now', onYes: () => send('updateApply'),
@@ -939,16 +474,13 @@
 
   function soFar(iso) { const t = since(iso); return (t < 60 ? Math.round(t) + ' s' : Math.floor(t / 60) + ' min') + ' so far'; }
 
-  // the bar's own words: what on the left, the time on the right (the counts are in the line above it). Only the time
-  // so far, never a time left: the pace at the start is far slower than later on (an estimate from it said 100+ min),
-  // so COMPILE_NOTE says that instead.
   function meterWords(b) {
     const c = b.compile;
     if (!c) return { what: 'Starting the game', num: '', frac: 1 };
-    // how far, as a share of the pipelines, and the time so far (no time left, as above)
+    // The compile rate varies, so only show elapsed time and progress.
     const pct = c.of ? Math.floor((Math.min(c.made, c.of) / c.of) * 100) + ' %' : '';
     const num = pct ? pct + ' · ' + soFar(c.began) : soFar(c.began);
-    return { what: 'Compiling pipelines', num: num, frac: c.of ? Math.min(1, c.made / c.of) : null };
+    return { what: 'Preparing graphics', num: num, frac: c.of ? Math.min(1, c.made / c.of) : null };
   }
 
   function meter(b) {
@@ -985,7 +517,7 @@
   //
   // LarpSlop.drawer(id, spec) registers one. spec:
   //   title       the header's words
-  //   width       'pc' (680 px) | 'wide' (680 px) | nothing (560 px)
+  //   width       'wide' (680 px) | nothing (560 px)
   //   tools       true: the header gets a .dh-tools slot left of its close button, for the drawer's render to fill
   //   render(body, S)    called when it opens and on every state while open; `body` is the drawer's .dbody (a flex
   //                      column: put a .db for a scrolling body and a .df for a footer, or a layout of its own).
@@ -1084,7 +616,7 @@
     const c = b && b.compile;
     if (st === 'running') h = '<span class="live-dot"></span>Playing' + SEP + clockText(since(b.since));
     else if (st === 'compiling') {
-      h = icon('spin', 'spin') + 'Compiling pipelines';
+      h = icon('spin', 'spin') + 'Preparing graphics';
       if (c && c.of) h += SEP + Math.floor((100 * c.made) / c.of) + ' %';
     } else if (st === 'starting') h = icon('spin', 'spin') + 'Starting the game';
     else if (st === 'clearing') h = icon('spin', 'spin') + 'Clearing ' + esc(b.what);
@@ -1093,189 +625,24 @@
     el.hidden = !h;
   }
 
-  // ---------------------------------------------------------------- the PC check drawer
-  //
-  // "Editorial precision": the verdict (status glyph, the word in its colour, one sentence, the last session), "Your PC"
-  // (one row per part in a fixed order: part glyph | part | what this PC has | status word and glyph, a note under it;
-  // the parts that are fine share one quiet line), and "How it runs on the tested PC" (what larp measured there). Check
-  // again sits in the drawer's header.
-
-  // Status glyphs, one family on a 16 grid. Filled: a known result (fine or tested: a check; falls short: !; blocks: x).
-  // A ring: not known on real hardware (not tried yet: empty; couldn't check: a dash). Only the "Should run" verdict
-  // puts a check in the ring, and only "Can't run yet" an arrow down (one thing to get, then it runs).
-  const INK = '#0e0d14';
-  const SG = {
-    ok: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.9 8.3l2.1 2.1 4.1-4.4" fill="none" stroke="' + INK + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>',
-    meets: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 8.25l1.85 1.85 3.75-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
-    warn: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.5v4.3" stroke="' + INK + '" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1.05" fill="' + INK + '"/>',
-    bad: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6" stroke="' + INK + '" stroke-width="1.7" stroke-linecap="round"/>',
-    get: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.9v6M5.45 8.45L8 11l2.55-2.55" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
-    ring: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/>',
-    unk: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.6 2.35"/><path d="M5.6 8h4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
-    busy: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-opacity=".3" stroke-width="1.4"/><path d="M8 1.7a6.3 6.3 0 0 1 6.3 6.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
-  };
-  const sg = (g, cls) => '<svg class="sg ' + (cls || '') + '" viewBox="0 0 16 16" aria-hidden="true">' + SG[g] + '</svg>';
-  // a row's status: [glyph, colour, the word for screen readers when the row shows none]
-  const PST = { tested: ['ok', 'is-ok', 'tested'], ok: ['ok', 'is-ok', 'fine'], new: ['ring', 'is-warn', 'not tried yet'],
-                warn: ['warn', 'is-warn', 'falls short'], bad: ['bad', 'is-bad', 'blocks the game'], unk: ['unk', 'is-unk', 'couldn’t check'] };
-
-  // what a fix asks, for the "Can't run yet" sentence
-  const FIX = { 'vcrt-missing': 'get the Visual C++ runtime', 'disk-full': 'free some space', 'game-missing': 'choose the game folder',
-                'game-dlls': 'copy the whole game folder over once more', 'larp-missing': 'unpack the whole zip again',
-                'files-missing': 'unpack the whole zip again' };
-
-  // can't run, in the drawer: only what fails, the card first
-  function cantSay(fails) {
-    const has = (id) => fails.filter((r) => r.id === id)[0];
-    const g = has('gpu'), c = has('cpu'), m = has('ram'), o = has('os');
-    const out = [];
-    if (g && g.reason !== 'no-card') out.push('The graphics card is too old for the game.');
-    if (g && g.reason === 'no-card') out.push('No graphics card the game can use was found.');
-    if (c) out.push(cpuSay(c));
-    if (m) out.push('This PC has too little memory for the game.');
-    if (o) out.push(o.reason === 'os-32bit' ? 'The game needs 64-bit Windows.' : 'This Windows is too old for the game.');
-    return out.slice(0, 2).join(' ');
-  }
-  function fixSay(fails) {
-    if (fails.length === 1 && fails[0].reason === 'game-version') return 'This copy is a different version from the one LARPSLOP runs.';
-    const w = fails.map((r) => FIX[r.reason]);
-    if (!w.length || !w.every(Boolean)) return 'Fix the ' + (fails.length === 1 ? 'thing' : fails.length + ' things') + ' below, then check again.';
-    const t = joinAnd(w);
-    return t.charAt(0).toUpperCase() + t.slice(1) + ' below, then check again.';
-  }
-
-  // The drawer's verdict: {g (glyph), cls, word, say}, from the home's judge and the rows the drawer shows.
-  function pcVerdict(s, v, yours) {
-    if (v.k === 'tested') return { g: 'ok', cls: 'is-ok', word: 'Tested', say: 'Same graphics card and processor as the PC it was tested on.' };
-    if (v.k === 'none') return { g: 'unk', cls: 'is-unk', word: v.title || 'Couldn’t check this PC', say: 'You can still try Play.' };
-    if (v.k === 'cant') {
-      const fails = v.fails || [];
-      if (v.fixable) return { g: 'get', cls: 'is-warn', word: 'Can’t run yet', say: fixSay(fails) };
-      return { g: 'bad', cls: 'is-bad', word: 'Can’t run', say: cantSay(fails.filter((r) => HARD.indexOf(r.id) >= 0)) };
-    }
-    // should: what is untried, and how many rows below fall short (never "has everything" while one does)
-    const R = rowsOf(s.compat);
-    const tried = yours.rows.filter((x) => TRY_WORD[x.id] && notTried(R[x.id])).map((x) => TRY_WORD[x.id]);
-    const warns = yours.rows.filter((x) => x.st === 'warn');
-    const unk = yours.rows.filter((x) => x.st === 'unk');
-    const slow = warns.every((x) => R[x.id] && SLOW[R[x.id].reason]);
-    const count = warns.length ? (warns.length === 1 ? '1 thing' : warns.length + ' things') + ' below ' + (slow ? 'may slow it down.' : 'may get in its way.') : '';
-    let say;
-    if (tried.length) say = 'Nothing blocks the game, but this ' + joinAnd(tried) + (tried.length > 1 ? ' haven’t' : ' hasn’t') + ' been tried yet.' + (count ? ' ' + count : '');
-    else if (count) say = 'Nothing blocks the game, but ' + count;
-    else if (unk.length) say = 'Nothing blocks the game, but the ' + joinAnd(unk.map((x) => PART[x.id] || x.k.toLowerCase())) + ' couldn’t be checked.';
-    else say = 'It has everything the game needs.';
-    return { g: 'meets', cls: 'is-warn', word: 'Should run', say: say };
-  }
-
-  // one row: part glyph | part | what this PC has | status word and glyph; the note under it. A row's one action sits on
-  // its first line, left of the status, so every glyph keeps one right edge. A sub-row (card memory under its card) has
-  // no glyph, and its divider starts at the label column.
-  function rowHTML(p, o) {
-    const m = PST[p.st];
-    const word = p.tag ? '<span class="w">' + esc(p.tag) + '</span>' : '<span class="sr">' + m[2] + '</span>';
-    const st = '<span class="st ' + m[1] + '">' + word + sg(m[0]) + '</span>';
-    const a = p.act;
-    const end = a ? '<span class="end">' + st + '<button class="btn sm' + (o.primary === p ? ' primary' : '') + '" type="button" data-act="' + a[0] +
-      '" data-key="pc-' + a[0] + '"' + (a[2] ? ' aria-label="' + esc(a[2]) + '"' : '') + '>' + esc(a[1]) + (a[3] ? icon(a[3]) : '') + '</button></span>' : st;
-    const note = p.lines.length ? '<div class="nt"><p>' + p.lines.join('<br>') + '</p></div>' : '';
-    return '<li class="prow' + (p.sub ? ' sub' : '') + '" data-st="' + p.st + '">' + (p.sub ? '<span></span>' : icon(p.ic, 'pi')) +
-      '<span class="k">' + esc(p.k) + '</span><span class="v">' + esc(p.v) + (p.x ? '<span class="x">' + esc(p.x) + '</span>' : '') + '</span>' +
-      end + note + '</li>';
-  }
-  // the parts that are fine: one quiet line in the text column, one status for all of them
-  const fineHTML = (list) => '<li class="prow fine" data-st="ok"><span class="fl">' + list.map((t) => '<span class="fi">' + esc(t) + '</span>').join(SEP) +
-    '</span><span class="st is-ok"><span class="sr">' + (list.length > 1 ? 'all fine' : 'fine') + '</span>' + sg('ok') + '</span></li>';
-
-  function pcBody(s) {
-    const c = s.compat, v = judge(c);
-    if (v.k === 'checking' || (c && c.state === 'checking')) return checkingHTML(s);
-    const cant = v.k === 'cant' && !v.fixable;
-    const yours = pcRows(s, cant);
-    const V = pcVerdict(s, v, yours);
-    // when a fix is all that stands between the player and the game, its button is the drawer's one primary action
-    // (the runtime's when it is missing, else the first fix's)
-    let primary = null;
-    if (v.k === 'cant' && v.fixable) {
-      const fixes = yours.rows.filter((x) => x.st === 'bad' && x.act);
-      primary = fixes.filter((x) => x.id === 'vcrt')[0] || fixes[0] || null;
-    }
-    // the last session, as long as the home says it was, with its own frame rate (only when it has its figures, which a
-    // session under 30 s of play lacks: an older session's are not shown instead)
-    const x = lastGame(s), st = x && x.stats;
-    const last = st ? '<p class="last"><span class="lk">Last session</span><span><b>' + mins(x.seconds != null ? x.seconds : st.playSeconds) + '</b>' + SEP +
-      '<b>' + fps(st.fpsAvg) + ' fps</b> average</span></p>' : '';
-    let h = '<section class="pcv ' + V.cls + '" aria-labelledby="pcv-w">' + sg(V.g, 'big') + '<h3 id="pcv-w">' + esc(V.word) + '</h3>' +
-      '<p class="say">' + esc(V.say) + '</p>' + last + '</section>';
-    if (yours.rows.length || yours.fine.length) {
-      h += '<section class="pcs" aria-labelledby="yours-t"><div class="pcs-h"><h4 id="yours-t">Your PC</h4></div><ul class="plist surface">' +
-        yours.rows.map((p) => rowHTML(p, { primary: primary })).join('') + (yours.fine.length ? fineHTML(yours.fine) : '') + '</ul></section>';
-    }
-    // the hardware can't run it: nothing to promise, so no numbers from the tested PC (one fix away, they still hold)
-    if (!cant && v.k !== 'none') h += runsHTML(s, v);
-    return h;
-  }
-
-  // The first check, or Check again: the verdict's place says so; the parts keep the result's order. A first check has
-  // read nothing yet; Check again shows what the last one read while it reads again.
-  function checkingHTML(s) {
-    const R = rowsOf(s.compat), g = R.gpu, vr = R.vram;
-    const vramRow = !!(vr && vr.status === 'warn' && !(g && g.status === 'fail'));
-    const rows = PARTS.filter((P) => MAIN[P[0]] && (P[0] !== 'vram' || vramRow)).map((P) => {
-      const id = P[0], r = R[id], val = r ? valueOf(id, r, s) : '';
-      const x = id === 'gpu' && !vramRow && vr && vr.gb != null ? '<span class="x">' + vr.gb + ' GB</span>' : '';
-      return '<li class="prow' + (id === 'vram' ? ' sub' : '') + '" data-st="busy">' + (id === 'vram' ? '<span></span>' : icon(P[1], 'pi')) +
-        '<span class="k">' + P[2] + '</span><span class="v' + (val ? '' : ' wait') + '">' + (val ? esc(val) + x : 'Checking') + '</span>' +
-        '<span class="st is-unk"><span class="sr">checking</span>' + sg('busy', 'turn') + '</span></li>';
-    }).join('');
-    return '<section class="pcv is-busy" aria-labelledby="pcv-w" aria-busy="true">' + sg('busy', 'big turn') + '<h3 id="pcv-w">Checking your PC</h3>' +
-      '<p class="say">This takes a few seconds.</p></section>' +
-      '<section class="pcs" aria-labelledby="yours-t"><div class="pcs-h"><h4 id="yours-t">Your PC</h4></div><ul class="plist surface">' + rows + '</ul></section>';
-  }
-
-  // only what larp measured on the tested PC (state.compat.reference wins); the player's own last session sits under
-  // the verdict instead
-  function runsHTML(s, v) {
-    const ref = Object.assign({}, REF, (s.compat && s.compat.reference) || {});
-    const kept = !!(s.caches && s.caches.kept);
-    const figs = [['Driving', '<b>' + n(ref.driveFps) + ' fps</b> average'], ['Camera spin', '<b>' + n(ref.spinFps) + ' fps</b> at a ' + n(ref.spinCap) + ' fps cap']];
-    // once the pipelines are kept on this PC, its first start is behind the player
-    if (!kept) figs.push(['First start', 'about <b>' + n(ref.firstStartMin) + ' min</b>, once', 'The first start compiles the game’s pipelines, only once']);
-    // not tested: the numbers come from other hardware, and the heading says so where the eye lands
-    const aside = v.k === 'tested' ? '' : '<span class="aside">Measured on ' + esc(noMaker(ref.card).replace(/^Radeon\s+/, '') + ' + ' + noMaker(ref.cpu)) + '. Yours may differ.</span>';
-    return '<section class="pcs" aria-labelledby="runs-t"><div class="pcs-h"><h4 id="runs-t">How it runs on the tested PC</h4>' + aside + '</div>' +
-      '<div class="surface runs"><dl class="figs">' + figs.map((f) => '<div' + (f[2] ? ' title="' + f[2] + '"' : '') + '><dt>' + f[0] + '</dt><dd>' + f[1] + '</dd></div>').join('') + '</dl>' +
-      '<p class="cap">A ' + n(ref.driveMin) + '-minute drive at the 30 fps cap averaged ' + n(ref.driveFps) + ' fps at up to ' + n(ref.driveDrawsMax) +
-      ' draws a frame, with a few frames over 50 ms. A camera spin at a ' + n(ref.spinCap) + ' fps cap took ' + n(ref.spinMs) + ' ms a frame on average.</p>' +
-      '</div></section>';
-  }
-
-  // a drawer body whose content runs past the window's bottom fades out there until it is scrolled to the end, so a
-  // cut-off row reads as "more below" (only the bottom padding hidden is not "more")
-  function pcFade() {
-    const d = $('#d-pc .db');
-    if (!d) return;
-    const pad = parseFloat(getComputedStyle(d).paddingBottom) || 0;
-    d.toggleAttribute('data-more', d.scrollHeight - d.clientHeight - d.scrollTop > Math.max(2, pad - 4));
-  }
-  document.addEventListener('scroll', (e) => { if (e.target && e.target.classList && e.target.classList.contains('db') && e.target.closest('#d-pc')) pcFade(); }, true);
-
-  // Check again, in the header; while a check runs it waits
-  function pcTools(s) {
-    const busy = !s.compat || s.compat.state === 'checking';
-    return '<button class="btn sm recheck" type="button" data-act="recheck" data-key="recheck"' + (busy ? ' aria-disabled="true"' : '') + '>' +
-      icon('refresh') + '<span class="l">Check again</span></button>';
-  }
-
+  // System information is opt-in. Present the detected values without rating them.
   drawer('pc', {
-    title: 'PC check',
-    width: 'pc',
+    title: 'System information',
     tools: true,
     render: function (body, s) {
-      if (!body.__built) { body.innerHTML = '<div class="db pcb"></div>'; body.__built = true; }
-      patch($('.dh-tools', DRAWERS.pc.el), pcTools(s));
-      patch($('.db', body), pcBody(s));
-      pcFade();
+      const busy = !s.compat || s.compat.state === 'checking';
+      const r = rowsOf(s.compat);
+      const info = [
+        ['Graphics card', cleanName(r.gpu && r.gpu.name)], ['Driver', r.gpu && r.gpu.driver],
+        ['Video memory', r.vram && gbText(r.vram.gb)], ['Processor', cleanName(r.cpu && r.cpu.name)],
+        ['Memory', r.ram && gbText(r.ram.gb)], ['Windows', r.os && r.os.product && osName(r.os)],
+      ];
+      const rows = info.filter((x) => x[1]).map(([label, value]) =>
+        '<div><dt>' + label + '</dt><dd>' + esc(value) + '</dd></div>').join('');
+      patch($('.dh-tools', DRAWERS.pc.el), sbtn(busy ? 'Refreshing…' : 'Refresh', 'recheck',
+        { ic: busy ? 'spin' : 'refresh', spin: busy, why: busy ? 'Reading system information.' : '' }));
+      patch(body, '<div class="db">' + blockers(s) + (rows ? '<dl class="specs">' + rows + '</dl>' :
+        busy ? '' : '<p>System information is unavailable.</p>') + '</div>');
     },
   });
 
@@ -1323,8 +690,8 @@
 
   // ---------------------------------------------------------------- Settings
 
-  const CATS = [['game', 'Game', 'disc'], ['display', 'Display', 'monitor'], ['controls', 'Controls', 'pad'],
-                ['caches', 'Caches', 'stack'], ['advanced', 'Advanced', 'code'], ['about', 'About', 'info']];
+  const CATS = [['game', 'Game'], ['display', 'Display'], ['controls', 'Controls'],
+                ['advanced', 'Advanced'], ['about', 'About']];
   let cat = 'game';
 
   // A setting goes to the host as set{key, value}; the line at the foot of the pane says it was kept.
@@ -1391,31 +758,31 @@
     return sbtn(c.planning ? 'Checking…' : on ? 'Moving…' : 'Move…', 'moveCaches', { ic: on ? 'spin' : 'folder', spin: on, why: on ? 'Working on it.' : why, key: 'move-caches' });
   }
 
-  // Settings, Advanced: the card's generation (Switches.AmdGen) and what larp turns on by itself for it (catalog.rs defaults)
-  const CARD_GEN = { rdna1: 'AMD Radeon RX 5000', rdna2: 'AMD Radeon RX 6000', rdna3: 'AMD Radeon RX 7000', rdna4: 'AMD Radeon RX 9000' };
-  const CARD_FIXES = {
-    rdna2: ['Heap reads in pixel programs taken once per wave (the RX 6000 driver’s wrong addresses)', 'Two compute programs marked non-uniform for the same fault'],
-    rdna3: ['Pipeline 06a8af4c912176a2 left out: AMD’s driver hangs on it in a zoom-in in story missions'],
-    rdna4: ['Pipeline 06a8af4c912176a2 left out: AMD’s driver hangs on it in a zoom-in in story missions',
-      'Buffer sizes measured through a handle of their own (the RX 9000 compiler’s fault)'],
-  };
+  // Keep the visible choices short. The same rows are still indexed by Settings search.
+  function options(id, title, body) {
+    return '<details class="manual" id="' + id + '"><summary data-key="' + id + '">' + title + '</summary>' + body + '</details>';
+  }
   const RESET = {
     game: 'Turn minimization back on and automatic backups off. Your folders, existing backups, saves and shortcut stay as they are.',
     display: 'Restore the console, resolution, frame cap and picture settings, including brightness. Extra switches stay in place.',
     controls: 'Restore input preferences and all key bindings for both layouts.',
     caches: 'Restore the size limit and compilation choices. Your cache files and folder stay in place.',
-    advanced: 'Remove all extra switches and restore the original troubleshooting and sound settings.',
+    advanced: 'Reset performance, troubleshooting and sound settings and remove extra switches. Profiles and cache settings stay as they are.',
   };
   const profile = (action, name) => send('profile', { action, name });
-  function resetCategory() {
-    const id = cat, name = CATS.find((x) => x[0] === id)[1];
+  function resetButton(id, s) {
+    return '<div class="reset-row">' + sbtn('Reset ' + resetName(id) + ' settings', 'resetCategory',
+      { cls: 'quiet', key: 'reset-' + id, data: ' data-category="' + id + '"', why: busyWhy(s) }) + '</div>';
+  }
+  const resetName = (id) => id === 'caches' ? 'Cache' : CATS.find((x) => x[0] === id)[1];
+  function resetCategory(el) {
+    const id = el.dataset.category, name = resetName(id);
     dialog({ title: 'Reset ' + name + ' settings?', lead: RESET[id], no: 'Cancel', yes: 'Reset', danger: true, onYes: () => profile('reset', id) });
   }
   function recommendation(s) {
     const r = rowsOf(s.compat), gb = r.vram && r.vram.gb;
-    if (!gb || (r.gpu && r.gpu.status === 'fail')) return '';
-    const choice = gb <= 8 ? 'Performance' : gb < 16 ? 'Balanced' : 'Quality';
-    return 'Try ' + choice + ' first on your ' + gb + ' GB card.';
+    if (!(gb > 0) || !r.gpu || ['fail', 'unknown'].includes(r.gpu.status)) return '';
+    return gb <= 8 ? 'Performance' : gb < 16 ? 'Balanced' : 'Quality';
   }
   const PRESETS = {
     Performance: '936p, Performance upscaling, textures two levels down',
@@ -1423,15 +790,15 @@
     Quality: '1440p, Quality upscaling, full textures',
   };
   function choosePreset() {
-    const now = (S.profiles || {}).preset || 'Custom';
-    const rows = Object.keys(PRESETS).map((name) => '<label class="preset-option"><input type="radio" name="preset" value="' + name + '"' +
-      (now === name ? ' checked' : '') + '><span>' + name + small(PRESETS[name]) + '</span></label>').join('');
-    let name = now;
-    dialog({ title: 'Graphics preset', lead: recommendation(S), no: 'Cancel', yes: 'Apply preset',
-      body: rows + '<p class="dlg-note">All three use automatic upscaling, a 30 fps cap and 16:9 output. Frame generation and moving shadows are off. Adjust any of these choices to make a custom setup.</p>' +
+    const active = (S.profiles || {}).preset, suggested = recommendation(S);
+    let name = PRESETS[active] ? active : suggested;
+    const rows = Object.keys(PRESETS).map((key) => '<label class="preset-option"><input type="radio" name="preset" value="' + key + '"' +
+      (key === name ? ' checked' : '') + '><span>' + key + (key === suggested ? ' · Recommended' : '') + small(PRESETS[key]) + '</span></label>').join('');
+    dialog({ title: 'Graphics preset', no: 'Cancel', yes: 'Apply preset',
+      body: rows + '<p class="dlg-note">All presets use automatic upscaling, 30 fps and 16:9. Applying one turns off frame generation and moving shadows.</p>' +
         ((S.settings.extra || '').trim() ? '<p class="dlg-warn">Extra switches still take priority over the preset.</p>' : ''),
       onOpen: (body) => {
-        $('#dlg-yes').disabled = name === 'Custom';
+        $('#dlg-yes').disabled = !PRESETS[name];
         body.onchange = (e) => { name = e.target.value; $('#dlg-yes').disabled = !PRESETS[name]; };
       },
       onYes: () => profile('preset', name),
@@ -1465,6 +832,63 @@
       danger: action === 'delete' || action === 'replace', no: 'Cancel', onNo: manageProfiles, onYes: () => profile(action, name) });
   }
 
+  function cacheSettings(s) {
+    const c = s.caches || {}, b = s.busy, why = busyWhy(s);
+    const clearing = b && b.stage === 'clearing' ? b.what : '';
+    const moving = b && b.stage === 'moving';
+    let h = moving ? '<p class="swhy" role="status">' + icon('spin', 'spin') + moveText(b) + '</p>'
+          : why && !clearing ? '<p class="swhy" role="status">' + icon('info') + esc(why) + '</p>' : '';
+    if (c.error) h += '<p class="snote">' + icon('bang') + '<span>' + esc(c.error) + '</span></p>';
+    if (c.note) h += '<p class="snote">' + icon('info') + '<span>' + esc(c.note) + '</span></p>';
+    if (c.measureError) h += '<p class="snote">' + icon('bang') + '<span>' + esc(c.measureError) + '</span></p>';
+    const p = s.paths || {}, cwhy = cacheWhy(s);
+    h += srow('Cache folder', pathHTML(p.cache || '') +
+      small('Change folder starts fresh. Move transfers existing caches and removes the originals after verification.'),
+      sbtn('Open', 'open', { ic: 'out', data: ' data-what="cache"', key: 'open-cache', cls: 'quiet' }) +
+      (p.cacheCustom ? sbtn('Use default', 'defaultCache', { cls: 'quiet', why: cwhy }) : '') +
+      sbtn('Change folder', 'pickCache', { why: cwhy }) + moveBtn(s), 'col');
+    // (old sizes stay on show, dimmed, while they are measured again)
+    const size = (x) => (x != null ? '<b class="csize' + (c.measuring ? ' is-stale' : '') + '">' + sizeText(x) + '</b>' : c.measuring ? '<b>Measuring…</b>' : '');
+    const clear = (what, act) => sbtn(clearing === what ? 'Clearing…' : 'Clear', act,
+      { cls: 'danger', ic: clearing === what ? 'spin' : '', spin: clearing === what,
+        why: why || (clearing ? 'Wait until the current job has finished.' : '') || (c.planning ? 'Wait until the new folder has been checked.' : '') });
+    h += srow('Pipelines', small('Clearing these makes the next launch slower.'), size(c.pipelines) + clear('pipelines', 'clearPipelines'));
+    h += srow('Shaders', small('Clearing these makes the next launch slower.'), size(c.shaders) + clear('shaders', 'clearShaders'));
+    // (larp's store of what the game streams, decoded: <cache>\dstorage; it stops growing at its limit, Clear empties it)
+    h += srow('Stream cache', small('Stores recently loaded game data. Clearing it does not rebuild shaders.'),
+      size(c.dstorage) + clear('dstorage', 'clearDstorage'));
+    // (the three together, and the drive they are on: free of its size; Refresh measures again)
+    const drive = c.driveFree != null ? sizeText(c.driveFree) + ' free' + (c.driveSize != null ? ' of ' + sizeText(c.driveSize) : '') +
+      ' on ' + (c.drive ? esc(c.drive) : 'its drive') : '';
+    h += srow('All caches', small(drive + (c.measuredAt && !c.measuring ? (drive ? SEP : '') + 'Measured ' + esc(atText(c.measuredAt)) : '')),
+      size(c.total) + sbtn(c.measuring ? 'Measuring…' : 'Refresh', 'cacheSizes',
+        { cls: 'quiet', ic: c.measuring ? 'spin' : 'refresh', spin: c.measuring, key: 'cache-sizes', why: moving ? 'Wait until the caches have moved.' : '' }));
+    // (no switch: larp takes three quarters of the processor threads. Maximum: LARP_PIPELINE_WORKERS = one for every
+    // thread, 24 at most. Less memory: LARP_PIPELINE_MEMORY_CAP=1, no more than the PC's memory lets compile at once.
+    // A LARP_PIPELINE_WORKERS line in the Extra switches wins over all three)
+    const set = s.settings || {}, cmp = set.compileThreads === 'max' || set.compileThreads === 'memory' ? set.compileThreads : 'auto';
+    const own = set.compileThreadsOwn || 0, most = set.compileThreadsMost || 0, over = set.compileThreadsExtra || '';
+    const radio = (v, label) => '<button type="button" role="radio" data-value="' + v + '" data-key="compileThreads-' + v + '" aria-checked="' + (cmp === v) +
+      '" tabindex="' + (cmp === v ? 0 : -1) + '">' + label + '</button>';
+    h += '<div class="srow col"><div class="sk"><span class="nm" id="l-cmp">Compile threads</span>' +
+      small('Automatic uses ' + (own ? own + ' threads' : 'most CPU threads') + '. Maximum uses ' + (most ? most : 'all available threads') +
+        '. Choose Less memory if the game closes while compiling.') +
+      (over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_PIPELINE_WORKERS=' + esc(over) + ': the game uses that instead.</span></p>' : '') +
+      '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-cmp" data-set="compileThreads">' + radio('memory', 'Less memory') +
+      radio('auto', 'Automatic') + radio('max', 'Maximum') + '</div></div></div>';
+    h += srow('Keep playing while compiling', small('This can reduce pauses during play. New objects may appear up to 1.5 seconds late while their shaders compile. Turn this off to wait for them.'),
+      togHTML(!!set.skipWhileCompiling, 'Keep playing while compiling', 'data-act="tog" data-set="skipWhileCompiling"', 'skipWhileCompiling'));
+    // (LARP_DSTORAGE_CACHE_GB: the stream cache takes no more once it holds this much; 256 GB, larp's own, is no switch)
+    const dsg = set.dstorageGb || '256', dsOver = set.dstorageGbExtra || '';
+    const dsr = (v) => '<button type="button" role="radio" data-value="' + v + '" data-key="dstorageGb-' + v + '" aria-checked="' + (dsg === v) +
+      '" tabindex="' + (dsg === v ? 0 : -1) + '">' + v + ' GB</button>';
+    h += '<div class="srow col"><div class="sk"><span class="nm" id="l-dsg">Stream cache limit</span>' +
+      small('Lowering the limit stops the cache growing. Clear it to reclaim space.') +
+      (dsOver ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_DSTORAGE_CACHE_GB=' + esc(dsOver) + ': the game uses that instead.</span></p>' : '') +
+      '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-dsg" data-set="dstorageGb">' + dsr('32') + dsr('64') + dsr('128') + dsr('256') + '</div></div></div>';
+    return h;
+  }
+
   const PANES = {
     game: function (s) {
       const g = s.game || {}, p = s.paths || {}, sc = s.shortcut || {}, save = s.save || {};
@@ -1472,33 +896,27 @@
       const err = s.setupError ? '<p class="snote">' + icon('bang') + '<span>' + esc(setupWords(s.setupError)) + '</span></p>' : '';
       let h = srow('Game folder', (g.set ? pathHTML(g.dir || '') + small(g.version ? 'Your copy, version ' + esc(g.version) : '') : small('Not chosen yet.')) + err,
         sbtn(g.set ? 'Change' : 'Choose', 'pickGame'));
-      const cerr = (s.caches || {}).error ? '<p class="snote">' + icon('bang') + '<span>' + esc(s.caches.error) + '</span></p>' : '';
-      // (Change folder and Use the default only point the game at another folder; Move takes the caches along)
-      const cwhy = cacheWhy(s);
-      h += srow('Cache folder', pathHTML(p.cache || '') + small((p.cacheFree != null ? bytesText(p.cacheFree) + ' free. ' : '') +
-          'Change folder starts fresh at the new location. Move copies and verifies your caches before removing the originals.') + cerr,
-        (p.cacheCustom ? sbtn('Use the default', 'defaultCache', { cls: 'quiet', why: cwhy }) : '') + sbtn('Change folder', 'pickCache', { why: cwhy }) + moveBtn(s), 'col');
       h += srow('Desktop shortcut', '', togHTML(!!sc.exists, 'Desktop shortcut', 'data-act="shortcut"', 'shortcut'));
       const set = s.settings || {};
-      h += srow('Minimize when the game starts', small('Once the game takes its input, this window goes to the taskbar. Closed while the game runs, it waits in the notification area.'),
+      h += srow('Minimize when the game starts', '',
         togHTML(set.minimizeOnPlay !== false, 'Minimize when the game starts', 'data-act="tog" data-set="minimizeOnPlay"', 'minimizeOnPlay'));
       // the saves: their folder, Open, Import (another build's saves, a copy of them, or a .zip of them). While the saves
       // folder is empty the first Play copies in the earlier launcher's saves, else the save shipped beside the launcher.
-      const placed = save.here ? '' : save.earlier ? ' The first start copies in the ones the earlier launcher kept and leaves its folder as it is.'
-                   : save.bundled ? ' The first start places the save that comes with LARPSLOP.' : '';
+      const placed = save.here ? '' : save.earlier ? ' Your earlier saves will be copied here on first launch.'
+                   : save.bundled ? ' The included save will be copied here on first launch.' : '';
       const iwhy = busyWhy(s) || (save.importing ? 'Wait until the saves are imported.' : '') || (save.backingUp ? 'Wait until the backup is saved.' : '');
       // how many, and the newest's time (counted by the host at the start, after a game and after an import)
       const have = save.count > 0 ? plural(save.count, 'save', 'saves') + (save.latest ? ', the newest from ' + atText(save.latest) : '') + '. '
                  : save.count === 0 ? 'No saves yet. ' : '';
       const st = s.busy && s.busy.stage, gameOn = st === 'running' || st === 'starting' || st === 'compiling';
       const bwhy = gameOn ? 'Close the game first: it writes the saves while it runs.' : save.importing ? 'Wait until the saves are imported.' : save.backingUp ? 'The backup is being saved.' : '';
-      h += srow('Saves', pathHTML(save.dir || '') + small(have + 'Kept apart from other builds’ saves. Import copies theirs in.' + placed),
+      h += srow('Saves', pathHTML(save.dir || '') + small(have + placed),
         (save.count > 0 || save.backups > 0 ? sbtn('Manage', 'savesManage', { cls: 'quiet', key: 'saves-manage', why: iwhy }) : '') +
         (save.count > 0 ? sbtn('Back up', 'backupSaves', { ic: save.backingUp ? 'spin' : 'pkg', spin: save.backingUp, why: bwhy, key: 'saves-backup' }) : '') +
         sbtn('Import', 'importSave', { ic: 'down', why: iwhy }) + sbtn('Open', 'open', { ic: 'out', data: ' data-what="saves"', key: 'open-saves', cls: 'quiet' }), 'col');
       const keep = save.autoBackups || 0;
       h += srow('Automatic backups', small('Keep a copy before starting the game' + (s.privateTest ? '' : ' or installing an update') +
-        '. Restore it from Manage. Manual backups are kept separately.'),
+        '. Restore from Manage.'),
         '<div class="seg sm" role="radiogroup" aria-label="Automatic backups" data-set="autoBackups">' +
         [0, 3, 5, 10].map((k) => '<button type="button" role="radio" data-value="' + k + '" data-key="backups-' + k +
           '" aria-checked="' + (k === keep) + '" tabindex="' + (k === keep ? 0 : -1) + '">' + (k ? 'Keep ' + k : 'Off') + '</button>').join('') + '</div>', 'col');
@@ -1507,10 +925,10 @@
     display: function (s) {
       const set = s.settings || {};
       const why = busyWhy(s);
-      let h = srow('Graphics preset', small(recommendation(s)), sbtn((s.profiles || {}).preset || 'Custom', 'choosePreset', { why })) +
-        srow('Settings profiles', small('Save a setup or restore the last working settings.'), sbtn('Manage', 'profiles', { why })) +
-        '<h4 class="sgrp">Console and output</h4>' + srow('Performance panel', small('Shown from the start: frame rate, frame times and memory, top left. F9 shows and hides it in the game.'),
-        togHTML(!!set.perfPanel, 'Performance panel', 'data-act="tog" data-set="perfPanel"', 'perfPanel'));
+      const preset = (s.profiles || {}).preset;
+      let h = srow('Graphics preset', small('Choose a balance between speed and detail.'),
+        sbtn(PRESETS[preset] ? preset : 'Choose…', 'choosePreset', { why, ic: 'sliders' }));
+      let advanced = '';
       // one choice of a segmented setting: `key` the setting, `now` its value; `why`: it cannot be picked, and why
       const radio = (key, now, v, label, full, why) => {
         const on = now === v;
@@ -1520,8 +938,8 @@
       // (the console the game runs as: the Series X unless the Series S is picked and FSR or DLSS is here to draw it)
       const con = set.console === 'series-s' ? 'series-s' : 'series-x';
       const sBlocked = set.seriesSBlocked ? 'Series S needs FSR, DLSS or XeSS. ' + set.seriesSBlocked + '.' : '';
-      h += '<div class="srow"><div class="sk"><span class="nm" id="l-con">Console</span>' +
-        small('The Xbox the game runs as. As a Series S it takes its lighter settings: 1920 × 1080, less detail and less memory, for laptops and smaller cards.' +
+      advanced += '<div class="srow"><div class="sk"><span class="nm" id="l-con">Console</span>' +
+        small('Series S uses less memory and lowers detail.' +
           (sBlocked ? ' ' + esc(sBlocked) : '')) + '</div>' +
         '<div class="sv"><div class="seg sm" role="radiogroup" aria-labelledby="l-con" data-set="console">' + radio('console', con, 'series-x', 'Series X') +
         radio('console', con, 'series-s', 'Series S', '', sBlocked) + '</div></div></div>';
@@ -1532,26 +950,22 @@
       const uw = set.hasUltrawide !== false && !!set.nativeUltrawide && !uwWhy;
       const size = uwSizes.indexOf(set.resolution || '') >= 0 && !uw ? '' : set.resolution || '';
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-res">Resolution</span>' +
-        small('The size the game draws at. The game’s own is ' + (con === 'series-s' ? '1920 × 1080 as a Series S' : '3840 × 2160') +
-          ', or what you set in its F10 menu; a size picked here overrides it.' + (uw ? ' The wide sizes are for Native ultrawide below.' : '')) + '</div>' +
-        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('resolution', size, '', 'The game’s own') +
+        small(set.resolutionExtra ? 'Overridden by Extra switches in Advanced.' : uw ? 'Ultrawide resolutions are enabled.' : 'Default follows the in-game setting.') + '</div>' +
+        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-res" data-set="resolution">' + radio('resolution', size, '', 'Default') +
         radio('resolution', size, '2560x1440', '1440p', '2560 × 1440') + radio('resolution', size, '1920x1080', '1080p', '1920 × 1080') +
         radio('resolution', size, '1664x936', '936p', '1664 × 936') + radio('resolution', size, '1280x720', '720p', '1280 × 720') +
         (uw ? radio('resolution', size, '3440x1440', '3440 × 1440', '21:9') + radio('resolution', size, '5120x1440', '5120 × 1440', '32:9') +
           radio('resolution', size, '3840x1200', '3840 × 1200', '32:10') : '') + '</div></div></div>';
       // (LARP_NATIVE_ULTRAWIDE=1, off unless turned on: the game draws at an ultrawide size picked above; larp fills the
       // screen with it only once DLSS, FSR or XeSS shows it is native, else it keeps 16:9 between bars)
-      if (set.hasUltrawide !== false) h += srow('Native ultrawide', small('For 21:9, 32:9 and 32:10 screens: the game draws at the screen’s own shape instead of 16:9 between bars. ' +
-        'Pick the size under Resolution. Its menus and HUD stay 16:9 in the middle. Needs FSR, DLSS or XeSS as the upscaler, which shows the picture is ' +
-        'really native; until it does, or if it isn’t, the picture stays 16:9 between bars. Experimental, Series X only.' + (uwWhy ? ' ' + esc(uwWhy) : '')),
+      if (set.hasUltrawide !== false) advanced += srow('Native ultrawide', small('Choose a wide resolution in Display. Requires Series X and an upscaler. Menus stay centered. Experimental.' + (uwWhy ? ' ' + esc(uwWhy) : '')),
         togHTML(uw, 'Native ultrawide', 'data-act="tog" data-set="nativeUltrawide"' + (uwWhy ? ' title="' + esc(uwWhy) + '"' : ''), 'nativeUltrawide', !!uwWhy));
       // (the caps the game itself offers; 30 unless another is picked. A LARP_FRAME_RATE line in the Extra switches wins)
       const rate = set.frameRate || '30', over = set.frameRateExtra || '';
-      const overNote = over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_FRAME_RATE=' + esc(over) + ': the game uses that instead.</span></p>' : '';
-      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-fps">Frame-rate cap</span>' +
-        small('The most frames a second the game draws. LARPSLOP is tested at 30 fps; 40 and 60 need a faster PC, and when it can’t keep up, frames come less evenly.') + overNote + '</div>' +
-        '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-fps" data-set="frameRate">' + radio('frameRate', rate, '30', '30 fps') + radio('frameRate', rate, '40', '40 fps') +
-        radio('frameRate', rate, '60', '60 fps') + '</div></div></div>';
+      const overNote = over ? '<p class="snote">' + icon('bang') + '<span>Advanced overrides this limit to ' + esc(over) + ' fps.</span></p>' : '';
+      h += srow('<span id="l-fps">Frame-rate cap</span>', overNote,
+        '<div class="seg sm" role="radiogroup" aria-labelledby="l-fps" data-set="frameRate">' + radio('frameRate', rate, '30', '30 fps') +
+        radio('frameRate', rate, '40', '40 fps') + radio('frameRate', rate, '60', '60 fps') + '</div>');
       // ---- upscaling and frame generation: larp's picture settings in the game's settings file (the F10 menu's too),
       // written only while the game is closed, as Controls; an Extra switch for one wins over it for the run
       const c = ctl(s), shWhy = c.running ? 'The game is running: change this in its F10 menu.' : '';
@@ -1561,23 +975,23 @@
       // unless it is the one set
       const pseg = (k, label, choices, note) => {
         const now = pv(k);
-        return '<div class="srow col"><div class="sk"><span class="nm" id="l-' + k + '">' + label + '</span>' + note +
-          (px[k] ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set ' + esc(px[k]) + ': the game uses that instead.</span></p>' : '') + '</div>' +
-          '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-' + k + '" data-seg="pic-' + k + '">' +
-          choices.map((x) => radio('pic-' + k, now, x[0], x[1], x[2] || '', now === x[0] ? '' : shWhy || x[3] || '')).join('') + '</div></div></div>';
+        const override = px[k] ? '<p class="snote">' + icon('bang') + '<span>Overridden by ' + esc(px[k]) + ' in Advanced.</span></p>' : '';
+        return srow('<span id="l-' + k + '">' + label + '</span>', note + override,
+          '<div class="seg sm" role="radiogroup" aria-labelledby="l-' + k + '" data-seg="pic-' + k + '">' +
+          choices.map((x) => radio('pic-' + k, now, x[0], x[1], x[2] || '', now === x[0] ? '' : shWhy || x[3] || '')).join('') + '</div>',
+          k === 'motion_blur' || k === 'frame_generation' ? '' : 'col');
       };
       const noDlss = 'DLSS needs an NVIDIA RTX card and its model (nvngx_dlss.dll) beside larp.exe.';
       const noFsr = 'The fsr folder that comes with LARPSLOP isn’t beside larp.exe. Download LARPSLOP again.';
       const noXess = 'The xess folder that comes with LARPSLOP isn’t beside larp.exe. Download LARPSLOP again.';
       const isS = con === 'series-s';
-      h += '<h4 class="sgrp">Upscaling and frame generation</h4>';
-      h += pseg('upscaler', 'Upscaler', [
+      advanced += pseg('upscaler', 'Upscaler', [
         ['default', 'Automatic', 'DLSS where the card has it, else FSR'],
         ['fsr', 'FSR', 'AMD FidelityFX Super Resolution', up.fsr === false ? noFsr : ''],
         ['dlss', 'DLSS', 'NVIDIA DLSS', up.dlss ? '' : noDlss],
         ['xess', 'XeSS', 'Intel XeSS: runs on any card', up.xess === false ? noXess : ''],
         ['off', 'Off', 'The game’s own upscaler', isS ? 'Series S needs FSR, DLSS or XeSS for a visible picture.' : ''],
-      ], small('Draws the game smaller and sharpens it back up to the full size: smoother frames for little loss of detail. Off: the game’s own upscaler, softer.'));
+      ], small('Automatic uses DLSS when available, otherwise FSR.'));
       // (LARP_FSR_VERSION: which of the FSR upscalers AMD's runtime offers; Automatic, no switch, takes its newest: FSR 4
       // where the card's driver has it. Only while FSR upscales.)
       const upPick = effectiveUpscaler(s), fsrUp = upPick === 'fsr' || (upPick === 'default' && !up.dlss);
@@ -1586,22 +1000,21 @@
       const previous = lastGame(s);
       const seen = s.busy && s.busy.fsr ? 'This session used ' + s.busy.fsr : previous && previous.fsr ? 'Last session · ' + previous.fsr : '';
       const fvr = (v, label, title) => radio('fsrVersion', fvNow, v, label, title, fvNow === v ? '' : fvWhy);
-      h += '<div class="srow col' + (fsrUp ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-fsrv">FSR version</span>' +
-        small(fvWhy || 'Automatic lets AMD choose. FSR 4 requests a 4.x upscaler' + (set.cardGen === 'rdna3' ? ' on your RDNA 3 card' : '') +
-          '. If your driver doesn’t offer one, AMD chooses an available version. Frame generation is separate.') +
+      advanced += '<div class="srow col' + (fsrUp ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-fsrv">FSR version</span>' +
+        small(fvWhy || 'Automatic uses the newest version the driver offers.') +
         small(esc(seen)) +
         (fvOver ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_FSR_VERSION=' + esc(fvOver) + ': the game uses that instead.</span></p>' : '') +
         '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-fsrv" data-set="fsrVersion">' + fvr('auto', 'Automatic', 'The newest FSR your driver has') +
         fvr('4', 'FSR 4', 'Request the first FSR 4.x version available for this card') + fvr('3.1', 'FSR 3.1', 'Request FSR 3.1') + '</div></div></div>';
       const upOff = upPick === 'off', offWhy = upOff ? 'The upscaler is off.' : '';
-      h += pseg('upscaler_mode', 'Upscaler quality', [
+      advanced += pseg('upscaler_mode', 'Upscaler quality', [
         ['quality', 'Quality', 'Draws at two thirds of the size', offWhy], ['balanced', 'Balanced', 'Draws at 58 % of the size', offWhy],
         ['performance', 'Performance', 'Draws at half the size', offWhy], ['ultra performance', 'Ultra performance', 'Draws at a third of the size', offWhy],
       ].map((x) => (pv('upscaler_mode') === 'default' && x[0] === 'quality' ? ['default'].concat(x.slice(1)) : x)),
-        small('How small the game draws before the upscaler: Quality is the sharpest, Performance and below the fastest.'));
+        small('Quality favors detail. Performance favors speed.'));
       // (sharpening: off or 0.1 to 1; the slider's 0 is off)
       const sharp = pv('upscaler_sharpening'), sharpN = sharp === 'default' || sharp === 'off' ? 0 : Number(sharp);
-      h += srow('<span id="l-sharp">Sharpening</span>', small(upOff ? 'The upscaler is off.' : 'Sharpens the upscaled picture. Off at first.') +
+      advanced += srow('<span id="l-sharp">Sharpening</span>', small(offWhy) +
         (px.upscaler_sharpening ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set ' + esc(px.upscaler_sharpening) + ': the game uses that instead.</span></p>' : ''),
         '<span class="range"><input type="range" min="0" max="1" step="0.1" value="' + sharpN + '" data-in="sharp" data-key="sharp" data-dec="1" data-zero="Off" aria-labelledby="l-sharp"' +
         (shWhy || upOff ? ' disabled title="' + esc(shWhy || 'The upscaler is off.') + '"' : '') + '><output data-out="sharp" aria-hidden="true"></output></span>', upOff ? 'is-off' : '');
@@ -1634,62 +1047,50 @@
         ['off', 'Off', ''], ['2x', '2x', 'One picture made between each two frames', fgWhy],
         ['3x', '3x', 'Two pictures between each two frames, by DLSS or XeSS where the card offers it', manyWhy],
         ['4x', '4x', 'Three pictures between each two frames, by DLSS or XeSS where the card offers it', manyWhy],
-      ].map((x) => (fgNow === 'default' && x[0] === 'off' ? ['default'].concat(x.slice(1)) : x)),
-        small('Makes pictures between the game’s frames: smoother motion, a little more delay. Works best from 40 fps up. ' +
-          'FSR supports 2x. DLSS supports up to 4x depending on the card and driver; XeSS 2x on AMD and NVIDIA cards, up to 4x on Intel Arc. ' +
-          'F10 changes this in game.') + fgRunsNote);
+      ].filter((x) => !x[3] || x[0] === fgNow || x[0] === '2x').map((x) => (fgNow === 'default' && x[0] === 'off' ? ['default'].concat(x.slice(1)) : x)),
+        small(fgWhy && !fgOn ? 'Requires an upscaler and a frame generator in Advanced graphics.' : 'Smoother motion, more input delay.') + fgRunsNote);
       // (two generators here, or a generator picked earlier: Automatic stays reachable. XeSS is never Automatic's pick.)
-      if ((dlssFg && fsrFg) || xessFg || gen !== 'default' || px.frame_generator) h += pseg('frame_generator', 'Frame generator', [
+      if ((dlssFg && fsrFg) || xessFg || gen !== 'default' || px.frame_generator) advanced += pseg('frame_generator', 'Frame generator', [
         ['default', 'Automatic', 'Uses DLSS when available, then FSR'], ['dlss', 'DLSS', '', dlssFg ? '' : noDlssFg], ['fsr', 'FSR', '', fsrFg ? '' : noFsrFg],
         ['xess', 'XeSS', 'Intel XeSS frame generation: its own swap chain, made when the game starts', xessFg ? '' : noXessFg],
-      ], small('What makes the pictures between frames. Each works with any upscaler: FSR 4 upscaling with XeSS frame generation is fine. ' +
-          'XeSS takes over when the game starts; picked in F10, it waits for the next start.'));
+      ], small('Automatic uses DLSS when available, otherwise FSR. XeSS takes effect on the next launch.'));
       // (larp turns the game's own TAA off while FSR or DLSS upscales, unless the game's settings set it; on: LARP_KEEP_GAME_TAA=1)
-      h += srow('Game’s own anti-aliasing', small('While FSR, DLSS or XeSS upscales the picture, the game’s own anti-aliasing (TAA) is off: the upscaler smooths the edges itself. ' +
-        'On: the game’s own runs as well, as in earlier versions.'),
+      advanced += srow('Game’s own anti-aliasing', small('Adds the game’s anti-aliasing on top of the upscaler.'),
         togHTML(!!set.keepGameTaa, 'Game’s own anti-aliasing', 'data-act="tog" data-set="keepGameTaa"', 'keepGameTaa'));
 
-      // ---- the picture and card memory
-      h += '<h4 class="sgrp">Picture and card memory</h4>';
-      const vrow = ((s.compat || {}).rows || []).filter((r) => r.id === 'vram')[0], vram = vrow && vrow.gb;
-      h += pseg('texture_detail', 'Texture detail', [
+      advanced += pseg('texture_detail', 'Texture detail', [
         ['full', 'Full', 'The textures the game asks for'], ['1 level down', '1 level down', 'About three quarters less card memory for the nearest textures'],
         ['2 levels down', '2 levels down', 'Coarser still, for cards of 6 GB and less'],
       ].map((x) => (pv('texture_detail') === 'default' && x[0] === 'full' ? ['default'].concat(x.slice(1)) : x)),
-        small('Coarser textures take much less of the card’s memory. When the card’s memory fills, the game stutters: lower this' +
-          (vram && vram <= 12 ? ' on this ' + vram + ' GB card if it does.' : ' if it does (F9 shows the memory in use).')));
-      h += srow('Ray-traced moving shadows', small('Shadows of things that move (people, vehicles), ray-traced as on the console. Off from the start: steadier frames ' +
-        'with fewer hitches. The same switch as in the game’s F10 menu.'),
+        small('Lower this to reduce video memory use.'));
+      advanced += srow('Ray-traced moving shadows', small('Turn off to reduce stuttering.'),
         togHTML(c.movingShadows !== false, 'Ray-traced moving shadows', 'data-act="ctog" data-ctl="rt_dynamic_shadows"' +
           (shWhy ? ' title="' + esc(shWhy) + '"' : ''), 'movingShadows', !!shWhy));
-      h += pseg('motion_blur', 'Motion blur', [['default', 'The game’s own'], ['on', 'On'], ['off', 'Off']], small('The blur of fast movement and turns of the camera.'));
+      h += pseg('motion_blur', 'Motion blur', [['default', 'Default'], ['on', 'On'], ['off', 'Off']], '');
       // (gamma: 0 to 30; the game's own is 15)
       const gam = pv('gamma'), gamN = gam === 'default' ? 15 : Number(gam);
-      h += srow('<span id="l-gamma">Brightness</span>', small('The picture’s gamma. 15 is the game’s own; lower is darker.'),
+      h += srow('<span id="l-gamma">Brightness</span>', '',
         '<span class="range"><input type="range" min="0" max="30" step="1" value="' + gamN + '" data-in="gamma" data-key="gamma" data-dec="0" aria-labelledby="l-gamma"' +
         (shWhy ? ' disabled title="' + esc(shWhy) + '"' : '') + '><output data-out="gamma" aria-hidden="true"></output></span>');
       // (larp's own switch in the game's settings file, the F10 menu's and F7's too; written only while the game is closed)
-      h += srow('First-person view', small('The view from the character’s eyes. F7 switches it in the game. The same switch as in the game’s F10 menu.'),
+      h += srow('First-person view', small('Press F7 to switch in game.'),
         togHTML(!!c.firstPerson, 'First-person view', 'data-act="ctog" data-ctl="first_person"' + (shWhy ? ' title="' + esc(shWhy) + '"' : ''), 'firstPerson', !!shWhy));
 
-      // ---- the window and the start
-      h += '<h4 class="sgrp">Window and start</h4>';
       // (LARP_SKIP_INTRO=1: the intro movie alone, not the logos or the menu's movies)
-      h += srow('Skip the intro', small('The game’s intro movie isn’t played: the game starts at its menu.'),
+      h += srow('Skip the intro', '',
         togHTML(!!set.skipIntro, 'Skip the intro', 'data-act="tog" data-set="skipIntro"', 'skipIntro'));
       // (LARP_STRETCH=1; off, a picture of another shape than the window's is drawn with bars)
-      h += srow('Stretch to fill', small('The game’s picture is 16:9. In a window or on a screen of another shape it keeps that shape, with black bars beside it ' +
-        'or above and below. On: it is stretched to fill, which distorts it; Native ultrawide draws at the screen’s shape instead.'),
+      advanced += srow('Stretch to fill', small('Fills the screen by stretching the image instead of showing black bars.'),
         togHTML(!!set.stretch, 'Stretch to fill', 'data-act="tog" data-set="stretch"', 'stretch'));
       // (LARP_BORDERLESS=1, on unless turned off: the window starts borderless over its monitor; Alt+Enter still switches)
-      h += srow('Borderless full screen', small('The game covers your whole screen from the start, without a frame. Off: it opens in a window, no larger than ' +
-        'your screen. Either way, Alt+Enter switches between the two.'),
+      h += srow('Borderless full screen', small('Switch with Alt+Enter.'),
         togHTML(set.borderless !== false, 'Borderless full screen', 'data-act="tog" data-set="borderless"', 'borderless'));
       // (LARP_NO_TEARING=1: a swap chain without tearing and a composed borderless window)
-      h += srow('Keep the signal in full screen', small('For screens that go black for a moment, or lose the signal, when the game goes full screen. ' +
-        'Frames may come a little later.'),
+      advanced += srow('Keep the signal in full screen', small('Try this if the screen goes black in full screen. It can add latency.'),
         togHTML(!!set.noTearing, 'Keep the signal in full screen', 'data-act="tog" data-set="noTearing"', 'noTearing'));
-      return h;
+      advanced += srow('Performance panel', small('Show frame rate and memory use at launch. Press F9 to toggle in game.'),
+        togHTML(!!set.perfPanel, 'Performance panel', 'data-act="tog" data-set="perfPanel"', 'perfPanel'));
+      return h + options('advanced-graphics', 'Advanced graphics', advanced);
     },
     controls: function (s) {
       const c = ctl(s), pc = c.layout !== 'pad';
@@ -1698,20 +1099,18 @@
       const off = (w) => (w ? ' aria-disabled="true" title="' + esc(w) + '"' + (c.running ? ' aria-describedby="ctl-why"' : '') : '');
       const radio = (seg, now, v, label, w, full) => '<button type="button" role="radio" data-value="' + v + '" data-key="' + seg + '-' + v + '" aria-checked="' + (now === v) +
         '" tabindex="' + (now === v ? 0 : -1) + '"' + (w ? off(w) : full ? ' title="' + full + '"' : '') + '>' + label + '</button>';
-      let h = c.running ? '<p class="swhy" id="ctl-why" role="status">' + icon('info') + esc(RUNNING) + '</p>'
-                        : '<p class="sintro">The same settings are in the game’s F10 menu, on its Controls and Keys pages.</p>';
+      let h = c.running ? '<p class="swhy" id="ctl-why" role="status">' + icon('info') + esc(RUNNING) + '</p>' : '';
       if (c.error) h += '<p class="snote">' + icon('bang') + '<span>' + esc(ctlError(c.error)) + '</span></p>';
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-kbl">Keyboard layout</span>' +
-        small(pc ? 'Separate keys for walking, driving, flying and the map. Map controls stay the same in every vehicle.' : 'Each key is a pad button, on foot and in a vehicle alike.') + '</div>' +
+        small(pc ? 'Separate keys for walking, driving, flying and the map.' : 'Each key is a pad button, on foot and in a vehicle alike.') + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-kbl" data-seg="kbLayout">' + radio('kbl', c.layout, 'pc', 'PC keys and mouse', why) +
         radio('kbl', c.layout, 'pad', 'Pad keys', why) + '</div></div></div>';
       // (a row's name greys only where it does not apply: the mouse's rows while mouse look is off, steering ease with pad keys;
       // while the game runs every control is dimmed instead, and the note at the top says why)
       const noMouse = why || (c.mouseLook ? '' : 'Mouse look is off.');
-      h += srow('Mouse look', small('The mouse turns the camera. In the game the pointer is hidden while its window has focus; Alt+Tab lets it go.'),
+      h += srow('Mouse look', small('Use the mouse to turn the camera.'),
         togHTML(c.mouseLook, 'Mouse look', 'data-act="ctog" data-ctl="mouse_look"' + (why ? off(why) : ''), 'mouseLook'));
-      h += srow('Raw mouse look', small(c.mouseLook ? 'On: the camera turns as far as the mouse moves, with no speed-up or top speed, and stops when the mouse stops. ' +
-        'Off: the mouse moves the camera as the right stick does. Menus and the weapon wheel take the mouse as the stick either way.' : 'Mouse look is off.'),
+      let advanced = srow('Raw mouse look', small(c.mouseLook ? 'Use mouse movement directly. Turn off to emulate a controller stick.' : 'Mouse look is off.'),
         togHTML(c.rawMouse, 'Raw mouse look', 'data-act="ctog" data-ctl="raw_mouse"' + (noMouse ? off(noMouse) : ''), 'rawMouse'), c.mouseLook ? '' : 'is-off');
       h += srow('<span id="l-sens">Look sensitivity</span>', small(c.mouseLook ? '1.00 is the default.' : 'Mouse look is off.'),
         '<span class="range"><input type="range" min="0.25" max="3" step="0.05" data-in="sens" data-key="sens" aria-labelledby="l-sens"' +
@@ -1720,157 +1119,92 @@
         togHTML(c.invert, 'Invert vertical look', 'data-act="ctog" data-ctl="mouse_invert"' + (noMouse ? off(noMouse) : ''), 'mouseInvert'), c.mouseLook ? '' : 'is-off');
       // steering ease: the PC layout's steer keys in a vehicle
       const noEase = why || (pc ? '' : 'Only with PC keys and mouse.');
-      h += '<div class="srow col' + (pc ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-ease">Steering ease</span>' +
+      advanced += '<div class="srow col' + (pc ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-ease">Steering ease</span>' +
         small('In a vehicle, Steer left and Steer right turn to full over this time, not at once.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-ease" data-seg="ease">' +
         EASES.map((v) => radio('ease', c.steeringEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
       // throttle ease: the PC layout's throttle key in a vehicle, so a tapped key holds part throttle
-      h += '<div class="srow col' + (pc ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-tease">Throttle ease</span>' +
-        small('In a vehicle, Accelerate builds up to full over this time and falls back as slowly when let go, so tapping it holds part throttle ' +
-          '(to keep the revs inside a gauge). Starts from a stop are slower.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
+      advanced += '<div class="srow col' + (pc ? '' : ' is-off') + '"><div class="sk"><span class="nm" id="l-tease">Throttle ease</span>' +
+        small('How long it takes to reach full throttle or slow down.' + (pc ? '' : ' Only with PC keys and mouse.')) + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-tease" data-seg="tease">' +
         TEASES.map((v) => radio('tease', c.throttleEase, v, v === 'off' ? 'Off' : v + ' ms', noEase)).join('') + '</div></div></div>';
       // the vehicle camera: when the game turns it back behind the vehicle
-      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-vcam">Vehicle camera</span>' +
-        small('While you drive, the game turns the camera back behind the vehicle. After the mouse: only once the mouse has been still for 1.5 seconds ' +
-          '(with raw mouse look). Stays: never, the camera stays where you leave it. Game: as the game does it.') + '</div>' +
+      advanced += '<div class="srow col"><div class="sk"><span class="nm" id="l-vcam">Vehicle camera</span>' +
+        small('Choose when to center the camera behind the vehicle.') + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-vcam" data-seg="vcam">' +
         VCAM.map((p) => radio('vcam', c.vehicleCamera, p[0], p[1], why)).join('') + '</div></div></div>';
-      h += srow('Xbox and PlayStation pads', small('Work too, together with the keyboard and mouse.'), '');
       // button prompts: the pictures of the buttons in the game, chosen as it starts
       h += '<div class="srow col"><div class="sk"><span class="nm" id="l-prompts">Button prompts</span>' +
-        small('The buttons the game shows. Automatic: PlayStation symbols when a PlayStation pad is connected as the game starts, ' +
-          'your keys (LMB and RMB for the mouse) when no pad is, else Xbox. Takes effect at the next start.') + '</div>' +
+        small('Automatic matches the keyboard or controller connected at launch.') + '</div>' +
         '<div><div class="seg sm" role="radiogroup" aria-labelledby="l-prompts" data-seg="prompts">' +
         PROMPTS.map((p) => radio('prompts', c.prompts, p[0], p[1], why)).join('') + '</div></div></div>';
       if (c.running) capture = null;
-      return h + keysHTML(c, why);
-    },
-    caches: function (s) {
-      const c = s.caches || {}, b = s.busy, why = busyWhy(s);
-      const clearing = b && b.stage === 'clearing' ? b.what : '';
-      const moving = b && b.stage === 'moving';
-      let h = moving ? '<p class="swhy" role="status">' + icon('spin', 'spin') + moveText(b) + '</p>'
-            : why && !clearing ? '<p class="swhy" role="status">' + icon('info') + esc(why) + '</p>' : '';
-      if (c.error) h += '<p class="snote">' + icon('bang') + '<span>' + esc(c.error) + '</span></p>';
-      if (c.note) h += '<p class="snote">' + icon('info') + '<span>' + esc(c.note) + '</span></p>';
-      if (c.measureError) h += '<p class="snote">' + icon('bang') + '<span>' + esc(c.measureError) + '</span></p>';
-      // (old sizes stay on show, dimmed, while they are measured again)
-      const size = (x) => (x != null ? '<b class="csize' + (c.measuring ? ' is-stale' : '') + '">' + sizeText(x) + '</b>' : c.measuring ? '<b>Measuring…</b>' : '');
-      const clear = (what, act) => sbtn(clearing === what ? 'Clearing…' : 'Clear', act,
-        { cls: 'danger', ic: clearing === what ? 'spin' : '', spin: clearing === what,
-          why: why || (clearing ? 'Wait until the current job has finished.' : '') || (c.planning ? 'Wait until the new folder has been checked.' : '') });
-      h += srow('Pipelines', small('Compiled by the first start for your graphics card and driver, kept for the next starts.'), size(c.pipelines) + clear('pipelines', 'clearPipelines'));
-      h += srow('Shaders', small('The game’s shaders, translated by the first start, kept for the next starts.'), size(c.shaders) + clear('shaders', 'clearShaders'));
-      // (larp's store of what the game streams, decoded: <cache>\dstorage; it stops growing at its limit, Clear empties it)
-      h += srow('Stream cache', small('What the game streams as you play, decoded once and kept, so it loads faster the next time. Safe to clear: nothing is compiled again.'),
-        size(c.dstorage) + clear('dstorage', 'clearDstorage'));
-      // (the three together, and the drive they are on: free of its size; Refresh measures again)
-      const drive = c.driveFree != null ? sizeText(c.driveFree) + ' free' + (c.driveSize != null ? ' of ' + sizeText(c.driveSize) : '') +
-        ' on ' + (c.drive ? esc(c.drive) : 'its drive') : '';
-      h += srow('All caches', small(drive + (c.measuredAt && !c.measuring ? (drive ? SEP : '') + 'Measured ' + esc(atText(c.measuredAt)) : '')),
-        size(c.total) + sbtn(c.measuring ? 'Measuring…' : 'Refresh', 'cacheSizes',
-          { cls: 'quiet', ic: c.measuring ? 'spin' : 'refresh', spin: c.measuring, key: 'cache-sizes', why: moving ? 'Wait until the caches have moved.' : '' }));
-      // (no switch: larp takes three quarters of the processor threads. Maximum: LARP_PIPELINE_WORKERS = one for every
-      // thread, 24 at most. Less memory: LARP_PIPELINE_MEMORY_CAP=1, no more than the PC's memory lets compile at once.
-      // A LARP_PIPELINE_WORKERS line in the Extra switches wins over all three)
-      const set = s.settings || {}, cmp = set.compileThreads === 'max' || set.compileThreads === 'memory' ? set.compileThreads : 'auto';
-      const own = set.compileThreadsOwn || 0, most = set.compileThreadsMost || 0, over = set.compileThreadsExtra || '';
-      const radio = (v, label) => '<button type="button" role="radio" data-value="' + v + '" data-key="compileThreads-' + v + '" aria-checked="' + (cmp === v) +
-        '" tabindex="' + (cmp === v ? 0 : -1) + '">' + label + '</button>';
-      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-cmp">Compile threads</span>' +
-        small('How many processor threads compile the pipelines, each taking about 0.5 GB of memory while it does. Automatic: three quarters of them' +
-          (own ? ' (' + own + ' here)' : '') + '. Maximum: all of them' + (most ? ' (' + most + ' here)' : '') + '. Less memory: no more than this PC’s memory fits ' +
-          '(4 with 16 GB, 6 with 24 GB, 12 with 32 GB), slower. Pick it if the PC runs out of memory or the game closes while compiling.') +
-        (over ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_PIPELINE_WORKERS=' + esc(over) + ': the game uses that instead.</span></p>' : '') +
-        '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-cmp" data-set="compileThreads">' + radio('memory', 'Less memory') +
-        radio('auto', 'Automatic') + radio('max', 'Maximum') + '</div></div></div>';
-      h += srow('Keep playing while compiling', small('This can reduce pauses during play. New objects may appear up to 1.5 seconds late while their shaders compile. Turn this off to wait for them.'),
-        togHTML(!!set.skipWhileCompiling, 'Keep playing while compiling', 'data-act="tog" data-set="skipWhileCompiling"', 'skipWhileCompiling'));
-      // (LARP_DSTORAGE_CACHE_GB: the stream cache takes no more once it holds this much; 256 GB, larp's own, is no switch)
-      const dsg = set.dstorageGb || '256', dsOver = set.dstorageGbExtra || '';
-      const dsr = (v) => '<button type="button" role="radio" data-value="' + v + '" data-key="dstorageGb-' + v + '" aria-checked="' + (dsg === v) +
-        '" tabindex="' + (dsg === v ? 0 : -1) + '">' + v + ' GB</button>';
-      h += '<div class="srow col"><div class="sk"><span class="nm" id="l-dsg">Stream cache limit</span>' +
-        small('The most the stream cache keeps. Once full it takes no more: a lower limit doesn’t shrink it, clearing it does.') +
-        (dsOver ? '<p class="snote">' + icon('bang') + '<span>The Extra switches (Advanced) set LARP_DSTORAGE_CACHE_GB=' + esc(dsOver) + ': the game uses that instead.</span></p>' : '') +
-        '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-dsg" data-set="dstorageGb">' + dsr('32') + dsr('64') + dsr('128') + dsr('256') + '</div></div></div>';
-      const free = (s.paths || {}).cacheFree;
-      h += srow('Cache folder', pathHTML((s.paths || {}).cache || '') + small((free != null ? bytesText(free) + ' free on its drive. ' : '') +
-          'Move copies the caches to an empty folder, on any drive, checks the copy, then deletes the old one.'),
-        sbtn('Open', 'open', { ic: 'out', data: ' data-what="cache"', key: 'open-cache' }) + moveBtn(s), 'col');
-      return h;
+      return h + options('advanced-input', 'Advanced controls', advanced) + keysHTML(c, why);
     },
     advanced: function (s) {
       const set = s.settings || {};
-      // ---- what larp sets by itself for this card (catalog.rs: HEAP_FIRST_LANE, HEAP_NONUNIFORM, SKIP_PIPELINES, SIZE_HANDLE)
-      const gen = set.cardGen || '', fixes = CARD_FIXES[gen] || [];
-      let h = set.hasCompatibility === false ? '' : '<h4 class="sgrp">Performance</h4>';
+      const safeWhy = s.firstStart ? 'Finish setup first.' : busyWhy(s) || playWhy(s);
+      let h = srow('Safe launch', small('Play once without custom switches or troubleshooting settings.'),
+        sbtn('Play once', 'playSafe', { ic: 'play', why: safeWhy })) +
+        srow('Settings profiles', small('Save a setup or restore the last working settings.'), sbtn('Manage', 'profiles', { why: busyWhy(s) })) +
+        srow('System information', '', sbtn('View', 'drawer', { key: 'system-info', data: ' data-drawer="pc" aria-controls="d-pc"' }));
+      if (set.hasCompatibility !== false || set.hasRx7900Xt || set.rx7900XtTuning || set.hasSpeedUps) h += '<h4 class="sgrp">Performance</h4>';
       const compatibility = !!set.compatibilityMode;
       const why = compatibility
-        ? 'Automatic optimizations and their manual overrides are paused. Turn this off to restore them. Your graphics settings stay the same.'
-        : 'The engine tunes itself for your PC. Try this mode if you see flickering textures or the game crashes.';
-      if (set.hasCompatibility !== false) h += srow('Compatibility mode', small(why + ' Switching modes may rebuild shaders at the next start.'),
+        ? 'Automatic tuning is paused. Turn this off to resume.'
+        : 'Pause automatic tuning if textures flicker or the game crashes.';
+      if (set.hasCompatibility !== false) h += srow('Compatibility mode', small(why + ' Changing this may rebuild shaders.'),
         togHTML(compatibility, 'Compatibility mode', 'data-act="tog" data-set="compatibilityMode"', 'compatibilityMode'));
       if (set.hasRx7900Xt || set.rx7900XtTuning) {
         const label = 'RX 7900 XT optimizations';
         const saved = !!set.rx7900XtTuning;
-        let help = 'Experimental. Try the XTX shader and memory optimizations on a 20 GB RX 7900 XT. Changing this can rebuild shaders. Turn it off if you see glitches or crashes.';
-        if (!set.hasRx7900Xt) help = 'Saved for a 20 GB RX 7900 XT. The PC check hasn’t found one. This setting only applies when the game runs on that card.';
+        let help = 'Experimental shader and memory optimizations for the 20 GB model. Changing this can rebuild shaders.';
+        if (!set.hasRx7900Xt) help = 'Only applies to the 20 GB RX 7900 XT.';
         if (compatibility) help = saved ? 'Paused by Compatibility mode. Turn that mode off to resume.' : 'Turn off Compatibility mode to try this setting.';
         h += srow(label, small(help), togHTML(saved && !compatibility, label,
           'data-act="tog" data-set="rx7900XtTuning"', 'rx7900XtTuning', compatibility));
       }
       if (set.hasSpeedUps) {
         const label = 'Speed-ups';
-        let help = 'Faster lighting and probe shaders on AMD cards, and higher game priority while its window is in front. On by default. Turn it off if you see glitches or crashes. Changing this rebuilds a few shaders at the next start.';
+        let help = 'Prioritize the game while playing and speed up lighting on AMD cards. Changes rebuild some shaders.';
         if (compatibility) help = 'Paused by Compatibility mode. Turn that mode off to resume.';
         h += srow(label, small(help), togHTML(!!set.speedUps && !compatibility, label,
           'data-act="tog" data-set="speedUps"', 'speedUps', compatibility));
       }
-      h += '<h4 class="sgrp">Your graphics card</h4>';
-      h += '<div class="srow col"><div class="sk"><span class="nm">' + esc(CARD_GEN[gen] || 'Fixes for this card') + '</span>' +
-        small(fixes.length ? 'larp turns these on by itself for this card. An Extra switch for one of them replaces larp’s own.' :
-          gen ? 'larp needs no fixes of its own for this card.' : 'larp needs no fixes of its own for this card, or the PC check hasn’t found it yet.') +
-        (fixes.length ? '<ul class="fixes">' + fixes.map((f) => '<li>' + icon('check') + '<span>' + esc(f) + '</span></li>').join('') + '</ul>' : '') + '</div></div>';
-
-      // ---- things to try when something goes wrong (each one switch for every run while on)
-      h += '<h4 class="sgrp">Troubleshooting</h4>';
+      h += options('cache-options', 'Caches', cacheSettings(s) + resetButton('caches', s));
+      let troubleshooting = '';
       // (LARP_D3D12_DRED=1 in every run while on; the stage after a card crash offers it for one run)
-      h += srow('Crash data', small('If the graphics card stops, the log says which of the game’s work it was on. A little slower: turn it on to find a crash, ' +
-        'then off again.'), togHTML(!!set.dred, 'Crash data', 'data-act="tog" data-set="dred"', 'dred'));
+      troubleshooting += srow('Crash data', small('Record additional graphics diagnostics. Turn this off after reproducing a crash.'), togHTML(!!set.dred, 'Crash data', 'data-act="tog" data-set="dred"', 'dred'));
       // (LARP_AUDIO_LOCK=1)
-      h += srow('Keep the sound in memory', small('For sound that crackles after a long time playing: the game’s sound data stays in memory, up to 1 GB.'),
+      troubleshooting += srow('Keep the sound in memory', small('Use up to 1 GB of memory to prevent crackling during long sessions.'),
         togHTML(!!set.audioLock, 'Keep the sound in memory', 'data-act="tog" data-set="audioLock"', 'audioLock'));
       // (LARP_DSP_CONVOLVE=0; LARP_DSP_GAIN)
-      h += srow('Phone and TV sound', small('The sound of TVs in the world and of the far side of a phone call. Off: silent, if it crackles.'),
+      troubleshooting += srow('Phone and TV sound', small('Turn off to mute crackling from calls and TVs.'),
         togHTML(!set.dspConvolveOff, 'Phone and TV sound', 'data-act="tog" data-set="dspConvolveOff" data-invert="1"', 'dspConvolve'));
       const gain = set.dspGain || '1', gr = (v, label) => '<button type="button" role="radio" data-value="' + v + '" data-key="dspGain-' + v + '" aria-checked="' + (gain === v) +
         '" tabindex="' + (gain === v ? 0 : -1) + '"' + (set.dspConvolveOff ? ' aria-disabled="true" title="Phone and TV sound is off."' : '') + '>' + label + '</button>';
-      h += '<div class="srow col' + (set.dspConvolveOff ? ' is-off' : '') + '"><div class="sk"><span class="nm" id="l-dspg">Phone and TV loudness</span>' +
+      troubleshooting += '<div class="srow col' + (set.dspConvolveOff ? ' is-off' : '') + '"><div class="sk"><span class="nm" id="l-dspg">Phone and TV loudness</span>' +
         small('Lower it if that sound clips or is too loud.') + '</div><div><div class="seg sm" role="radiogroup" aria-labelledby="l-dspg" data-set="dspGain">' +
         gr('0.5', 'Half') + gr('0.75', 'Lower') + gr('1', 'The game’s own') + gr('1.5', 'Louder') + '</div></div></div>';
       // (LARP_AGILITY=system)
-      h += srow('Windows’ own DirectX 12', small('Uses the DirectX 12 that comes with Windows in place of the newer one beside larp.exe. Only to tell whether a crash goes with ' +
-        'that one: the game may not start without it.'), togHTML(!!set.agilitySystem, 'Windows’ own DirectX 12', 'data-act="tog" data-set="agilitySystem"', 'agilitySystem'));
+      troubleshooting += srow('Windows’ own DirectX 12', small('Use the Windows runtime to diagnose crashes. The game may require the bundled version.'), togHTML(!!set.agilitySystem, 'Windows’ own DirectX 12', 'data-act="tog" data-set="agilitySystem"', 'agilitySystem'));
 
+      h += options('troubleshooting', 'Troubleshooting', troubleshooting);
       // ---- the Extra switches (the box's text and its note are filled in by fillSettings, so typing is never cut off)
-      // Keep manual overrides available without filling the page with developer controls.
-      h += '<details class="manual" id="manual-options"><summary data-key="manual-options">Extra switches' +
-        '<span id="manual-status"></span></summary>';
       const ins = set.insertable || [];
-      h += '<div class="srow col"><div class="sk"><label class="nm" for="set-extra">Manual overrides</label>' +
+      h += options('manual-options', 'Extra switches<span id="manual-status"></span>',
+        '<div class="srow col"><div class="sk"><label class="nm" for="set-extra">Manual overrides</label>' +
         small('For testing only. Enter one LARP_NAME=value per line. Remove a line to restore the default. Compatibility mode pauses performance overrides.') + '</div>' +
         '<textarea class="code" id="set-extra" data-in="extra" data-key="extra" spellcheck="false" rows="4" placeholder="LARP_PIPELINE_WORKERS=1" aria-describedby="extra-note"></textarea>' +
         '<p class="snote" id="extra-note" role="status" hidden></p><div>' + sbtn('Find a switch', 'findSwitch', { ic: 'search' }) + '</div>' +
         (ins.length ? '<label class="ins"><span>Quick picks</span><select data-in="insert" data-key="insert" aria-label="Add a switch to the box">' +
           '<option value="">Choose one…</option>' + ins.map((i) => '<option value="' + esc(i.line) + '">' + esc(i.line) + ' — ' + esc(i.say) + '</option>').join('') +
-          '</select></label>' : '') + '</div></details>';
+          '</select></label>' : '') + '</div>');
       return h;
     },
     about: function (s) {
       const u = s.update || {};
-      return '<div class="about"><p class="about-name">LARP<span class="thin">SLOP</span></p>' +
+      return '<div class="about"><p class="about-name">' + $('#wordmark').innerHTML + '</p>' +
         '<p class="about-say">Runs your own Xbox Series X copy of the game on Windows. No game files come with it.</p></div>' +
         srow('Version', updNote(s), '<b>' + esc(s.version || '') + '</b>' + updButton(s)) +
         srow('Automatic updates', small(u.cant === 'private' ? 'This private test copy stays on its current build. Its settings, saves and cache are in TestProfile beside the launcher.'
@@ -1881,7 +1215,6 @@
           togHTML(!!u.auto && !u.cant, 'Automatic updates', 'data-act="tog" data-set="autoUpdate"', 'autoUpdate', !!u.cant)) +
         (u.cant === 'private' ? '' : srow('What’s new', small('This version’s release notes' + (u.currentNotes ? '.' : ', on its page.')),
           sbtn('What’s new in ' + (s.version || ''), 'whatsNew', { ic: u.currentNotes ? 'info' : 'out', key: 'whats-new' }))) +
-        srow('Like LARPSLOP?', small('A star on GitHub helps other players find it.'), sbtn('Star on GitHub', 'star', { ic: 'star', key: 'star-about' })) +
         srow('Made by', '', '<b>The LARPSLOP contributors</b>') +
         srow('License', small('Free software.'), '<b>GNU GPL 3.0 or later</b>') +
         srow('Logs folder', '', sbtn('Open', 'open', { ic: 'out', data: ' data-what="logs"', key: 'open-logs' }));
@@ -2339,6 +1672,11 @@
     $('#switch-q').focus();
   }
 
+  // Paths in a collapsed section have no width until it opens.
+  document.addEventListener('toggle', (e) => {
+    if (e.target.matches('details.manual[open]')) fitPaths(e.target);
+  }, true);
+
   // Search the same labels the player sees, including controls from the selected layout.
   const labels = '.srow .nm, .krow .kl, .manual summary';
   function settingsResults(s, query) {
@@ -2360,8 +1698,62 @@
     renderSettings(body, S);
     $('.spane', body).scrollTop = 0;
   };
+
+  // A native list keeps all choices one click away. The arrows skip unavailable values.
+  function buildPicker(group) {
+    const radios = $$('[role="radio"]', group);
+    const selected = radios.findIndex((b) => b.getAttribute('aria-checked') === 'true');
+    if (selected === -1) return;
+    const key = group.dataset.set || group.dataset.seg;
+    const label = $('.nm', group.closest('.srow')).textContent;
+    const list = document.createElement('select');
+    list.dataset.key = 'pick-' + key;
+    list.setAttribute('aria-label', label);
+    radios.forEach((b) => {
+      const item = new Option(b.textContent, b.dataset.value);
+      item.disabled = b.getAttribute('aria-disabled') === 'true';
+      item.title = b.title;
+      list.add(item);
+    });
+    list.selectedIndex = selected;
+    const available = Array.from(list.options).filter((item) => !item.disabled);
+    list.disabled = !available.some((item) => item.index !== selected);
+    list.title = radios[selected].title;
+    if (list.disabled) {
+      const reason = radios.find((b) => b.getAttribute('aria-disabled') === 'true' && b.title);
+      if (reason) group.title = list.title = reason.title;
+    }
+    function commit() {
+      list.title = list.selectedOptions[0].title;
+      applyChoice(group, list.value);
+    }
+    list.onchange = commit;
+    function arrow(delta) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.tabIndex = -1;
+      btn.disabled = list.disabled;
+      btn.dataset.key = key + '-step-' + delta;
+      btn.setAttribute('aria-label', (delta < 0 ? 'Previous ' : 'Next ') + label);
+      btn.innerHTML = icon('chevR');
+      btn.onclick = () => {
+        if (list.disabled) return;
+        const index = list.selectedIndex;
+        const next = delta > 0 ? available.find((item) => item.index > index) || available[0]
+          : available.slice().reverse().find((item) => item.index < index) || available[available.length - 1];
+        list.selectedIndex = next.index;
+        commit();
+      };
+      return btn;
+    }
+    group.className = 'picker';
+    group.setAttribute('role', 'group');
+    group.replaceChildren(arrow(-1), list, arrow(1));
+  }
+
   function renderSettings(body, s) {
     if (!body.__built) {
+      $('.dh h2', DRAWERS.settings.el).append($('#settings-title').content.cloneNode(true));
       $('.dh-tools', DRAWERS.settings.el).innerHTML = '<label class="ksearch settings-search">' + icon('search') +
         '<input type="search" data-in="settingsSearch" aria-label="Find a setting" placeholder="Find a setting" title="Ctrl+F"></label>';
       body.innerHTML = '<div class="sbody"><nav class="snav" aria-label="Settings categories"></nav><div class="spane" role="region" aria-labelledby="sp-h">' +
@@ -2369,7 +1761,7 @@
       body.__built = true;
     }
     patch($('.snav', body), CATS.map((c) => '<button type="button" data-act="cat" data-cat="' + c[0] + '" data-key="cat-' + c[0] + '" aria-current="' + (c[0] === cat) + '"' +
-      (c[0] === cat ? ' tabindex="0"' : ' tabindex="-1"') + '>' + icon(c[2]) + c[1] + '</button>').join(''));
+      (c[0] === cat ? ' tabindex="0" data-autofocus' : ' tabindex="-1"') + '>' + c[1] + '</button>').join(''));
     $('#sp-h', body).textContent = CATS.filter((c) => c[0] === cat)[0][1];
     const pane = $('.spane-in', body);
     const query = $('[data-in="settingsSearch"]').value.trim();
@@ -2378,15 +1770,25 @@
       patch(pane, settingsResults(s, query));
       return;
     }
-    const before = $('#manual-options', pane);
-    const expanded = before ? before.open : !!((s.settings || {}).extra || '').trim();
-    const reset = RESET[cat] ? '<div class="reset-row">' + sbtn('Reset ' + CATS.find((c) => c[0] === cat)[1] + ' settings', 'resetCategory',
-      { cls: 'quiet', why: busyWhy(s) }) + '</div>' : '';
-    if (patch(pane, (s.settingsError ? '<p class="snote">' + esc(s.settingsError) + '</p>' : '') + PANES[cat](s) + reset)) {
-      const manual = $('#manual-options', pane);
-      if (manual) manual.open = expanded;
+    const expanded = new Map($$('details', pane).map((d) => [d.id, d.open]));
+    const editor = $('#set-extra', pane);
+    const editing = editor && (editor === document.activeElement || extraTimer);
+    const reset = RESET[cat] ? resetButton(cat, s) : '';
+    const html = (s.settingsError ? '<p class="snote">' + esc(s.settingsError) + '</p>' : '') + PANES[cat](s) + reset;
+    patch(pane, html, () => {
+      $$('.seg', pane).forEach(buildPicker);
+      // Reopen the group before patch restores focus to the changed control inside it.
+      $$('details', pane).forEach((d) => {
+        d.open = expanded.has(d.id) ? expanded.get(d.id) : d.id === 'manual-options' && !!((s.settings || {}).extra || '').trim();
+      });
+      // A cache measurement can refresh Advanced while an override is being typed.
+      const box = editing && $('#set-extra', pane);
+      if (box) {
+        box.value = editor.value;
+        box.setSelectionRange(editor.selectionStart, editor.selectionEnd);
+      }
       requestAnimationFrame(() => fitPaths(pane));
-    }
+    });
     fillSettings(pane, s);
   }
   function showCat(id, focus) {
@@ -2428,7 +1830,8 @@
       const b = e.target.closest && e.target.closest('.snav button');
       if (!b) return false;
       const ids = CATS.map((c) => c[0]), i = ids.indexOf(b.dataset.cat);
-      const j = e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? ids.length - 1 : null;
+      const j = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? i + 1 :
+        e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? ids.length - 1 : null;
       if (j == null) return false;
       e.preventDefault();
       showCat(ids[(j + ids.length) % ids.length], true);
@@ -2522,7 +1925,7 @@
     let title = L.id === LAUNCHER_LOG ? 'Launcher log' : 'Log';
     const meta = [];
     let fig = '', cause = '', ran = '';
-    if (L.id === LAUNCHER_LOG) meta.push('LARPSLOP’s own: updates, the PC check, every Play');
+    if (L.id === LAUNCHER_LOG) meta.push('Updates, system information and launches');
     if (x) {
       title = whenText(x.start);
       const len = sesLen(x);
@@ -3076,7 +2479,7 @@
     });
     // (the host clears a cache only with confirmed: true, sent from these yeses and from nowhere else)
     else if (cmd === 'clearPipelines') dialog({
-      title: 'Clear the pipelines?', lead: 'The compiled pipelines are deleted. The next start compiles them again, about 15 minutes on the tested PC.',
+      title: 'Clear the pipelines?', lead: 'The next start will take longer while the game rebuilds its pipelines.',
       yes: 'Clear', no: 'Cancel', danger: true, onYes: () => send('clearPipelines', { confirmed: true }),
     });
     else if (cmd === 'clearDstorage') dialog({
@@ -3085,7 +2488,7 @@
       yes: 'Clear', no: 'Cancel', danger: true, onYes: () => send('clearDstorage', { confirmed: true }),
     });
     else if (cmd === 'clearShaders') dialog({
-      title: 'Clear the shaders?', lead: 'The translated shaders are deleted. The next start translates them again and takes longer, up to about 15 minutes on the tested PC.',
+      title: 'Clear the shaders?', lead: 'The next start will take longer while the game rebuilds its shaders.',
       yes: 'Clear', no: 'Cancel', danger: true, onYes: () => send('clearShaders', { confirmed: true }),
     });
   }
@@ -3198,7 +2601,7 @@
       case 'gpu-removed': case 'driver':
         step(id === 'driver' ? 'Update the graphics driver from your card maker’s site, then play again.'
           : 'The card stopped answering. Update the graphics driver, and undo any overclock or undervolt for a test.');
-        if (over) step('Card memory exceeded its budget. Try lower texture detail or resolution.', ['displaySettings', 'Display settings']);
+        if (over) step('Try a lower resolution or reduce Texture detail in Advanced graphics.', ['displaySettings', 'Display settings']);
         if (!x.dred) step('Record what the graphics card was doing if it stops again.', ['playDred', 'Play with crash data']);
         safe();
         report();
@@ -3211,7 +2614,7 @@
       default:
         if (x.how === 'failed') {
           if (x.id) step('Check the last lines of the log for startup errors.', ['openLog', 'Open log']);
-          step('Look for failed checks on this PC.', ['pcCheck', 'PC check']);
+          if (blockers(S)) step('Review missing requirements.', ['pcCheck', 'System information']);
           safe();
         } else {
           safe();
@@ -3249,7 +2652,7 @@
   function crashDetails(id) {
     const x = crashSession(id);
     if (!x) return;
-    const w = troubleWords(x), steps = crashSteps(x), playing = !!(S && S.busy);
+    const steps = crashSteps(x), playing = !!(S && S.busy);
     const btn = (a) => {
       const off = playing && /^(playSafe|playDred)$/.test(a[0]);
       return '<button class="btn sm" type="button" data-act="crashDo" data-do="' + a[0] + '" data-id="' + esc(x.id) + '" data-key="crash-' + a[0] + '"' +
@@ -3265,7 +2668,7 @@
       '</div>' : '';
     dialog({
       title: x.how === 'failed' ? 'The game didn’t start' : 'The game stopped',
-      lead: w.say + (w.det.length ? ' ' + w.det.join(', ') + '.' : ''),
+      lead: x.how === 'failed' ? '' : troubleWords(x),
       body: list + '<h4 class="sgrp">Details</h4><div class="dlg-err"><pre class="dlg-err-t" tabindex="0" aria-label="Details">' + esc(crashFacts(x)) + '</pre>' +
         '<button class="btn sm quiet" type="button" data-act="copyDetails" data-key="copy-details">' + icon('copy') + '<span>Copy details</span></button></div>' + tools,
       wide: true, no: 'Close',
@@ -3505,6 +2908,7 @@
     dialog({ title: 'Safe launch', lead: 'Ignore extra switches, troubleshooting options and custom compilation settings for one run. Your picture settings and saves stay in use.',
       yes: 'Play once', no: 'Cancel', onYes: () => {
         if (S.lastSession) endedSeen = S.lastSession.at;
+        if (openId) closeDrawer();
         send('playSafe');
       } });
   }
@@ -3515,8 +2919,6 @@
     close: () => closeDrawer(),
     pickGame: () => { if (S && S.firstStart) pickedHere = true; send('pickGame'); },
     play: play,
-    displaySettings: () => openDrawer('settings', { cat: 'display' }),
-    playDred: playDred,
     playSafe: playSafe,
     choosePreset: choosePreset,
     profiles: manageProfiles,
@@ -3525,7 +2927,6 @@
     replaceProfile: (el) => useProfile(el, 'replace'),
     deleteProfile: (el) => useProfile(el, 'delete'),
     resetCategory: resetCategory,
-    lowerTextures: () => control('texture_detail', '1 level down'),
     copySummary: (el) => copySummary(el),
     recheck: () => send('checkPc'),
     stopGame: () => confirmStep('stopGame'),
@@ -3557,12 +2958,11 @@
       const detail = hit.closest('details');
       if (detail) detail.open = true;
       const row = hit.closest('.srow, .krow') || hit;
-      row.tabIndex = -1;
+      if (row !== hit) row.tabIndex = -1;
       row.focus({ preventScroll: true });
       row.scrollIntoView({ block: 'center' });
     },
     pickCache: () => send('pickCache'),
-    seriesS: () => setting('console', 'series-s'),
     defaultCache: () => send('defaultCache'),
     shortcut: (el) => {
       const make = el.getAttribute('aria-checked') !== 'true';
@@ -3650,8 +3050,11 @@
     const g = b.closest('.seg');
     if (b.getAttribute('aria-checked') === 'true') return;
     $$('[role="radio"]', g).forEach((x) => { const on = x === b; x.setAttribute('aria-checked', String(on)); x.tabIndex = on ? 0 : -1; });
-    if (g.dataset.set) setting(g.dataset.set, b.dataset.value);
-    if (g.dataset.seg && SEGS[g.dataset.seg]) SEGS[g.dataset.seg](b.dataset.value);
+    applyChoice(g, b.dataset.value);
+  }
+  function applyChoice(g, value) {
+    if (g.dataset.set) setting(g.dataset.set, value);
+    if (g.dataset.seg && SEGS[g.dataset.seg]) SEGS[g.dataset.seg](value);
   }
 
   document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.in; if (k && INPUTS[k]) INPUTS[k](e.target, e); });
@@ -3663,7 +3066,7 @@
       else if (e.key === 'Tab') trap(e, $('.dialog', modal));
       return;
     }
-    // Ctrl+, Settings, Ctrl+L the log, Ctrl+I the PC check (pressed again: closed); not while typing or a key is being
+    // Ctrl+, Settings, Ctrl+L the log, Ctrl+I system information (pressed again: closed); not while typing or a key is being
     // changed, nor before the first start's setup
     if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !capture && S && !S.firstStart && !(e.target.closest && e.target.closest('input, textarea'))) {
       const to = e.key === ',' ? 'settings' : e.key === 'l' || e.key === 'L' ? 'log' : e.key === 'i' || e.key === 'I' ? 'pc' : '';
@@ -3699,271 +3102,6 @@
   document.addEventListener('contextmenu', (e) => { if (!e.target.closest('textarea, input')) e.preventDefault(); });
   document.addEventListener('dragover', (e) => e.preventDefault());
   document.addEventListener('drop', (e) => e.preventDefault());
-
-  // ================================================================ the scene: a night skyline over water, painted
-
-  function rng(seed) {
-    let a = seed >>> 0;
-    return function () {
-      a = (a + 0x6d2b79f5) >>> 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-  const PAL = { sodium: [255, 196, 138], warm: [255, 226, 196], amber: [255, 158, 84], pink: [255, 84, 166], magenta: [206, 92, 255], white: [255, 244, 232], ice: [196, 228, 255] };
-  const pickColour = (R, table) => { let x = R() * table.reduce((s, t) => s + t[1], 0); for (const t of table) { if ((x -= t[1]) <= 0) return PAL[t[0]]; } return PAL[table[0][0]]; };
-  const rgba = (c, a) => 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')';
-  function glow(ctx, x, y, rx, ry, stops) {
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.scale(1, ry / rx);
-    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
-    stops.forEach((s) => g.addColorStop(s[0], s[1]));
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  }
-  function setup(canvas, w, h, dpr) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    const ctx = canvas.getContext('2d');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return ctx;
-  }
-
-  // Nine towers on a 1280 x 800 grid (x from the left, h up from the water line), none left of 46 % of the width, so the
-  // wordmark's corner stays water and sky.
-  const TOWERS = [
-    { x: 592, w: 58, h: 92, kind: 'flat' }, { x: 640, w: 76, h: 168, kind: 'step' }, { x: 718, w: 50, h: 124, kind: 'slant' },
-    { x: 760, w: 98, h: 212, kind: 'tiers' }, { x: 850, w: 62, h: 290, kind: 'spire' }, { x: 906, w: 88, h: 222, kind: 'crown' },
-    { x: 990, w: 56, h: 306, kind: 'antenna' }, { x: 1042, w: 96, h: 172, kind: 'flat' }, { x: 1132, w: 158, h: 238, kind: 'step' },
-  ];
-  const FILL = ['#140c22', '#110a1f', '#170e27', '#0f0a1c', '#0d0918', '#130b21', '#0e091a', '#180e28', '#100a1d'];
-
-  function paintFar(canvas, w, h, dpr) {
-    const ctx = setup(canvas, w, h, dpr);
-    const R = rng(1987);
-    const sx = w / 1280, sy = h / 800;
-    const hz = Math.round(h * 0.6);
-    const cx = w * 0.72;
-
-    // the sky: a deliberate run from deep blue at the top through violet to a warm horizon (no murk up top)
-    let g = ctx.createLinearGradient(0, 0, 0, hz);
-    g.addColorStop(0, '#0b0f2e'); g.addColorStop(0.32, '#171442'); g.addColorStop(0.62, '#33185a'); g.addColorStop(0.86, '#5a1f5e'); g.addColorStop(1, '#7a2a62');
-    ctx.fillStyle = g; ctx.fillRect(0, 0, w, hz);
-    g = ctx.createLinearGradient(0, hz, 0, h);
-    g.addColorStop(0, '#2c1238'); g.addColorStop(0.22, '#140b22'); g.addColorStop(1, '#040409');
-    ctx.fillStyle = g; ctx.fillRect(0, hz, w, h - hz);
-    // a cool breath high on the right
-    glow(ctx, w * 0.9, h * 0.06, w * 0.46, h * 0.32, [[0, 'rgba(80,110,240,.16)'], [1, 'rgba(0,0,0,0)']]);
-
-    // the city's own light in the haze behind it and the horizon glow, kept right of the wordmark's column
-    const G = document.createElement('canvas');
-    const gc = setup(G, w, h, dpr);
-    glow(gc, cx, hz, w * 0.44, h * 0.5, [[0, 'rgba(170,60,130,.42)'], [0.45, 'rgba(110,40,112,.2)'], [1, 'rgba(0,0,0,0)']]);
-    glow(gc, cx, hz, w * 0.5, h * 0.2, [[0, 'rgba(255,160,118,.55)'], [0.3, 'rgba(240,84,132,.26)'], [0.7, 'rgba(110,40,120,.08)'], [1, 'rgba(0,0,0,0)']]);
-    gc.globalCompositeOperation = 'destination-in';
-    let fade = gc.createLinearGradient(w * 0.36, 0, w * 0.52, 0);
-    fade.addColorStop(0, 'rgba(0,0,0,0)'); fade.addColorStop(1, 'rgba(0,0,0,1)');
-    gc.fillStyle = fade; gc.fillRect(0, 0, w, h);
-    ctx.drawImage(G, 0, 0, w, h);
-
-    const L = document.createElement('canvas');            // every light, bloomed later
-    const lc = setup(L, w, h, dpr);
-    lc.globalCompositeOperation = 'lighter';
-    const M = document.createElement('canvas');            // the tower masses, for the soft edge and the reflection
-    const mc = setup(M, w, h, dpr);
-
-    // far row: low hazy blocks, lighter than the towers (distance), a very few windows
-    ctx.save();
-    ctx.filter = 'blur(' + 2.5 * sx + 'px)';
-    ctx.fillStyle = '#2e1438';
-    for (let x = w * 0.46; x < w;) {
-      const bw = (18 + R() * 40) * sx;
-      const near = Math.min(1, Math.max(0, (x - w * 0.46) / (w * 0.12)));
-      const bh = (14 + Math.pow(R(), 1.4) * 80) * sy * (0.35 + 0.65 * near);
-      ctx.fillRect(x, hz - bh, bw, bh + 2);
-      for (let k = 0, m = Math.round((bw * bh) / 700); k < m; k++) {
-        lc.fillStyle = rgba(pickColour(R, [['sodium', 3], ['warm', 2]]), 0.12 + R() * 0.12);
-        lc.fillRect(x + 3 + R() * (bw - 6), hz - 5 - R() * (bh - 8), 1.6 * sx, 2.2 * sy);
-      }
-      x += bw * (0.6 + R() * 0.5);
-    }
-    ctx.restore();
-
-    // the nine towers: solid masses, lit floors in rows, a little rooftop furniture
-    const tints = [
-      [['sodium', 5], ['warm', 4], ['white', 1]], [['warm', 5], ['white', 3], ['sodium', 2]],
-      [['ice', 4], ['white', 3], ['warm', 1]], [['amber', 3], ['sodium', 4], ['warm', 2]],
-    ];
-    let beacon = null;
-    const rims = [], roofs = [];
-    TOWERS.forEach((T, i) => {
-      const x = T.x * sx, tw = T.w * sx, th = T.h * sy;
-      const top = hz - th;
-      const tiers = [];
-      const tier = (fx0, fw, f0, f1) => tiers.push({ x: x + tw * fx0, w: tw * fw, y0: hz - th * f0, y1: hz - th * f1 });
-      if (T.kind === 'step') { tier(0, 1, 0, 0.8); tier(0.16, 0.68, 0.8, 1); }
-      else if (T.kind === 'tiers') { tier(0, 1, 0, 0.62); tier(0.12, 0.76, 0.62, 0.84); tier(0.28, 0.44, 0.84, 1); }
-      else if (T.kind === 'spire') { tier(0, 1, 0, 0.9); tier(0.22, 0.56, 0.9, 1); }
-      else if (T.kind === 'slant') { tier(0, 1, 0, 0.86); }
-      else { tier(0, 1, 0, 1); }
-
-      mc.fillStyle = FILL[i % FILL.length];
-      tiers.forEach((t) => { mc.fillRect(t.x, t.y1, t.w, t.y0 - t.y1 + 3); roofs.push(t); });
-      mc.beginPath();
-      if (T.kind === 'slant') { mc.moveTo(x, hz - th * 0.86); mc.lineTo(x, top); mc.lineTo(x + tw, hz - th * 0.86 + 0.5); mc.closePath(); }
-      if (T.kind === 'crown') {
-        // a stepped crown, flat on top (a gable read as a house)
-        const s1 = { x: x + tw * 0.14, w: tw * 0.72, y1: top - 12 * sy }, s2 = { x: x + tw * 0.32, w: tw * 0.36, y1: top - 23 * sy };
-        mc.rect(s1.x, s1.y1, s1.w, top - s1.y1 + 1); mc.rect(s2.x, s2.y1, s2.w, s1.y1 - s2.y1 + 1);
-        roofs.push(s1, s2);
-      }
-      mc.fill();
-      if (T.kind === 'spire') {
-        const mx = x + tw / 2;
-        mc.fillRect(mx - 1.6 * sx, top - 48 * sy, 3.2 * sx, 50 * sy);
-        beacon = { x: mx, y: top - 50 * sy };
-      }
-      if (T.kind === 'antenna') {
-        const ax = x + tw * 0.68;
-        mc.fillRect(ax - 1, top - 36 * sy, 2, 38 * sy);
-        lc.fillStyle = 'rgba(255,72,72,.95)'; lc.beginPath(); lc.arc(ax, top - 37 * sy, 2.2, 0, Math.PI * 2); lc.fill();
-      }
-      if (T.kind === 'crown') { lc.fillStyle = rgba(PAL.pink, 0.8); lc.fillRect(x + 4 * sx, top + 7 * sy, tw - 8 * sx, 2 * sy); }
-
-      // windows: whole floors lit or dark, the same columns all the way up, so each tower reads as a building
-      const tint = tints[i % tints.length];
-      const p = 0.2 + R() * 0.22;
-      const colStep = 5.5 * sx, rowStep = 8 * sy, ww = 2.4 * sx, wh = 3.4 * sy;
-      tiers.forEach((t) => {
-        const inner = t.w - 9 * sx;
-        const cols = Math.max(1, Math.floor(inner / colStep));
-        const off = t.x + (t.w - (cols - 1) * colStep - ww) / 2;
-        for (let y = t.y1 + 7 * sy; y < t.y0 - 9 * sy; y += rowStep) {
-          const f = R();
-          const fm = f < 0.22 ? 0 : f < 0.32 ? 2.2 : 1;
-          if (!fm) continue;
-          let on = R() < p * fm;
-          let col = pickColour(R, tint);
-          for (let c = 0; c < cols; c++) {
-            if (R() < 0.16) { on = R() < p * fm; if (R() < 0.25) col = pickColour(R, tint); }
-            if (!on) continue;
-            lc.fillStyle = rgba(col, 0.4 + R() * 0.22);
-            lc.fillRect(off + c * colStep, y, ww, wh);
-          }
-        }
-      });
-      // a rim on the side that faces the glow
-      const facesRight = x + tw / 2 < cx;
-      tiers.forEach((t) => rims.push({ x: facesRight ? t.x + t.w - 1.2 : t.x, y0: t.y1, y1: t.y0 }));
-    });
-
-    // the masses with a soft 2 px edge, a thin roof line and a rim so the silhouettes hold against the glow
-    ctx.save(); ctx.filter = 'blur(' + 1.6 * sx + 'px)'; ctx.drawImage(M, 0, 0, w, h); ctx.restore();
-    ctx.save();
-    ctx.filter = 'blur(0.6px)';
-    roofs.forEach((t) => { ctx.fillStyle = 'rgba(255,170,200,.16)'; ctx.fillRect(t.x + 1, t.y1, t.w - 2, 1); });
-    rims.forEach((r) => {
-      const gr = ctx.createLinearGradient(0, r.y0, 0, r.y0 + (r.y1 - r.y0) * 0.7);
-      gr.addColorStop(0, 'rgba(255,150,176,.24)'); gr.addColorStop(1, 'rgba(255,150,176,0)');
-      ctx.fillStyle = gr; ctx.fillRect(r.x, r.y0, 1.2, (r.y1 - r.y0) * 0.7);
-    });
-    ctx.restore();
-
-    // a soft line of road lights under the city
-    for (let x = w * 0.47; x < w; x += (10 + R() * 14) * sx) {
-      lc.fillStyle = rgba(PAL.sodium, 0.22 + R() * 0.24);
-      lc.beginPath(); lc.arc(x, hz - 1.5, 1 + R() * 0.8, 0, Math.PI * 2); lc.fill();
-    }
-    lc.fillStyle = 'rgba(255,248,240,1)'; lc.beginPath(); lc.arc(beacon.x, beacon.y, 2.4, 0, Math.PI * 2); lc.fill();
-
-    // bloom: the lights a little out of focus, never a sparkle
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.filter = 'blur(18px)'; ctx.globalAlpha = 0.45; ctx.drawImage(L, 0, 0, w, h);
-    ctx.filter = 'blur(5px)'; ctx.globalAlpha = 0.4; ctx.drawImage(L, 0, 0, w, h);
-    ctx.filter = 'blur(1.2px)'; ctx.globalAlpha = 0.95; ctx.drawImage(L, 0, 0, w, h);
-    ctx.restore();
-    // mist where the towers meet the water
-    glow(ctx, w * 0.78, hz, w * 0.3, 80 * sy, [[0, 'rgba(176,72,132,.34)'], [0.55, 'rgba(132,48,112,.16)'], [1, 'rgba(0,0,0,0)']]);
-    glow(ctx, beacon.x, beacon.y, 14 * sx, 14 * sx, [[0, 'rgba(255,236,226,.5)'], [0.35, 'rgba(255,170,200,.14)'], [1, 'rgba(0,0,0,0)']]);
-
-    // reflection: the masses darken the lit water, the lights fall in long soft streaks
-    ctx.save();
-    ctx.beginPath(); ctx.rect(w * 0.4, hz, w * 0.6, h - hz); ctx.clip();
-    ctx.save();
-    ctx.translate(0, hz); ctx.scale(1, -1.05); ctx.translate(0, -hz);
-    ctx.filter = 'blur(6px)'; ctx.globalAlpha = 0.6; ctx.drawImage(M, 0, 0, w, h);
-    ctx.restore();
-    ctx.globalCompositeOperation = 'lighter';
-    for (let k = 0; k < 8; k++) {
-      ctx.save();
-      ctx.translate(0, hz + k * 5 * sy); ctx.scale(1, -1.2); ctx.translate(0, -hz);
-      ctx.filter = 'blur(2.4px)'; ctx.globalAlpha = 0.22 - k * 0.022; ctx.drawImage(L, 0, 0, w, h);
-      ctx.restore();
-    }
-    ctx.save();
-    ctx.translate(0, hz); ctx.scale(1, -1.4); ctx.translate(0, -hz);
-    ctx.filter = 'blur(12px)'; ctx.globalAlpha = 0.5; ctx.drawImage(L, 0, 0, w, h);
-    ctx.restore();
-    ctx.restore();
-
-    // slow water: long soft dark bands, a few warm ripples under the city
-    ctx.save();
-    ctx.filter = 'blur(1.5px)';
-    for (let y = hz + 4; y < h; y += 7 + R() * 9) {
-      const depth = (y - hz) / (h - hz);
-      ctx.fillStyle = 'rgba(5,4,12,' + (0.22 + R() * 0.22) + ')';
-      let x = -40;
-      while (x < w) { const len = 120 + R() * 320; if (R() < 0.55) ctx.fillRect(x, y, len, 2 + depth * 4); x += len + 40 + R() * 160; }
-    }
-    ctx.filter = 'blur(1.2px)';
-    for (let i = 0; i < 22; i++) {
-      const y = hz + 4 + Math.pow(R(), 1.6) * (h - hz) * 0.45;
-      const x = cx + (R() - 0.5) * w * 0.26 * (0.6 + (y - hz) / (h - hz));
-      ctx.fillStyle = rgba(R() < 0.7 ? PAL.sodium : PAL.pink, 0.07 + R() * 0.1);
-      ctx.fillRect(x, y, 18 + R() * 40, 1.4);
-    }
-    ctx.restore();
-
-    // the water line, only under the city
-    g = ctx.createLinearGradient(w * 0.46, 0, w, 0);
-    g.addColorStop(0, 'rgba(255,200,170,0)'); g.addColorStop(0.5, 'rgba(255,200,170,.3)'); g.addColorStop(1, 'rgba(255,200,170,.05)');
-    ctx.save(); ctx.filter = 'blur(1px)'; ctx.fillStyle = g; ctx.fillRect(w * 0.46, hz - 0.5, w * 0.54, 1.2); ctx.restore();
-  }
-
-  // the lens: two wide, soft washes of light in the right-hand corners (no discs, no specks)
-  function paintNear(canvas, w, h, dpr) {
-    const ctx = setup(canvas, w, h, dpr);
-    ctx.globalCompositeOperation = 'lighter';
-    glow(ctx, w * 0.96, h * 0.04, w * 0.3, h * 0.34, [[0, 'rgba(206,92,255,.07)'], [1, 'rgba(0,0,0,0)']]);
-    glow(ctx, w * 1.02, h * 0.98, w * 0.3, h * 0.3, [[0, 'rgba(255,158,84,.08)'], [1, 'rgba(0,0,0,0)']]);
-  }
-
-  function grainURL() {
-    const c = document.createElement('canvas');
-    c.width = c.height = 220;
-    const ctx = c.getContext('2d');
-    const img = ctx.createImageData(220, 220);
-    const R = rng(4242);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const light = R() < 0.5;
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = light ? 255 : 0;
-      img.data[i + 3] = Math.floor(R() * R() * (light ? 38 : 70));
-    }
-    ctx.putImageData(img, 0, 0);
-    return c.toDataURL('image/png');
-  }
-
-  function paintScene() {
-    const far = $('.scene .far'), near = $('.scene .near');
-    const w = far.clientWidth, h = far.clientHeight;
-    if (!w || !h) return;                       // (a window never shown: nothing to paint)
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    try { paintFar(far, w, h, dpr); paintNear(near, w, h, dpr); } catch (e) { /* the ground colour stays */ }
-  }
 
   // ================================================================ messages
 
@@ -4051,12 +3189,10 @@
 
   $('#mark').innerHTML = MARK;
   $$('[data-icon]').forEach((e) => { e.outerHTML = icon(e.dataset.icon); });
-  try { $('.scene .grain').style.backgroundImage = 'url(' + grainURL() + ')'; } catch (e) { /* no grain */ }
-  paintScene();
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { paintScene(); fitPaths(document); drawLog(false); pcFade(); }, 120);
+    resizeTimer = setTimeout(() => { fitPaths(document); drawLog(false); }, 120);
   });
 
   window.LarpSlop = {
@@ -4084,7 +3220,7 @@
     // (for the build's self-check) the page's capture of a key: code=name sorted by the code, then the mouse buttons
     keyCodes: () => Object.keys(CODE).sort().map((k) => k + '=' + CODE[k]).join(',') + '|' + MOUSE.join(','),
     ui: { patch: patch, icon: icon, esc: esc, n: n, plural: plural, mins: mins, clockText: clockText, hhmm: hhmm, since: since, gbText: gbText,
-          sizeText: sizeText, sep: SEP, judge: judge },
+          sizeText: sizeText, sep: SEP },
   };
   if (webview) {
     webview.addEventListener('message', (e) => receive(e.data));

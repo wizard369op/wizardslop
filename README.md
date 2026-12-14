@@ -8,34 +8,43 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Playing with LARPSLOP 0.7.1
+## Playing with LARPSLOP 0.7.2
 
 Extract the entire ZIP into a writable folder, open `larpslop.exe`, choose
-your game folder on the first start and press **Play**.
+your game folder on the first start and press **Play**. The launcher
+checks requirements in the background and shows any missing steps here.
+Tuning and upscaling are automatic by default.
 
-**Keep your cache when updating.** The shader translator changed in 0.7.0,
-so the first start can take longer while shaders compile again. Compatible
-pipeline data can still be reused. Leave the launcher open until the game
-is ready.
+Adjust the picture in **Settings → Display**. Open **Advanced graphics**
+there for the upscaler, texture detail and other fine adjustments.
+**Settings → Controls** has key bindings and **Advanced controls**.
+Use **Ctrl+F** in Settings to find an option, including ones in closed sections.
+
+**Keep your cache when updating.** The engine and shader cache keys are
+unchanged from 0.7.1. A new cache folder, a driver change or an unfinished
+first run can still mean more compilation. Leave the launcher open until
+the game is ready.
+
+### New in 0.7.2
+
+- The home screen puts **Play** first. Hardware checks run in the background
+  and show a fix when a requirement is missing. View your hardware under
+  **Settings → Advanced → System information**.
+- Settings now fills the launcher window. Use the arrow keys to move between
+  tabs. Click a value for the full list or use the arrows beside it to
+  step through the available choices.
+- In **Settings → Display**, open **Graphics preset** for a suggestion
+  based on your PC. Applying a preset is optional.
+- Find **Caches**, **Troubleshooting** and **Extra switches** in
+  **Settings → Advanced**.
 
 ### New in 0.7.1
 
-FSR 2× frame generation now uses a separate presentation queue by default when you start the game with it enabled. It spaces each pair of pictures using GPU completion times. Your frame generation setting stays as you left it.
-
-The update also adjusts texture layouts during interface capture, orders access to textures that share memory and uses whole buffers for streamed geometry. The last two changes apply even with frame generation off. Whole buffers and the presentation queue use more video memory.
-
-We tested all four changes together on an RX 7900 XTX with FSR 2×. Frame spacing was more even, though occasional stalls remained. We have no comparable measurements with frame generation off or on smaller cards.
-
-To turn off a change, add its line under **Settings → Advanced → Extra switches** and restart the game. If video memory is tight, try the geometry switch first.
-
-- `LARP_GEOMETRY_WHOLE=0` restores sparse geometry buffers where supported.
-- `LARP_ALIAS_SYNC=0` restores the previous texture ordering.
-- `LARP_FG_HUDLESS_LAYOUT=0` restores the previous interface capture behavior.
-- `LARP_FG_PRESENT_QUEUE=0` restores the previous presentation path.
-
-The main screen and Settings → About now include a **Star on GitHub** link that opens the project in your browser.
-
-Keep your shader cache. The translator and cache keys are unchanged from 0.7.0. Upgrades from earlier versions may still need to recompile shaders.
+FSR 2× frame generation uses a separate presentation queue when enabled at
+startup. The update also adjusted texture handling during interface capture,
+ordered access to shared texture memory and enabled whole geometry buffers.
+See the [0.7.1 notes](docs/release-0.7.1.md) for memory use and individual
+overrides.
 
 ### New in 0.7.0
 
@@ -47,8 +56,8 @@ Keep your shader cache. The translator and cache keys are unchanged from 0.7.0. 
   The picture stays the same. Only AMD cards get the shader part. Turn it off if
   you see glitches or crashes. Compatibility mode and Safe launch pause it.
 - **XeSS frame generation** (experimental): in Settings → Display, turn on
-  **Frame generation** and choose **XeSS** under **Frame generator**. It
-  starts with the game, so a choice made in F10 applies at the next start.
+  **Frame generation** and choose **XeSS** under **Advanced graphics →
+  Frame generator**. A choice made in F10 applies at the next start.
   It can be combined with FSR 4, DLSS or XeSS upscaling. It generates 2× on AMD and NVIDIA cards and up to 4× on Intel Arc, and
   uses Intel's XeLL for latency. It has not been tested on hardware yet. If
   the screen stays black or the game crashes, switch the frame generator
@@ -59,9 +68,10 @@ Keep your shader cache. The translator and cache keys are unchanged from 0.7.0. 
 - **Settings → Display** offers Performance (936p), Balanced (1080p) and
   Quality (1440p) presets. Each starts with automatic upscaling, a 30 fps
   cap, 16:9 output, frame generation off and moving shadows off. Save your
-  current choices in **Settings profiles** before trying a preset.
-- Choose **FSR** under Upscaler and **FSR 4** under FSR version to request
-  a 4.x upscaler. Check **Log** for the version the runtime actually used.
+  current choices in **Settings → Advanced → Settings profiles** before
+  trying a preset.
+- In **Advanced graphics**, choose **FSR** under Upscaler and **FSR 4**
+  under FSR version to request a 4.x upscaler. Check **Log** for the version the runtime actually used.
   FSR frame generation remains a separate setting with a maximum of 2×.
 - With the PC keyboard layout, open the map on foot or in a vehicle.
   Pan with **WASD**, zoom with the mouse wheel, recenter with **Shift**
@@ -75,11 +85,11 @@ Keep your shader cache. The translator and cache keys are unchanged from 0.7.0. 
 - **Settings → Game → Automatic backups** can keep 3, 5 or 10 recent
   backups before play or update installation. This starts off. Choose
   **Saves → Manage** to restore one. Manual ZIP backups stay separate.
-- **Settings → Game → Cache folder → Move** copies the pipeline, shader
+- **Settings → Advanced → Caches → Cache folder → Move** copies the pipeline, shader
   and stream caches to an empty folder. Leave room for a second copy.
   **Change folder** leaves existing files where they are.
-- Use **Ctrl+F** in Settings to find an option. **Safe launch** skips
-  Advanced overrides and custom compilation choices for one run while
+- **Settings → Advanced → Safe launch** skips troubleshooting settings,
+  extra switches and custom compilation choices for one run while
   keeping your picture settings and saves.
 - **Log → Compare sessions** compares two to four finished runs. After a
   crash, open **What happened and what to try** for steps and export options.
@@ -87,7 +97,7 @@ Keep your shader cache. The translator and cache keys are unchanged from 0.7.0. 
 
 ### Compatibility and compilation
 
-**Settings → Caches → Keep playing while compiling** is on by default
+**Settings → Advanced → Caches → Keep playing while compiling** is on by default
 to reduce pauses during play. New objects may appear up to 1.5 seconds late
 while their shaders compile. Turn it off to wait for them. The launcher
 keeps any choice you saved in a previous version.
@@ -131,33 +141,34 @@ runtime (`xess\`, with Intel's license), SDL3 for PlayStation pads
 Unzip it anywhere, start larpslop.exe and choose the folder of your own copy
 of the game.
 
-- Play starts larp.exe with the game. The first start translates the shaders
-  and compiles the pipelines for your card and driver (about 15 minutes on the
-  tested PC), and the launcher shows how many are made, out of how many, and
-  the time so far (from 0.3.9 it guesses no time left: compiling is slow at
-  first, then speeds up). Both are kept for the next starts.
-- It checks the PC against what larp needs: a DirectX 12 card with shader
-  model 6.6, mesh shaders and wave operations, a processor with AVX2, 64-bit
-  Windows 10 1909 or newer, and 12 GB of memory or more. On Windows 10, whose
-  own DirectX can't report shader model 6.6 for every card, a lower answer
-  is shown as unknown, not as a card too old (larp brings a newer DirectX).
-- Settings, Display, Console runs the game as a Series S (from 0.2.5): its
-  lighter settings (1920 × 1080, less detail) and 7.6 GB of title memory in
-  place of 13.5, for laptops and cards with little memory. The PC check
-  offers it where card memory or memory is low. Series S needs a working upscaler.
-  Choose FSR, DLSS or XeSS. The launcher checks the selected runtime.
+### First launch
+
+Press **Play** to start. The first run translates shaders and compiles
+graphics pipelines for your card and driver. The launcher shows the count
+and elapsed time. Keep the cache so later starts can reuse that work.
+
+The launcher checks for a DirectX 12 card with Shader Model 6.6, mesh
+shaders and wave operations, a CPU with AVX2, 64-bit Windows 10 1909 or
+newer, and at least 12 GB of RAM. See **Settings → Advanced → System
+information** for your PC's details.
+
+### Picture and performance
+
+- Under **Display → Advanced graphics → Console**, Series S uses less
+  memory and lower detail. It requires a working upscaler. Choose FSR,
+  DLSS or XeSS under **Upscaler** in the same section.
 - Settings, Display, Frame-rate cap picks the most frames a second the game
   draws (from 0.2.6): 30, the default and what LARPSLOP is tested at, or 40 or
   60, the game's own steps. `LARP_FRAME_RATE` in the Extra switches (a whole
   number from 1 to 60) overrides it, and the setting says so.
-- Settings, Display, Ray-traced moving shadows (from 0.3.2) turns the game's
+- Settings → Display → Advanced graphics → Ray-traced moving shadows (from 0.3.2) turns the game's
   own ray-traced shadows of things that move on or off, the same setting as
   F10's (`rt_dynamic_shadows` in the game's `settings.ini`). It starts off:
   on the tested PC it caused the long hitches (the longest frame went from
   1.3 s to 0.29 s). The launcher turns it off once, for a player who hasn't
   set it; your own choice, then or later, stays.
-- Settings, Display has four more switches (from 0.3.4), each off from the
-  start:
+- **Display** has four more switches. Expand **Advanced graphics** for
+  anti-aliasing and stretching.
   - Game's own anti-aliasing. While FSR or DLSS upscales the picture, the
     game's own anti-aliasing (TAA) is now off, since the upscaler smooths the
     edges itself (from upstream larp). On, the game's own runs as well, as it
@@ -171,7 +182,7 @@ of the game.
     now keeps its shape, with black bars beside it or above and below (from
     upstream larp). On, it is stretched to fill, as it was before
     (`LARP_STRETCH=1`).
-- Settings, Caches, Compile threads (from 0.3.5) picks how many processor
+- Settings → Advanced → Caches → Compile threads (from 0.3.5) picks how many processor
   threads compile the pipelines:
   - Automatic, the default: three quarters of them, as in every LARPSLOP up
     to 0.3.3.
@@ -187,7 +198,7 @@ of the game.
   the game covers the whole screen without a frame as it starts
   (`LARP_BORDERLESS=1`). Off, it opens in a window. Alt+Enter still switches
   between the two.
-- **Settings → Caches → Keep playing while compiling** is on by default
+- **Settings → Advanced → Caches → Keep playing while compiling** is on by default
   again in 0.6.1. The launcher keeps your saved choice. During play, it can
   skip a draw for up to 1.5 seconds while its graphics pipeline compiles
   (`LARP_PIPELINE_SKIP_MS=1500`). The game still waits for compute pipelines
@@ -202,12 +213,12 @@ of the game.
   such. The translations are unchanged, so nothing compiles again apart
   from six ray-tracing pipelines (their shaders no longer count in a
   release), which take seconds.
-- Settings, Controls, Throttle ease (from 0.5, off from the start): with
+- Settings → Controls → Advanced controls → Throttle ease (from 0.5, off from the start): with
   the keyboard at a vehicle's controls, the throttle key takes 200 to 800 ms
   to reach full and as long to fall back, so tapping it holds the throttle
   part-way (to keep the revs in a gauge, say). Also in F10, Controls, and
   `LARP_THROTTLE_EASE`. On foot the key still shoots at once.
-- Intel XeSS as a third upscaler (from 0.5.1): Settings, Display, Upscaler,
+- Intel XeSS as a third upscaler (from 0.5.1): Settings → Display → Advanced graphics → Upscaler,
   XeSS, or F10, Upscaler, or `LARP_UPSCALER=xess`. It runs on any card, and
   only when picked: Automatic is still DLSS where the card has it, else FSR.
   The zip brings Intel's signed `libxess.dll` (XeSS SDK 3.0.2) in `xess\`,
@@ -217,7 +228,7 @@ of the game.
   DLSS. It is new: if the picture crawls or shimmers under XeSS,
   `LARP_XESS_JITTER=negate` in the Extra switches flips the jitter it is
   given, and a report helps.
-- **Settings → Display → FSR version** offers Automatic, FSR 4 and FSR 3.1.
+- **Settings → Display → Advanced graphics → FSR version** offers Automatic, FSR 4 and FSR 3.1.
   Automatic lets the runtime choose. FSR 4 requests a 4.x upscaler, and
   FSR 3.1 requests a 3.1.x upscaler. Availability depends on the card and
   driver. If the requested family is unavailable, the runtime chooses a
@@ -234,7 +245,7 @@ of the game.
   about 39–40 to 42–44 fps in the test scenes. Compatibility mode and Safe
   launch leave them out; an Extra switch for one of them wins.
 - XeSS frame generation (from 0.7.0, experimental): Settings, Display,
-  Frame generation on and Frame generator XeSS, or `LARP_FRAME_GENERATOR=xess`.
+  Frame generation on and Advanced graphics → Frame generator → XeSS, or `LARP_FRAME_GENERATOR=xess`.
   Intel's own swap chain makes the pictures and XeLL lowers latency: 2× on
   AMD and NVIDIA cards, up to 4× on Intel Arc. It works beside any upscaler,
   FSR 4 included. It is made when the game starts, so an F10 choice applies
@@ -242,23 +253,19 @@ of the game.
   `libxell.dll` (XeSS SDK 3.0.2) and `third-party-programs.txt` in `xess\`.
   It has not been tested on hardware yet: if the screen stays black or the
   game closes, set the frame generator back to Automatic.
-- From 0.4 the launcher also has:
-  - Settings, Display: the game's picture settings (upscaler and its mode and
-    sharpening, frame generation, texture detail, motion blur, brightness),
-    the same as F10's.
-  - Settings, Game, Saves: how many saves there are and the newest; Manage
-    lists them and the backups imports made, with Restore; Back up writes
-    them all to one zip that Import takes back.
-  - Settings, Controls: up to three keys for an action, No key, and a search.
-  - Settings, Caches: a size cap for the stream cache, and Clear.
-  - **Settings → Advanced** includes Compatibility mode, the automatic
-    settings for your card and optional Extra switches. The launcher flags
-    lines it cannot use and overrides paused by Compatibility mode.
-  - After a crash: a short summary to copy into a chat or a bug report, and
-    one more start with the card's crash data on (`LARP_D3D12_DRED=1`).
-  - The release notes in the update dialog; an icon in the notification area
-    when the window is closed while the game runs; Ctrl+, Ctrl+L and Ctrl+I
-    open Settings, the log and the PC check.
+### Settings and shortcuts
+
+- **Game → Saves** lets you back up, import and restore saves. Keep a
+  backup before replacing a slot.
+- **Controls** lets you search for an action and assign up to three keys.
+- **Advanced → Caches** lets you move the cache or limit the stream cache.
+- **Advanced** also holds Compatibility mode, automatic tuning and Extra
+  switches. The launcher flags lines it cannot use.
+- Press **Ctrl+,** for Settings, **Ctrl+F** inside Settings to search,
+  **Ctrl+L** for the log and **Ctrl+I** for system information.
+
+### Controllers and keyboard
+
 - PlayStation pads (DualSense, DualShock 4) work over USB and Bluetooth
   through the bundled `SDL3.dll` (from 0.2.5). Xbox pads work with or
   without it. SDL starts in the background (from 0.3.0): when it takes
@@ -299,7 +306,7 @@ of the game.
   zone, curve, top speed or speed-up, and the camera stops when the mouse
   stops. Look sensitivity scales it, and aiming slows it as it slows the
   stick. Menus and the weapon wheel take the mouse as the right stick still.
-  Settings, Controls, Raw mouse look (and F10, Controls) turns it off: the
+  Settings → Controls → Advanced controls → Raw mouse look (and F10, Controls) turns it off: the
   mouse is the right stick everywhere, as before. `LARP_RAW_MOUSE` (on, off)
   in the Extra switches overrides it. It works on the version of the game
   larp knows; on another the mouse stays the right stick. The camera hook is
@@ -308,14 +315,16 @@ of the game.
 - Vehicle camera (from 0.3.3): in a vehicle the game turns the camera back
   behind it. With raw mouse look it now waits until the mouse has been still
   for 1.5 seconds, so driving on doesn't pull the camera away from where you
-  turned it. Settings, Controls, Vehicle camera (and F10, Controls): After
+  turned it. Settings → Controls → Advanced controls → Vehicle camera (and F10, Controls): After
   the mouse (the default), Stays (never turned back) or Game (the game's
   own). `LARP_VEHICLE_AUTO_CENTER` (auto, off, on) in the Extra switches
   overrides it. After upstream larp's auto-centre bypass, Darner's.
+### Logs and updates
+
 - Each session's log is kept, with its frame rate, how much of the time it was
   at its cap and, when the game ends with an error, the cause larp's output
   names. A log can be exported as a zip, with your Windows user name, PC name
-  and folders taken out if you like.
+  and folders taken out if you like. Review the ZIP before sharing it.
 - It keeps itself up to date (from 0.2.0 on): at each start, and every six
   hours while it is open, it asks GitHub's API for this repository's releases,
   downloads a newer LARPSLOP zip in the background and puts it in its folder at

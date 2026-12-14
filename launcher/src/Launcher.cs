@@ -124,9 +124,9 @@ namespace LarpSlop
     {
         // the page's ground (app.css --ground), painted before the page draws
         static readonly Color Ground = Color.FromArgb(0x08, 0x09, 0x18), Ink = Color.FromArgb(0xf4, 0xf1, 0xec);
-        // Microsoft's page for the Visual C++ Redistributable: "Get it" in the PC check opens this, never a URL from the page
+        // Microsoft's page for the Visual C++ Redistributable: "Get from Microsoft" opens this, never a URL from the page
         const string VcRedistUrl = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
-        // the project's page, where Star on GitHub (the bar's star; Settings, About) sends the browser
+        // The launcher's Star on GitHub button opens this fixed address.
         const string ProjectUrl = "https://github.com/wizard369op/wizardslop";
 
         readonly string selftest;
@@ -590,7 +590,6 @@ namespace LarpSlop
             List<object> ins = new List<object>();
             foreach (string[] i in Switches.Insertable) ins.Add(new Dictionary<string, object> { { "line", i[0] }, { "say", i[1] } });
             set["insertable"] = ins;
-            set["cardGen"] = CardGen();                                                                 // (Settings, Advanced: what larp sets for it)
             set["dstorageGb"] = Switches.Dstorage(store);
             set["dstorageGbExtra"] = Switches.ExtraDstorage(store.Text("extra", "")) ?? "";        // (it wins over dstorageGb)
             set["upscalers"] = UpscalersFound();                                                       // ({fsr, dlss, xess, dlssFg})
@@ -745,6 +744,49 @@ namespace LarpSlop
             }
         }
 
+        // Exercise the embedded page with synthetic probe results. Never invoke Play or change a preference.
+        const string CheckLauncherPage = @"(() => {
+          const ui = window.LarpSlop, original = ui.state(), $ = selector => document.querySelector(selector);
+          const show = (rows, state = 'done') => ui.receive({type: 'state', state: {
+            ...original, release: true, firstStart: false, game: {set: true}, caches: {kept: true}, compat: {state, rows}
+          }});
+          try {
+            for (const status of ['checking', 'unknown', 'ok', 'warn', 'tested']) {
+              show(status === 'checking' ? [] : [{id: 'gpu', status}], status === 'checking' ? 'checking' : 'done');
+              if (!$('#s-actions [data-act=play]') || $('#s-figure').textContent || $('#s-below').textContent ||
+                  $('.tools [data-drawer=pc]') || $('#s-verdict')) return 'unexpected home content during ' + status;
+            }
+            show([{id: 'vcrt', status: 'fail', reason: 'vcrt-missing'}]);
+            if (!$('#s-figure [data-act=vcredist]') || !$('#s-actions [data-act=recheck]')) return 'missing runtime fix';
+            const laptop = [{id: 'gpu', status: 'ok'}, {id: 'vram', status: 'warn', gb: 8}];
+            show(laptop);
+            ui.openDrawer('settings', {cat: 'display'});
+            const resolution = $('#d-settings [data-set=resolution] select');
+            if (!resolution || !resolution.options.length || resolution.disabled) return 'resolution choices';
+            $('#d-settings [data-cat=display]').dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}));
+            if (!$('#d-settings [data-cat=game][aria-current=true]')) return 'settings navigation';
+            $('#d-settings [data-cat=display]').click();
+            if ($('#advanced-graphics').open || !$('#advanced-graphics [data-set=console]')) return 'advanced graphics';
+            $('[data-act=choosePreset]').click();
+            if ($('[name=preset]:checked').value !== 'Performance') return 'preset suggestion';
+            ui.closeDialog(false);
+            ui.receive({type: 'state', state: {...ui.state(), profiles: {preset: 'Balanced'}}});
+            $('[data-act=choosePreset]').click();
+            if ($('[name=preset]:checked').value !== 'Balanced') return 'saved preset replaced';
+            ui.closeDialog(false);
+            const search = $('[data-in=settingsSearch]');
+            search.value = 'compile threads';
+            search.dispatchEvent(new Event('input', {bubbles: true}));
+            $('.setting-hit').click();
+            if (!$('#cache-options').open || !$('#cache-options [data-set=compileThreads] select') ||
+                !$('#d-settings [data-act=playSafe]')) return 'advanced search';
+            ui.receive({type: 'state', state: {...ui.state(), caches: {measuring: true}}});
+            if (!$('#cache-options').open) return 'collapsed during refresh';
+            return 'ok';
+          } catch (e) { return String(e); }
+          finally { ui.closeDialog(false); ui.closeDrawer(); ui.receive({type: 'state', state: original}); }
+        })()";
+
         // The build's own check: every part's tests pass, and the page answered and shows what it was told.
         void SelfCheck()
         {
@@ -781,18 +823,21 @@ namespace LarpSlop
                     string got = codes != null && Json.Read("{\"v\":" + codes + "}").TryGetValue("v", out v) ? v as string : null, want = GameControls.PageCodes();
                     total++;
                     if (got == want) passed++; else failures.Add("controls: the page's key codes differ from GameControls.BrowserCodes: " + (got ?? "(no answer)"));
-                    string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
-                    // (the last two come from app.js: the drawers' headers it writes, the stage's buttons it draws from the
-                    // state; a script that failed leaves them 0)
-                    web.Run("[document.querySelector('#app').dataset.screen, document.querySelector('#wordmark').textContent, " +
-                            "getComputedStyle(document.body).backgroundColor, document.querySelectorAll('.drawer > .dh').length, " +
-                            "document.querySelectorAll('#s-actions button, #s-actions .play').length].join('|')",
-                        delegate (string result)
-                        {
-                            string ground = string.Format("rgb({0}, {1}, {2})", Ground.R, Ground.G, Ground.B);
-                            bool ok = result != null && result.Contains(ground + "|3|") && !result.EndsWith("|0") && passed == total;
-                            Result(ok ? 0 : 1, tests + " | page " + (result ?? "(no answer)") + " | runtime " + web.RuntimeVersion);
-                        });
+                    web.Run(CheckLauncherPage, delegate (string flow)
+                    {
+                        total++;
+                        if (flow == "\"ok\"") passed++; else failures.Add("launcher page: " + (flow ?? "(no answer)"));
+                        string tests = "tests " + passed + "/" + total + (failures.Count > 0 ? " (" + string.Join("; ", failures.ToArray()) + ")" : "");
+                        web.Run("[document.querySelector('#app').dataset.screen, document.querySelector('#wordmark').textContent, " +
+                                "getComputedStyle(document.body).backgroundColor, document.querySelectorAll('.drawer > .dh').length, " +
+                                "document.querySelectorAll('#s-actions button, #s-actions .play').length].join('|')",
+                            delegate (string result)
+                            {
+                                string ground = string.Format("rgb({0}, {1}, {2})", Ground.R, Ground.G, Ground.B);
+                                bool ok = result != null && result.Contains(ground + "|3|") && !result.EndsWith("|0") && passed == total;
+                                Result(ok ? 0 : 1, tests + " | page " + (result ?? "(no answer)") + " | runtime " + web.RuntimeVersion);
+                            });
+                    });
                 });
             };
             t.Start();
@@ -1024,7 +1069,7 @@ namespace LarpSlop
         // ---------------------------------------------------------------- "Check this PC"
 
         // The PC check off the window's thread (it makes a D3D12 device; the launcher's log says how long it took),
-        // "checking" while it runs; "checkPc" (the PC check's Check again) asks for it. One at a time: asked again
+        // "checking" while it runs; "checkPc" (Check again or Refresh) asks for it. One at a time: asked again
         // meanwhile, the running one answers.
         void PcProbe()
         {
@@ -1053,7 +1098,7 @@ namespace LarpSlop
                     {
                         pcFacts = f;
                         PcJudge();
-                        LauncherLog.Write("the PC check: " + (pcCheck != null ? pcCheck["verdict"] : "?") + ", card " +
+                        LauncherLog.Write("system information: card " +
                                           (f.Gpu != null ? "\"" + f.Gpu.Name + "\"" : "none") + " of " + f.Adapters.Count + ", cpu " + f.CpuHow + ", " + ms + " ms");
                     }
                     Push();
@@ -1121,21 +1166,13 @@ namespace LarpSlop
             return d;
         }
 
-        // state.compat: {state: "checking" | "done", at, verdict, untested[], rows[], facts{}, reference{}}; while the
-        // first check runs at, verdict and facts are null and the lists empty; while a later one runs, the last one's
-        // with state "checking".
-        Dictionary<string, object> PcState()
+        // Keep the full report for explicit log exports. The page only needs the current rows.
+        object PcState()
         {
-            Dictionary<string, object> c;
-            if (pcCheck != null) c = new Dictionary<string, object>(pcCheck);
-            else
-            {
-                c = new Dictionary<string, object>();
-                c["at"] = null; c["verdict"] = null; c["untested"] = new List<object>(); c["rows"] = new List<object>(); c["facts"] = null;
-            }
-            c["state"] = pcProbing || pcCheck == null ? "checking" : "done";
-            c["reference"] = Compat.Reference();
-            return c;
+            return new {
+                state = pcProbing || pcCheck == null ? "checking" : "done",
+                rows = pcCheck != null ? pcCheck["rows"] : new List<object>()
+            };
         }
 
         // ---------------------------------------------------------------- the keyboard and the mouse (Controls.cs)
@@ -1472,8 +1509,7 @@ namespace LarpSlop
                 Activate();
                 Push();
                 RefreshSessions();
-                // Only the PC check again when the end says the PC lacks something it judges (the runtime, Windows,
-                // the processor), so its verdict does not stay "Tested" beside that cause.
+                // Refresh the startup requirements after a related failure.
                 if (cause != null && (cause.Id == "vcrt" || cause.Id == "os" || cause.Id == "cpu")) PcRecheck();
             });
         }

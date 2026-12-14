@@ -6,7 +6,7 @@
 //            second-batch (the title has its input; the batch after Start) running ended failed
 //            crash (= crash-gpu-removed) crash-<cause> for each cause: cpu vcrt os gpu-removed commit version files
 //            driver title self panic abort oldgpu nodevice nomesh error; crash-code (no cause, an exit code only)
-//   PC check pc-should pc-tested pc-cant pc-fixable pc-checking pc-unknown pc-extras (Smart App Control, two cards)
+//   system   pc-should pc-tested pc-cant pc-fixable pc-checking pc-unknown pc-extras (Smart App Control, two cards)
 //            pc-more (Windows 10, little free space, a small page file, no Media Feature Pack) pc-win10 (can't: too
 //            little memory) pc-fixable-two (two fixes) pc-rechecking (Check again on the pc-should PC) pc-files (larp's
 //            files missing) pc-rdna2 pc-rdna4 pc-laptop (little card memory and memory: Use Series S) pc-laptop-s (the
@@ -30,7 +30,7 @@
 //            saves-backup-failed saves-manage-empty (no saves, one backup)
 // ",focus=<key>" puts the keyboard on the control with that data-key.
 // Every number, name, time, path and log line below is made up, of the size a real PC shows, in larp.exe's own
-// formats; the tested PC's figures (state.compat.reference) are the real ones the host sends.
+// formats.
 (function () {
   'use strict';
   var parts = (location.hash || '#ready').slice(1).split(',');
@@ -49,9 +49,6 @@
     for (var k in extra || {}) r[k] = extra[k];
     return r;
   }
-  // (Compat.Reference: the tested PC and what larp measured on it)
-  var REFERENCE = { card: 'AMD Radeon RX 7900 XTX', cpu: 'AMD Ryzen 7 7800X3D', ram: 32, firstStartMin: 15, driveMin: 2, driveFps: 30, driveDrawsMax: 9700,
-                    spinCap: 60, spinMs: 24.4, spinFps: 41 };
   function gpu(status, reasons, name, vendor, device, extra) {
     var r = row('gpu', status, reasons, { oldWindows: false, name: name, vendorId: vendor, deviceId: device, shaderModel: '6.8', featureLevel: '12_2',
                                           lanesMin: 32, lanesMax: vendor === '0x1002' ? 64 : 32, software: false, barriers: true, rtTier: 11 });
@@ -69,25 +66,24 @@
     files: row('files', 'ok', [], { missing: [] }),
     game: row('game', 'ok', [], { found: true, code: 'match', dlls: 'unknown' }),
   };
-  function compat(verdict, over, state) {
+  function compat(over) {
     var rows = [], ids = ['gpu', 'cpu', 'vram', 'ram', 'os', 'vcrt', 'disk', 'files', 'commit', 'sac', 'game'];
     ids.forEach(function (id) { var r = over && id in over ? over[id] : T[id]; if (r) rows.push(r); });
-    var untested = rows.filter(function (r) { return r.status === 'ok' && ['gpu', 'cpu', 'vram', 'ram', 'os'].indexOf(r.id) >= 0; }).map(function (r) { return r.id; });
-    return { state: state || 'done', at: ago(40), verdict: verdict, untested: untested, rows: rows, facts: {}, reference: REFERENCE };
+    return { state: 'done', rows: rows };
   }
   var NV = gpu('ok', ['wave32'], 'NVIDIA GeForce RTX 4070', '0x10de', '0x2786');
   var INTEL = row('cpu', 'ok', ['intel-emulated'], { name: '13th Gen Intel(R) Core(TM) i5-13600K', vendor: 'GenuineIntel', threads: 20, cores: 14, missing: [] });
   var PCS = {
-    tested: compat('tested'),
+    tested: compat(),
     // an AMD card and processor of the same kind, not tried
-    should: compat('should', {
+    should: compat({
       gpu: gpu('ok', ['rdna-untested'], 'AMD Radeon RX 7800 XT', '0x1002', '0x747e'),
       vram: row('vram', 'warn', ['vram-mid'], { gb: 16 }),
       cpu: row('cpu', 'ok', [], { name: 'AMD Ryzen 5 7600X 6-Core Processor', vendor: 'AuthenticAMD', threads: 12, cores: 6, missing: [] }),
       disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
     }),
     // another maker's card and processor, Windows 10, a few things that fall short
-    shouldMore: compat('should', {
+    shouldMore: compat({
       gpu: NV,
       vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
       cpu: row('cpu', 'ok', ['intel-emulated'], { name: '13th Gen Intel(R) Core(TM) i7-13700K', vendor: 'GenuineIntel', threads: 24, cores: 16, missing: [] }),
@@ -95,8 +91,8 @@
       disk: row('disk', 'warn', ['disk-low'], { freeGb: 31.6, cacheFreeGb: 31.6, kept: false }),
     }),
     // the tested card and processor, too little memory
-    shouldWarn: compat('should', { ram: row('ram', 'warn', ['ram-low'], { gb: 16 }) }),
-    cant: compat('cant', {
+    shouldWarn: compat({ ram: row('ram', 'warn', ['ram-low'], { gb: 16 }) }),
+    cant: compat({
       gpu: gpu('fail', ['no-sm66', 'no-tier3', 'no-mesh', 'no-waveops', 'no-barriers'], 'NVIDIA GeForce GTX 760', '0x10de', '0x1187',
                { shaderModel: '6.5', featureLevel: '11_0', barriers: false, rtTier: 0 }),
       vram: row('vram', 'warn', ['vram-low'], { gb: 2 }),
@@ -106,18 +102,18 @@
       os: row('os', 'ok', ['win10-untested'], { build: 19045, product: 'Windows 10 Home', displayVersion: '22H2', win11: false, is64: true }),
       disk: row('disk', 'ok', [], { freeGb: 212.0, cacheFreeGb: 212.0, kept: false }),
     }),
-    fixable: compat('cant', {
+    fixable: compat({
       vcrt: row('vcrt', 'fail', ['vcrt-missing'], { missing: ['msvcp140.dll', 'vcruntime140_1.dll'] }),
       disk: row('disk', 'fail', ['disk-full'], { freeGb: 3.2, cacheFreeGb: 3.2, kept: false }),
     }),
     // another maker's card and processor, 12 GB of card memory, Windows 11 24H2
-    shouldMock: compat('should', {
+    shouldMock: compat({
       gpu: NV, cpu: INTEL,
       vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
       disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
     }),
     // a laptop: 8 GB of card memory, 16 GB of memory
-    laptop: compat('should', {
+    laptop: compat({
       gpu: gpu('ok', ['wave32'], 'NVIDIA GeForce RTX 4060 Laptop GPU', '0x10de', '0x28a0'),
       cpu: row('cpu', 'ok', ['intel-emulated'], { name: '13th Gen Intel(R) Core(TM) i7-13700H', vendor: 'GenuineIntel', threads: 20, cores: 14, missing: [] }),
       vram: row('vram', 'warn', ['vram-low'], { gb: 8 }),
@@ -125,7 +121,7 @@
       disk: row('disk', 'ok', [], { freeGb: 212.6, cacheFreeGb: 212.6, kept: false }),
     }),
     // the same PC with two cards and Smart App Control on
-    extras: compat('should', {
+    extras: compat({
       gpu: gpu('ok', ['wave32', 'two-cards'], 'NVIDIA GeForce RTX 4070', '0x10de', '0x2786', { others: ['Intel(R) UHD Graphics 770'] }),
       cpu: INTEL,
       vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
@@ -133,14 +129,14 @@
       sac: row('sac', 'warn', ['sac-on'], { state: 1 }),
     }),
     // the same PC, the Visual C++ runtime missing: fixable here
-    fixableVc: compat('cant', {
+    fixableVc: compat({
       gpu: NV, cpu: INTEL,
       vram: row('vram', 'warn', ['vram-mid'], { gb: 12 }),
       disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
       vcrt: row('vcrt', 'fail', ['vcrt-missing'], { missing: ['msvcp140.dll', 'vcruntime140_1.dll'] }),
     }),
     // an AMD card and processor not tried, 8 GB of memory, Windows 10: can't run
-    win10: compat('cant', {
+    win10: compat({
       gpu: gpu('warn', ['rdna2-hang', 'rdna-untested'], 'AMD Radeon RX 6600', '0x1002', '0x73ff'),
       vram: row('vram', 'warn', ['vram-low'], { gb: 8 }),
       cpu: row('cpu', 'ok', [], { name: 'AMD Ryzen 5 5600 6-Core Processor', vendor: 'AuthenticAMD', threads: 12, cores: 6, missing: [] }),
@@ -149,24 +145,24 @@
       disk: row('disk', 'ok', [], { freeGb: 98.5, cacheFreeGb: 98.5, kept: false }),
     }),
     // the known problems of two AMD generations
-    rdna2: compat('should', {
+    rdna2: compat({
       gpu: gpu('warn', ['rdna2-hang', 'rdna-untested'], 'AMD Radeon RX 6800 XT', '0x1002', '0x73bf'),
       vram: row('vram', 'warn', ['vram-mid'], { gb: 16 }),
       disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
     }),
-    rdna4: compat('should', {
+    rdna4: compat({
       gpu: gpu('warn', ['rdna4-crash', 'rdna-untested'], 'AMD Radeon RX 9070 XT', '0x1002', '0x7550'),
       vram: row('vram', 'warn', ['vram-mid'], { gb: 16 }),
       disk: row('disk', 'ok', [], { freeGb: 412.3, cacheFreeGb: 412.3, kept: false }),
     }),
     // larp's files not beside it; larp.exe itself not beside the launcher
-    files: compat('cant', { files: row('files', 'fail', ['files-missing'], { missing: ['D3D12\\D3D12Core.dll', 'shader-replace'] }) }),
-    nolarp: compat('cant', { files: row('files', 'fail', ['larp-missing'], { missing: [] }) }),
-    // the card and the processor not read: the host still says "should" (it never sends no verdict once done)
-    unknown: compat('should', {
+    files: compat({ files: row('files', 'fail', ['files-missing'], { missing: ['D3D12\\D3D12Core.dll', 'shader-replace'] }) }),
+    nolarp: compat({ files: row('files', 'fail', ['larp-missing'], { missing: [] }) }),
+    // the card and processor could not be read
+    unknown: compat({
       gpu: row('gpu', 'unknown', [], { oldWindows: false }), vram: row('vram', 'unknown', []), cpu: row('cpu', 'unknown', [], { missing: [] }),
     }),
-    checking: { state: 'checking', at: null, verdict: null, untested: [], rows: [], facts: null, reference: REFERENCE },
+    checking: { state: 'checking', rows: [] },
   };
 
   // ---- the sessions: figures as SessionStats makes them (larp's release build gives no memory figures) ----
@@ -239,7 +235,8 @@
     busy: null,
     settings: { perfPanel: false, resolution: '', nativeUltrawide: false, console: 'series-x', seriesSBlocked: null, frameRate: '30', frameRateExtra: '', compileThreads: 'auto', compileThreadsOwn: 12, compileThreadsMost: 16,
                 compileThreadsExtra: '', skipWhileCompiling: true, skipIntro: false, stretch: false,
-                keepGameTaa: false, extra: '', lastTab: 'play' },
+                keepGameTaa: false, hasSpeedUps: true, speedUps: true, upscalers: { fsr: true, dlss: false, xess: true, xessFg: true },
+                extra: '', lastTab: 'play' },
     shortcut: { exists: true },
     compat: PCS.tested,
     extraNote: '',
@@ -363,7 +360,7 @@
   if (hash.indexOf('pc-') === 0) drawerOf[hash] = 'pc';
   var running = null;
   if (hash === 'settings-earlier') { state.save.earlier = true; state.save.here = false; }
-  // the game run as a Series S (Settings, Display; the PC check's low memory rows say so)
+  // the game run as a Series S (Display, Advanced graphics)
   if (hash === 'settings-display-s' || hash === 'pc-laptop-s') state.settings.console = 'series-s';
   // no FSR beside larp.exe (nor DLSS): the Series S can't draw, so it can't be picked
   if (hash === 'settings-display-nos' || hash === 'pc-laptop-nos') state.settings.seriesSBlocked = 'the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)';
@@ -381,12 +378,12 @@
     state.caches.moving = true;
     state.busy = { stage: 'moving', since: ago(30), what: 'caches', step: 'copying', done: 11.2e9, of: state.caches.total, to: 'E:\\LarpCache' };
   }
+  if (drawerOpts.cat === 'caches') drawerOpts.cat = 'advanced';
   if (hash === 'settings-advanced-xt') {
-    state.compat = compat('should', {
+    state.compat = compat({
       gpu: gpu('ok', ['rdna-untested'], 'AMD Radeon RX 7900 XT', '0x1002', '0x744c'),
       vram: row('vram', 'ok', [], { gb: 20 }),
     });
-    state.settings.cardGen = 'rdna3';
     state.settings.hasRx7900Xt = true;
   }
   if (hash === 'settings-advanced-note') {
@@ -400,7 +397,7 @@
   // setting kept); with DLSS frame generation's model on an RTX card all four can be, and both generators are offered
   if (hash === 'settings-display-fsr4') {
     state.settings.upscalers = { fsr: true, dlss: false, xess: true, dlssFg: false };
-    state.settings.cardGen = 'rdna3'; state.settings.fsrVersion = '4';
+    state.settings.fsrVersion = '4';
     CTL.picture = { upscaler: 'fsr' };
     sessions[0].fsr = 'FSR 4.1.2';
   }
@@ -410,7 +407,7 @@
   // XeSS's runtime alone (libxess_fg.dll and libxell.dll in xess\)
   if (hash === 'settings-display-fg-xess') {
     state.settings.upscalers = { fsr: true, dlss: false, xess: true, dlssFg: false, xessFg: true };
-    state.settings.cardGen = 'rdna3'; state.settings.fsrVersion = '4';
+    state.settings.fsrVersion = '4';
     CTL.picture = { upscaler: 'fsr', frame_generation: '2x', frame_generator: 'xess' };
   }
   // the most compile threads picked, or those the memory fits; and a count the Extra switches set over it
@@ -666,8 +663,14 @@
           var row = document.querySelector('[data-key="key-shoot"]'), pane = row.closest('.spane');
           pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientHeight / 2;
         }, 250);
-        // the Display page's lower rows: scrolled to its end
-        if (hash === 'settings-display-more') setTimeout(function () { var pane = document.querySelector('.spane'); pane.scrollTop = pane.scrollHeight; }, 250);
+        // Open the same groups a player would use. Keep the original screenshot names.
+        function expand(id) {
+          var group = document.getElementById(id);
+          group.open = true;
+          group.scrollIntoView({ block: 'start' });
+        }
+        if (/^settings-caches|^move-/.test(hash)) setTimeout(function () { expand('cache-options'); }, 150);
+        if (/^settings-display-(more|s|nos|fsr4|fg-xess)$/.test(hash)) setTimeout(function () { expand('advanced-graphics'); }, 150);
         if (hash === 'log-filtered') setTimeout(function () { SB.logView.filter('warn'); SB.logView.search('input'); }, 200);
         if (hash === 'clear' || hash === 'clear-shaders') setTimeout(function () { SB.confirm('clearShaders'); }, 60);
         if (hash === 'clear-pipelines') setTimeout(function () { SB.confirm('clearPipelines'); }, 60);
@@ -765,7 +768,7 @@
       case 'checkPc':
         var was = state.compat;
         state.compat = JSON.parse(JSON.stringify(was)); state.compat.state = 'checking'; push();
-        setTimeout(function () { state.compat = was.verdict ? was : PCS.tested; push(); }, 1800);
+        setTimeout(function () { state.compat = was.rows.length ? was : PCS.tested; push(); }, 1800);
         break;
       case 'controlsRead': push(); break;
       case 'catalog': post({ type: 'catalog', entries: [
