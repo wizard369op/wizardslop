@@ -189,6 +189,29 @@ button.upd:hover { background: rgba(246, 241, 232, 0.15); border-color: rgba(255
 }
 .slot { max-width: 100%; }
 
+/* Star on GitHub, the main screen's lower right corner: a quiet glass pill, its star gold on hover; gone behind a
+   drawer (the stage blurs there) */
+.star-cta {
+  position: absolute; z-index: 2;
+  right: var(--gutter); bottom: clamp(18px, 3.6vh, 32px);
+  height: 36px; padding: 0 15px 0 12px;
+  display: inline-flex; align-items: center; gap: 8px;
+  border-radius: 999px; border: 1px solid var(--line-2);
+  background: rgba(246, 241, 232, 0.07); color: var(--text);
+  font-family: var(--f-text); font-size: 13.5px; white-space: nowrap;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  transition: background 0.15s, border-color 0.15s, opacity 0.35s var(--ease);
+}
+.star-cta .q { color: var(--text-3); }
+.star-cta b { font-weight: 600; }
+.star-cta .ic { width: 16px; height: 16px; color: #ffce84; }
+.star-cta .ic path { transition: fill 0.15s; }
+.star-cta:hover, .star-cta:focus-visible { background: rgba(246, 241, 232, 0.14); border-color: rgba(255, 255, 255, 0.26); }
+.star-cta:hover .ic path, .star-cta:focus-visible .ic path { fill: rgba(255, 206, 132, 0.4); }
+.app[data-drawer] .star-cta { opacity: 0; pointer-events: none; }
+@media (max-width: 1100px) { .star-cta .q { display: none; } }
+
 .wordmark {
   margin: 0 0 clamp(12px, 2.2vh, 20px) -0.05em;
   font-family: var(--f-display);

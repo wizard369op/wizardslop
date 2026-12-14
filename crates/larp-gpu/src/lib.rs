@@ -71,6 +71,9 @@ pub mod ffx;
 pub mod fsr;
 pub mod xess;
 mod fsrfg;
+// The FSR frame generation presentation queue (LARP_FG_PRESENT_QUEUE) and its pacing arithmetic.
+mod fgpace;
+mod fgqueue;
 mod xefg;
 pub mod capture;
 pub mod console;

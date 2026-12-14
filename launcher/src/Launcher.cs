@@ -126,6 +126,8 @@ namespace LarpSlop
         static readonly Color Ground = Color.FromArgb(0x08, 0x09, 0x18), Ink = Color.FromArgb(0xf4, 0xf1, 0xec);
         // Microsoft's page for the Visual C++ Redistributable: "Get it" in the PC check opens this, never a URL from the page
         const string VcRedistUrl = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
+        // the project's page, where Star on GitHub (the bar's star; Settings, About) sends the browser
+        const string ProjectUrl = "https://github.com/wizard369op/wizardslop";
 
         readonly string selftest;
         public int ExitCode = 3;
@@ -995,6 +997,7 @@ namespace LarpSlop
         void Open(string what)
         {
             if (what == "vcredist") { try { Process.Start(VcRedistUrl); } catch (Exception) { } return; }
+            if (what == "github") { try { Process.Start(ProjectUrl); } catch (Exception) { } return; }
             // a release's page on GitHub (its notes): the address made by the updater, never one from the page
             if (what == "release" || what == "notes")
             {

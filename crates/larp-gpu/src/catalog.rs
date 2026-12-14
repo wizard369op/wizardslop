@@ -108,6 +108,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("AGILITY", "the Agility SDK beside the program", "0, off or system: Windows' own Direct3D 12 runtime in place of the Agility SDK's beside the program, to tell a device removal that goes with that runtime from one that does not. Buffer views are then made by element (upstream larp c3f96fc)."),
     off("ALIAS_POOL_DUMP", One, "The report of the title's alias pool also lists the ranges its buffer copies and windows cover."),
     value("ALIAS_SHARE", "by the card's budget", "1 or 0: whether the host copies of the title's alias pool share memory as the title's resources share pages. Unset, they do only on a card with a small budget."),
+    on("ALIAS_SYNC", Zero, "Order texture alias activation and discard within a command batch. Preserves layouts and access masks."),
     off("APU_PITCH_HOLD", NotZero, "A pitch ramp below 2^-18 per frame holds the sample-rate converter's pitch, as the hardware does; unset, the pitch moves toward its target by the ramp however small it is. Such ramps are logged either way."),
     off("ASK_WHY", One, "Diagnostics builds: every refresh of a host copy is classified by who asked for it, its declared bytes and the title's events over them."),
     value("AUDIO_DUMP", "unset", "A folder on this PC: what the XMA decoder writes into each context's output ring is saved as WAV files there, with a markers.csv of voice starts, ends, straddling and bad frames, and this process's own output as mix.wav, to count clicks and dropouts offline. A share is refused."),
@@ -159,7 +160,9 @@ const SWITCHES: &[(&str, About)] = &[
     value("FEED_SPIN", "off", "With FEED_STRIPES, allow 16, 64 or 256 short lock retries before blocking a producer. Longer waits always use the ordinary mutex."),
     tuned("FEED_STRIPES", Value, Runtime, "4k", "Stage disjoint write-backs independently with 1k, 4k, 16k or 64k granularity. Use off for a shared queue. Overlapping ranges stay ordered."),
     on("FG_HUDLESS", Zero, "With frame generation on, the presented picture is copied in front of the title's interface composite and given to the generator as the colour without the interface, so the interface is not generated between frames. LARP_FG_HUDLESS=0: no copy, frame generation as before it (upstream larp 0739949, 334be94)."),
+    on("FG_HUDLESS_LAYOUT", Zero, "Use the interface composite's render target layout when the submitted lists still report the last present's common layout."),
     on("FG_PACE_MADE", Zero, "The pictures frame generation shows after the first generated one are paced from when the card has made it, not from the title's present (even gaps on screen). LARP_FG_PACE_MADE=0: from the present, as before (upstream larp ba5dd55)."),
+    on("FG_PRESENT_QUEUE", Zero, "Start with FSR 2x to pace picture pairs from GPU completion on a separate presentation queue. Uses extra video memory. Unavailable in diagnostics builds."),
     value("FIRST_PERSON", "the saved setting", "Overrides the setting for this run: on or off, the title's first-person view (on foot and driving; F7 switches it too)."),
     on("FOLD_SENDS", Zero, "The layer's lists sent to the graphics queue ahead of a graphics-queue submission (uploads into texture objects, mip handles' copies, texture event uploads, readback objects' bytes up, card copies brought up to date) go as the first lists of the submission's own ExecuteCommandLists, not one call each (the card idles at each call: 16 to 10.9 calls a frame, the median frame about 0.5 ms shorter). LARP_FOLD_SENDS=0: one call each, as before. The periodic lines count the lists held, folded and sent apart first."),
     value("FRAME_GENERATION", "the saved setting", "Overrides the setting for this run: off, 2x, 3x or 4x pictures generated between the title's frames."),
@@ -169,6 +172,7 @@ const SWITCHES: &[(&str, About)] = &[
     value("FSR_PATH", r"fsr\ beside larp.exe, else larp.exe's folder, else the game's folder, the first with amd_fidelityfx_loader_dx12.dll", "The folder of amd_fidelityfx_loader_dx12.dll and the effect libraries beside it; with none found, FSR and FSR frame generation are not there."),
     value("FSR_VERSION", "the newest the runtime offers", "The FSR upscaler AMD's runtime makes the title's context with: a version it offers by name (4.1.2) or by its first numbers (3.1 takes 3.1.x); one it does not offer leaves the pick to the runtime. FSR frame generation keeps its own."),
     value("GAME_DIR", "unset", "The game's folder, for the commands that take no path."),
+    on("GEOMETRY_WHOLE", Zero, "Use whole buffers for streamed geometry. Avoids mapping transfers while using more video memory."),
     value("GI_QUALITY", "the saved setting", "Experimental global illumination quality for this run. Accepts only low. Leave unset for the usual quality."),
     off("GPU_TIMING", Set, "Diagnostics builds: each list of a submission runs and is timed on its own, slow ones logged with their commands. In every build, set at all, nothing is sent ahead: submissions and presents settle their flights at once."),
     value("GUARD_HOT", "20 under Wine, 0 elsewhere", "Milliseconds a guarded block rests unguarded after a write fault opened it soon after its guarding, counted as written meanwhile (0: off). Under Wine a fault and a protection change cost far more than on Windows."),
@@ -428,6 +432,15 @@ mod tests {
                 }
                 Reads::Value => {}
             }
+        }
+    }
+
+    #[test]
+    fn presentation_and_memory_defaults_allow_zero_to_opt_out() {
+        for name in ["ALIAS_SYNC", "FG_HUDLESS_LAYOUT", "FG_PRESENT_QUEUE", "GEOMETRY_WHOLE"] {
+            let entry = about(name).unwrap();
+            assert_eq!(entry.default, "on", "{name}");
+            assert_eq!(entry.reads, Reads::Zero, "{name}");
         }
     }
 

@@ -274,6 +274,14 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Use the committed fallback by default. Streamed
+        // geometry no longer needs tile remaps across graphics and copy.
+        static WHOLE_GEOMETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if class == Class::Geometry
+            && *WHOLE_GEOMETRY.get_or_init(|| std::env::var_os("LARP_GEOMETRY_WHOLE").is_none_or(|v| v != "0"))
+        {
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }

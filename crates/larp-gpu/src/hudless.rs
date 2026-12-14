@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
     ID3D12Resource,
 };
 use windows::core::Interface;
@@ -100,6 +100,16 @@ const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 const HUD_BUSY: usize = 6;
 
+const LAYOUT_RENDER_TARGET: u32 = D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+
+// The composite immediately following this copy draws into a render
+// target. Its transition may be recorded in an earlier list which has
+// not yet reached the submitted-layout tracker. In that case COMMON
+// describes the previous present, not the draw we are about to issue.
+fn bracket_layout(tracked: u32, composite: bool) -> u32 {
+    if composite && tracked == crate::barriers::LAYOUT_COMMON { LAYOUT_RENDER_TARGET } else { tracked }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -164,6 +174,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
+    static COMPOSITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let layout = bracket_layout(layout, *COMPOSITE.get_or_init(|| {
+        std::env::var_os("LARP_FG_HUDLESS_LAYOUT").is_none_or(|v| v != "0")
+    }));
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
@@ -315,4 +329,20 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{LAYOUT_RENDER_TARGET, bracket_layout};
+    use crate::barriers::{LAYOUT_COMMON, LAYOUT_COPY_SOURCE};
+
+    #[test]
+    fn only_correct_stale_common_at_the_composite() {
+        assert_eq!(bracket_layout(LAYOUT_COMMON, true), LAYOUT_RENDER_TARGET);
+        assert_eq!(bracket_layout(LAYOUT_COMMON, false), LAYOUT_COMMON);
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE] {
+            assert_eq!(bracket_layout(layout, true), layout);
+            assert_eq!(bracket_layout(layout, false), layout);
+        }
+    }
 }

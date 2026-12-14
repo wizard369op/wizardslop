@@ -117,6 +117,7 @@
     page: '<path d="M6.5 3.6h7.4l3.6 3.6v13.2h-11z"/><path d="M13.6 3.6v3.9h3.9"/><path d="M9.2 12.2h5.6M9.2 15.6h5.6"/>',
     shield: '<path d="M12 3.6l6.8 2.7v5.2c0 4.2-2.8 7.4-6.8 8.9-4-1.5-6.8-4.7-6.8-8.9V6.3z"/>',
     ext: '<path d="M8.4 15.6l7.2-7.2M9.8 8.4h5.8v5.8"/>',
+    star: '<path d="M12 3.9l2.63 5.32 5.87.86-4.25 4.14 1 5.85L12 17.3l-5.25 2.77 1-5.85L3.5 10.08l5.87-.86z"/>',
     undo: '<path d="M9 5.5L5 9.5l4 4"/><path d="M5 9.5h9a4.75 4.75 0 0 1 0 9.5h-3"/>',
   };
   function icon(name, cls) {
@@ -1880,6 +1881,7 @@
           togHTML(!!u.auto && !u.cant, 'Automatic updates', 'data-act="tog" data-set="autoUpdate"', 'autoUpdate', !!u.cant)) +
         (u.cant === 'private' ? '' : srow('What’s new', small('This version’s release notes' + (u.currentNotes ? '.' : ', on its page.')),
           sbtn('What’s new in ' + (s.version || ''), 'whatsNew', { ic: u.currentNotes ? 'info' : 'out', key: 'whats-new' }))) +
+        srow('Like LARPSLOP?', small('A star on GitHub helps other players find it.'), sbtn('Star on GitHub', 'star', { ic: 'star', key: 'star-about' })) +
         srow('Made by', '', '<b>The LARPSLOP contributors</b>') +
         srow('License', small('Free software.'), '<b>GNU GPL 3.0 or later</b>') +
         srow('Logs folder', '', sbtn('Open', 'open', { ic: 'out', data: ' data-what="logs"', key: 'open-logs' }));
@@ -3528,6 +3530,8 @@
     recheck: () => send('checkPc'),
     stopGame: () => confirmStep('stopGame'),
     vcredist: () => send('open', { what: 'vcredist' }),
+    // the project's page on GitHub, to star it (the host's own address, never one from the page)
+    star: () => send('open', { what: 'github' }),
     export: (el) => exportLog(el.dataset.id),
     openLog: (el) => openDrawer('log', { id: el.dataset.id }),
     crashDetails: (el) => crashDetails(el.dataset.id || ''),

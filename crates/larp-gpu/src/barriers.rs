@@ -852,7 +852,11 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let mut sides = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        if (sides[0].2 == SYNC_NONE || sides[1].2 == SYNC_NONE) && alias_sync() {
+            order_alias(&mut sides);
+        }
+        let [before, after] = sides;
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -902,6 +906,51 @@ impl Read {
         } else {
             self.keep(g);
         }
+    }
+}
+
+fn alias_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_ALIAS_SYNC").is_none_or(|v| v != "0"))
+}
+
+// An alias can be discarded and reactivated within a single host
+// ExecuteCommandLists. The undefined endpoint does not imply that this
+// texture is unused for the rest of the batch, or before this barrier.
+// Preserve the discard, access masks and subresource range. Do not
+// rewrite split barriers or barriers with two unsynchronized endpoints.
+fn order_alias(sides: &mut [(u32, u32, u32); 2]) {
+    const SYNC_SPLIT: u32 = 0x8000_0000;
+    for i in 0..2 {
+        let other = sides[1 - i].2;
+        if sides[i] == (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE)
+            && other != SYNC_NONE
+            && other & SYNC_SPLIT == 0
+        {
+            sides[i].2 = SYNC_ALL;
+        }
+    }
+}
+
+#[test]
+fn only_order_undefined_alias_endpoints() {
+    let unused = (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE);
+    let ordered = (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL);
+    let read = (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING);
+    for (mut sides, want) in [([unused, read], [ordered, read]), ([read, unused], [read, ordered])] {
+        order_alias(&mut sides);
+        assert_eq!(sides, want);
+    }
+    for pair in [
+        [unused, unused],
+        [unused, (read.0, read.1, 0x8000_0000)],
+        [(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE), read],
+        [read, (LAYOUT_UNDEFINED, ACCESS_COMMON, SYNC_NONE)],
+        [read, ordered],
+    ] {
+        let mut sides = pair;
+        order_alias(&mut sides);
+        assert_eq!(sides, pair);
     }
 }
 
