@@ -19,6 +19,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace LarpSlop
 {
@@ -50,6 +51,7 @@ namespace LarpSlop
         public int Older;                               // copies of a save found more than once, the older ones left out
         public int Looked;                              // folders looked through
         public bool Cut;                                // stopped at the limit
+        public bool Stopped;                            // stopped when asked (Find's `stop`), before it was through
         public bool Own;                                // the folder is LARPSLOP's own saves, inside them, or holds no others
     }
 
@@ -59,6 +61,16 @@ namespace LarpSlop
         public readonly string Step;
         public readonly bool Undone;
         public SaveImportFailed(string step, bool undone, Exception inner) : base(inner.Message, inner) { Step = step; Undone = undone; }
+    }
+
+    // A folder in the player's saves with no whole version, met when every save is listed for a backup. Its message
+    // names the folder and what is wrong, in words the player can act on (Words passes it on as it is).
+    class SaveNotWhole : IOException
+    {
+        public readonly string Folder;
+        public SaveNotWhole(string folder, string why)
+            : base("The save folder " + folder + " has no complete version (" + why + "), so no backup was made. Move that folder out of the saves folder, then try again.")
+        { Folder = folder; }
     }
 
     static class SaveImport
@@ -94,10 +106,13 @@ namespace LarpSlop
 
         // Every save in `folder` and the folders under it (12 levels, 20,000 folders at most; links not followed). A
         // save found twice (two copies of a saves folder) is the copy written last. Read only.
-        public static SaveScan Find(string folder) { return Find(folder, Places.Saves); }
+        public static SaveScan Find(string folder) { return Find(folder, Places.Saves, null); }
+
+        // The same, stopped before the next folder once `stop` says so (a Cancel; a slow network share): Stopped set.
+        public static SaveScan Find(string folder, Func<bool> stop) { return Find(folder, Places.Saves, stop); }
 
         // `ownSaves`, LARPSLOP's saves folder, is never looked in; a folder whose only saves are in there is LARPSLOP's own.
-        static SaveScan Find(string folder, string ownSaves)
+        static SaveScan Find(string folder, string ownSaves, Func<bool> stop = null)
         {
             SaveScan scan = new SaveScan();
             scan.From = folder;
@@ -109,6 +124,7 @@ namespace LarpSlop
             todo.Enqueue(new KeyValuePair<DirectoryInfo, int>(new DirectoryInfo(start), 0));
             while (todo.Count > 0)
             {
+                if (stop != null && stop()) { scan.Stopped = true; break; }
                 if (scan.Looked >= MaxFolders) { scan.Cut = true; break; }
                 KeyValuePair<DirectoryInfo, int> at = todo.Dequeue();
                 scan.Looked++;
@@ -141,7 +157,9 @@ namespace LarpSlop
             return scan;
         }
 
-        // The player's own saves of the same names, so the list can say what each one replaces.
+        // The player's own saves of the same names, so the list can say what each one replaces. Their times go to the
+        // even second below: a .zip keeps times in 2 second steps, so an unchanged save from one reads up to 2 seconds
+        // older than the player's own, and the page warns of a newer save of theirs.
         public static void Compare(SaveScan scan, string root)
         {
             foreach (SaveFound f in scan.Found)
@@ -156,7 +174,7 @@ namespace LarpSlop
                     List<DirectoryInfo> subs = new List<DirectoryInfo>(new DirectoryInfo(mine).EnumerateDirectories());
                     string why;
                     SaveFound y = Read(mine, subs, out why);
-                    if (y != null) { f.Yours = y.Display.Length > 0 ? y.Display : y.Name; f.YoursWhen = y.When; }
+                    if (y != null) { f.Yours = y.Display.Length > 0 ? y.Display : y.Name; f.YoursWhen = EvenSeconds(y.When); }
                 }
                 catch (Exception) { }
             }
@@ -266,30 +284,53 @@ namespace LarpSlop
         // ---------------------------------------------------------------- a .zip
 
         // A .zip's files unpacked into `into` (made empty first), to be looked through like a folder. An entry whose
-        // path leads out of `into` is left out; a .zip that unpacks to more than 1 GB is refused.
-        public static void Unzip(string zip, string into)
+        // path leads out of `into` is left out; a .zip that unpacks to more than 1 GB is refused, by the sizes it gives
+        // and by what really comes out of it.
+        public static void Unzip(string zip, string into) { Unzip(zip, into, MaxZip, null); }
+
+        // The same, stopped once `stop` says so (a Cancel, the window closing): false then, and what came out so far is
+        // left in `into` for the caller to delete.
+        public static bool Unzip(string zip, string into, Func<bool> stop) { return Unzip(zip, into, MaxZip, stop); }
+
+        // (`most`: the bytes it may unpack to; the tests give a smaller one)
+        static bool Unzip(string zip, string into, long most, Func<bool> stop)
         {
             Empty(into);
-            string root = Full(into) + @"\";
+            string root = Full(into).TrimEnd('\\') + @"\";
             using (FileStream f = new FileStream(zip, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (ZipArchive a = new ZipArchive(f, ZipArchiveMode.Read))
             {
                 long all = 0;
                 foreach (ZipArchiveEntry e in a.Entries) all += e.Length;
-                if (all > MaxZip) throw new InvalidDataException("It unpacks to " + (all >> 20) + " MB; saves are far smaller (at most 256 MB).");
+                if (all > most) throw new InvalidDataException("It unpacks to " + (all >> 20) + " MB; saves are far smaller (at most 256 MB).");
+                long written = 0;
+                byte[] buffer = new byte[1 << 16];
                 foreach (ZipArchiveEntry e in a.Entries)
                 {
+                    if (stop != null && stop()) return false;
                     string path;
                     try { path = Path.GetFullPath(Path.Combine(into, e.FullName.Replace('/', '\\'))); }
                     catch (Exception) { continue; }                   // (a name Windows can't have: left out)
                     if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
                     if (e.FullName.EndsWith("/", StringComparison.Ordinal) || e.FullName.EndsWith("\\", StringComparison.Ordinal)) { Directory.CreateDirectory(path); continue; }
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    // (counted as it comes out: an entry's data can unpack to far more than the size the .zip gives it)
                     using (Stream s = e.Open())
-                    using (FileStream o = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)) s.CopyTo(o);
+                    using (FileStream o = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        int n;
+                        while ((n = s.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            written += n;
+                            if (written > most) throw new InvalidDataException("It unpacks to more than the sizes it gives, over " + (most >> 20) + " MB; saves are far smaller (at most 256 MB).");
+                            o.Write(buffer, 0, n);
+                            if (stop != null && stop()) return false;      // (a big entry: stopped part-way)
+                        }
+                    }
                     try { File.SetLastWriteTimeUtc(path, e.LastWriteTime.UtcDateTime); } catch (Exception) { }
                 }
             }
+            return true;
         }
 
         // ---------------------------------------------------------------- bringing them in
@@ -307,7 +348,7 @@ namespace LarpSlop
                 try { staged.Add(Stage(f, staging)); }
                 catch (Exception e)
                 {
-                    try { Directory.Delete(staging, true); } catch (Exception) { }
+                    try { Wipe(staging); } catch (Exception) { }
                     throw new SaveImportFailed(step, true, e);
                 }
             }
@@ -329,12 +370,12 @@ namespace LarpSlop
                         doing = "moving your " + Said(chosen[i]) + " to the backups";
                         Directory.CreateDirectory(backup);
                         string moved = Path.Combine(backup, Path.GetFileName(target));
-                        Directory.Move(target, moved);
+                        Move(target, moved);
                         d[1] = moved;
                         replaced++;
                     }
                     doing = "putting " + Said(chosen[i]) + " in place";
-                    Directory.Move(staged[i], target);
+                    Move(staged[i], target);
                     d[3] = true;
                 }
             }
@@ -347,20 +388,40 @@ namespace LarpSlop
                     string target = (string)d[0], moved = (string)d[1], copy = (string)d[2];
                     try
                     {
-                        if ((bool)d[3]) Directory.Move(target, copy);
-                        if (moved != null) Directory.Move(moved, target);
+                        if ((bool)d[3]) Move(target, copy);
+                        if (moved != null) Move(moved, target);
                     }
                     catch (Exception) { undone = false; }
                 }
                 if (undone)
                 {
-                    try { Directory.Delete(staging, true); } catch (Exception) { }
+                    try { Wipe(staging); } catch (Exception) { }
                     try { if (Directory.Exists(backup) && !Places.HasAny(backup)) Directory.Delete(backup); } catch (Exception) { }
                 }
                 throw new SaveImportFailed(doing, undone, e);
             }
-            try { Directory.Delete(staging, true); } catch (Exception) { }
+            try { Wipe(staging); } catch (Exception) { }
             return replaced;
+        }
+
+        const int MoveTries = 10;
+
+        // A folder renamed (Directory.Move), tried again 100 ms apart, about a second in all, while Windows refuses
+        // because a file in it is open: a virus scanner reading a fresh copy, say. A rename that fails changes nothing,
+        // and never replaces a folder that is there.
+        static void Move(string from, string to)
+        {
+            for (int tries = 1; ; tries++)
+            {
+                try { Directory.Move(from, to); return; }
+                catch (Exception e)
+                {
+                    int code = e.HResult & 0xFFFF;
+                    bool held = e is UnauthorizedAccessException || (e is IOException && (code == 5 || code == 0x20 || code == 0x21));
+                    if (!held || tries >= MoveTries) throw;
+                }
+                Thread.Sleep(100);
+            }
         }
 
         // A save's version copied to staging\<its folder>\v<N> (its manifest and blobs only), each copy's size checked.
@@ -375,6 +436,10 @@ namespace LarpSlop
             {
                 string from = Path.Combine(f.Version, n), to = Path.Combine(version, n);
                 File.Copy(from, to, false);
+                // (a copy keeps a read-only file's attribute, as on a disc or a read-only share; such a copy would stop
+                // staging from being emptied, and so every later import)
+                FileAttributes at = File.GetAttributes(to);
+                if ((at & FileAttributes.ReadOnly) != 0) File.SetAttributes(to, at & ~FileAttributes.ReadOnly);
                 long a = new FileInfo(from).Length, b = new FileInfo(to).Length;
                 if (a != b) throw new IOException("The copy of " + n + " has " + b + " bytes, the save's file " + a + ".");
                 try { File.SetLastWriteTimeUtc(to, File.GetLastWriteTimeUtc(from)); } catch (Exception) { }
@@ -393,20 +458,22 @@ namespace LarpSlop
         // ---------------------------------------------------------------- the player's saves, and backups of them
 
         // The saves in `root` (each a folder right under it, as larp keeps them), newest first. A folder that is no whole
-        // save is passed over; nothing is written.
-        public static List<SaveFound> ListInstalled(string root, bool strict = false)
+        // save is passed over; nothing is written. `stop`: asked before each folder; true ends the list there (the
+        // caller drops it).
+        public static List<SaveFound> ListInstalled(string root, bool strict = false, Func<bool> stop = null)
         {
             List<SaveFound> list = new List<SaveFound>();
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return list;
             foreach (DirectoryInfo d in new DirectoryInfo(root).EnumerateDirectories())
             {
+                if (stop != null && stop()) break;
                 if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                 try
                 {
                     string why;
                     SaveFound f = Read(d.FullName, new List<DirectoryInfo>(d.EnumerateDirectories()), out why);
                     if (f != null) list.Add(f);
-                    else if (strict && why != null) throw new IOException("A save has no complete version. " + why);
+                    else if (strict && why != null) throw new SaveNotWhole(d.Name, why);
                 }
                 catch (Exception) { if (strict) throw; } // Listing may skip unreadable saves. Backups may not.
             }
@@ -416,10 +483,14 @@ namespace LarpSlop
 
         // Every save in `root` packed into `targetZip` as <its folder>\v<N>\manifest, 0, 1 … (its newest whole version):
         // the layout Import finds, so the .zip goes back in through Import. Written to a fresh file, then moved over the
-        // target, so a failure leaves no half .zip. Returns how many saves went in.
-        public static int BackupZip(string root, string targetZip, List<SaveFound> chosen = null)
+        // target, so a failure leaves no half .zip. Returns how many saves went in. `stop` (a Cancel): asked before each
+        // file and before the move; true throws OperationCanceledException, the fresh file deleted and the target as it
+        // was. The saves are only read.
+        public static int BackupZip(string root, string targetZip, List<SaveFound> chosen = null, Func<bool> stop = null)
         {
-            List<SaveFound> saves = chosen ?? ListInstalled(root, true);
+            Action stopHere = delegate { if (stop != null && stop()) throw new OperationCanceledException("The backup was stopped."); };
+            List<SaveFound> saves = chosen ?? ListInstalled(root, true, stop);
+            stopHere();
             if (saves.Count == 0) throw new InvalidOperationException("There are no saves to back up.");
             string tmp = Path.Combine(Path.GetDirectoryName(targetZip), Guid.NewGuid().ToString("N") + ".tmp");
             try
@@ -434,6 +505,7 @@ namespace LarpSlop
                         for (int i = 0; i < s.Blobs; i++) files.Add(i.ToString(CultureInfo.InvariantCulture));
                         foreach (string n in files)
                         {
+                            stopHere();
                             string from = Path.Combine(s.Version, n);
                             ZipArchiveEntry e = a.CreateEntry(at + n, CompressionLevel.Optimal);
                             try { e.LastWriteTime = new DateTimeOffset(File.GetLastWriteTime(from)); } catch (ArgumentOutOfRangeException) { }
@@ -442,6 +514,7 @@ namespace LarpSlop
                         }
                     }
                 }
+                stopHere();
                 if (File.Exists(targetZip)) File.Replace(tmp, targetZip, null);
                 else File.Move(tmp, targetZip);
             }
@@ -469,8 +542,8 @@ namespace LarpSlop
         // else (a path, "..", another folder put there) is no backup's.
         public static bool IsBackupId(string id) { return id != null && BackupName.IsMatch(id); }
 
-        // The backups in `dir` with saves in them, the 20 newest first.
-        public static List<Backup> ListBackups(string dir)
+        // The backups in `dir` with saves in them, the 20 newest first. `stop`: as ListInstalled's.
+        public static List<Backup> ListBackups(string dir, Func<bool> stop = null)
         {
             List<Backup> list = new List<Backup>();
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return list;
@@ -480,8 +553,8 @@ namespace LarpSlop
             all.Sort(delegate (DirectoryInfo a, DirectoryInfo b) { return string.CompareOrdinal(b.Name, a.Name); });   // (the names sort by time)
             foreach (DirectoryInfo d in all)
             {
-                if (list.Count >= BackupsShown) break;
-                List<SaveFound> saves = ListInstalled(d.FullName);
+                if (list.Count >= BackupsShown || (stop != null && stop())) break;
+                List<SaveFound> saves = ListInstalled(d.FullName, false, stop);
                 if (saves.Count == 0) continue;
                 Backup b = new Backup();
                 b.Id = d.Name;
@@ -513,12 +586,15 @@ namespace LarpSlop
         {
             Exception x = e is SaveImportFailed && e.InnerException != null ? e.InnerException : e;
             int code = x.HResult & 0xFFFF;
+            if (x is SaveNotWhole) return x.Message;
             if (x is UnauthorizedAccessException) return "Windows didn’t let LARPSLOP open a file or folder it needed. If the folder is in a protected place, copy it to your Desktop first.";
             if (x is PathTooLongException) return "A folder in there has a path too long for Windows. Copy the saves to a short folder, such as your Desktop, and try again.";
-            if (x is InvalidDataException) return "This .zip can’t be read. It may be damaged or not really a .zip. Unpack it with another program, then choose the folder.";
+            if (x is InvalidDataException) return "This ZIP can’t be read. It may be damaged or not really a ZIP. Extract it with another program, then choose the folder.";
             if (x is DirectoryNotFoundException || x is FileNotFoundException || code == 2 || code == 3)
                 return "A file or folder went missing while LARPSLOP was using it. Was a drive or USB stick taken out, or the folder moved?";
-            if (code == 0x20 || code == 0x21) return "A file is in use by another program. Close the game and any other larp, then try again.";
+            if (code == 0x20 || code == 0x21) return "A file is in use by another program. Close the game and any other copy of larp.exe, then try again.";
+            // (an IOException, not UnauthorizedAccessException: Directory.Move's answer when a file in the folder is open)
+            if (code == 5) return "Windows refused to move a folder, most likely because a file in it is open. Close the game and any other copy of larp.exe, wait a moment, then try again.";
             if (code == 0x70 || code == 0x27) return "The drive is full. Free some space and try again.";
             return "Something unexpected went wrong.";
         }
@@ -550,18 +626,44 @@ namespace LarpSlop
 
         static bool Digits(string s, int from) { for (int i = from; i < s.Length; i++) if (s[i] < '0' || s[i] > '9') return false; return s.Length > from; }
 
-        static string Full(string path) { return Path.GetFullPath(path).TrimEnd('\\'); }
+        // A full path without its trailing separator, except a drive's root (D:\): "D:" alone is the launcher's
+        // current folder on that drive.
+        static string Full(string path)
+        {
+            string t = Path.GetFullPath(path).TrimEnd('\\');
+            return t.Length == 2 && t[1] == ':' ? t + @"\" : t;
+        }
 
         static bool Inside(string path, string dir)
         {
-            return path.Equals(dir, StringComparison.OrdinalIgnoreCase) || path.StartsWith(dir + @"\", StringComparison.OrdinalIgnoreCase);
+            return path.Equals(dir, StringComparison.OrdinalIgnoreCase) || path.StartsWith(dir.TrimEnd('\\') + @"\", StringComparison.OrdinalIgnoreCase);
         }
+
+        // A time to the even second below (a .zip's step).
+        static DateTime EvenSeconds(DateTime t) { return new DateTime(t.Ticks - t.Ticks % (2 * TimeSpan.TicksPerSecond), t.Kind); }
 
         // `dir` there and empty.
         public static void Empty(string dir)
         {
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Wipe(dir);
             Directory.CreateDirectory(dir);
+        }
+
+        // `dir` deleted with all in it, read-only files too; a link in it is removed as a link, never followed. Only
+        // ever given the import's own folders (save-import\copy and \zip) and the tests' own.
+        static void Wipe(string dir)
+        {
+            DirectoryInfo d = new DirectoryInfo(dir);
+            if (!d.Exists) return;
+            if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { d.Delete(false); return; }
+            foreach (FileSystemInfo f in d.EnumerateFileSystemInfos())
+            {
+                if ((f.Attributes & FileAttributes.Directory) != 0) { Wipe(f.FullName); continue; }
+                if ((f.Attributes & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) == FileAttributes.ReadOnly) f.Attributes &= ~FileAttributes.ReadOnly;
+                f.Delete();
+            }
+            if ((d.Attributes & FileAttributes.ReadOnly) != 0) d.Attributes &= ~FileAttributes.ReadOnly;
+            d.Delete(false);
         }
 
         // ---------------------------------------------------------------- the tests (--selftest)
@@ -569,7 +671,9 @@ namespace LarpSlop
         // Made-up saves in the temp folder: the folder names larp gives (as found on disk), saves found through a renamed
         // folder, a broken newer version, a copy found twice, a folder like a save but not whole, an encrypted one, a
         // .zip with an entry that leads out of its folder, an import that replaces and backs up, and one that fails
-        // part-way and puts everything back.
+        // part-way and puts everything back; a drive's root, a damaged save in a backup, a folder in use, a .zip's
+        // 2 second times, read-only sources, a .zip bigger than it says, and a look, an unpacking, a backup and a list
+        // stopped.
         public static int SelfTest(List<string> failures, out int total)
         {
             int passed = 0, count = 0;
@@ -718,11 +822,126 @@ namespace LarpSlop
                 SaveScan fromBackup = Find(BackupDir(bdir, "20261205-090000-2"));
                 check("a backup found to restore", fromBackup.Found.Count == 1 && fromBackup.Found[0].Name == "SARC0002" && !fromBackup.Own, fromBackup.Found.Count.ToString(CultureInfo.InvariantCulture));
 
+                // a drive's root picked for Import stays the root ("D:" alone is the current folder on D)
+                string drive = Path.GetPathRoot(root);
+                check("a drive's root kept as the root", Full(drive) == drive && new DirectoryInfo(Full(drive)).FullName == drive && Full(drive + @"x\") == drive + "x" &&
+                      Inside(Full(drive + "x"), Full(drive)) && !Inside(Full(drive + "x"), Full(drive + "y")), Full(drive));
+
+                // one save folder with no whole version: no backup, and the words name it
+                string hurt = Path.Combine(root, @"hurt\saves");
+                Fake(Path.Combine(hurt, FolderName("SARC0020") + @"\v3"), "SARC0020", "Twenty", 2, false, old);
+                File.Delete(Path.Combine(hurt, FolderName("SARC0020") + @"\v3\1"));
+                Fake(Path.Combine(hurt, FolderName("SARC0021") + @"\v1"), "SARC0021", "Fine", 1, false, old);
+                string hurtSaid = null;
+                try { BackupZip(hurt, Path.Combine(root, "hurt.zip")); } catch (Exception e) { hurtSaid = Words(e); }
+                check("a damaged save named when a backup is refused", hurtSaid != null && hurtSaid.Contains(FolderName("SARC0020")) && hurtSaid.Contains("file 1 of it is missing") &&
+                      !File.Exists(Path.Combine(root, "hurt.zip")), hurtSaid);
+
+                // a file in use in a folder being moved: Windows refuses the rename (IOException 0x80070005); the words say
+                // so, and the import tries again until it is let go
+                string busySrc = Path.Combine(root, "busy-src"), busyMine = Path.Combine(root, "busy-mine"), busyTarget = Path.Combine(busyMine, FolderName("SARC0030"));
+                Fake(Path.Combine(busySrc, FolderName("SARC0030") + @"\v2"), "SARC0030", "Thirty", 1, false, newer);
+                Fake(Path.Combine(busyTarget, "v1"), "SARC0030", "Mine", 1, false, old);
+                string held = Path.Combine(busyTarget, @"v1\0");
+                Exception refusedMove = null;
+                using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    try { Directory.Move(busyTarget, Path.Combine(root, "busy-moved")); Directory.Move(Path.Combine(root, "busy-moved"), busyTarget); }
+                    catch (Exception e) { refusedMove = e; }
+                }
+                check("a folder in use: said so", refusedMove != null && !Words(refusedMove).StartsWith("Something unexpected", StringComparison.Ordinal),
+                      refusedMove == null ? "the rename went through" : Words(refusedMove));
+                FileStream holder = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read);
+                int busyReplaced = -1;
+                string busyWhy = null;
+                using (new Timer(delegate { holder.Dispose(); }, null, 250, Timeout.Infinite))
+                {
+                    try { busyReplaced = Import(Find(busySrc).Found, busyMine, Path.Combine(root, "busy-stage"), Path.Combine(root, "busy-backup")); }
+                    catch (Exception e) { busyWhy = e.GetType().Name + ": " + e.Message; }
+                }
+                holder.Dispose();
+                check("a folder in use: moved once it is let go", busyReplaced == 1 && File.Exists(Path.Combine(root, @"busy-backup\" + FolderName("SARC0030") + @"\v1\0")) &&
+                      File.Exists(Path.Combine(busyTarget, @"v2\manifest")), busyWhy ?? busyReplaced.ToString(CultureInfo.InvariantCulture));
+
+                // a save backed up to a .zip and found there again, unchanged: the .zip's time is up to 2 seconds older
+                // than the player's own, which is not "newer" for that
+                string zt = Path.Combine(root, @"zt\saves");
+                Fake(Path.Combine(zt, FolderName("SARC0040") + @"\v1"), "SARC0040", "Forty", 1, false, new DateTime(2026, 11, 27, 12, 0, 1, 700, DateTimeKind.Utc));
+                BackupZip(zt, Path.Combine(root, "zt.zip"));
+                Unzip(Path.Combine(root, "zt.zip"), Path.Combine(root, "zt-un"));
+                SaveScan zs = Find(Path.Combine(root, "zt-un"));
+                Compare(zs, zt);
+                check("an unchanged save from a .zip isn't newer", zs.Found.Count == 1 && zs.Found[0].Replaces && zs.Found[0].YoursWhen <= zs.Found[0].When,
+                      zs.Found.Count == 1 ? zs.Found[0].When.ToString("o", CultureInfo.InvariantCulture) + " / " + zs.Found[0].YoursWhen.ToString("o", CultureInfo.InvariantCulture) : null);
+
+                // read-only source files (a disc, a read-only share): an import that fails after copying them leaves
+                // nothing in the way of the next, and the save brought in is not read-only
+                string roSrc = Path.Combine(root, "ro-src"), roMine = Path.Combine(root, "ro-mine"), roStage = Path.Combine(root, "ro-stage");
+                Fake(Path.Combine(roSrc, FolderName("SARC0050") + @"\v1"), "SARC0050", "Fifty", 2, false, newer);
+                Fake(Path.Combine(roMine, FolderName("SARC0050") + @"\v1"), "SARC0050", "Mine", 2, false, old);
+                foreach (string f in Directory.GetFiles(roSrc, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.ReadOnly);
+                SaveScan roScan = Find(roSrc);
+                bool roFirstFailed = false;
+                try { Import(roScan.Found, roMine, roStage, Path.Combine(blocked, "y")); } catch (SaveImportFailed) { roFirstFailed = true; }
+                int roReplaced = -1;
+                string roWhy = null;
+                try { roReplaced = Import(roScan.Found, roMine, roStage, Path.Combine(root, "ro-backup")); }
+                catch (Exception e) { roWhy = e.GetType().Name + ": " + e.Message; }
+                string roIn = Path.Combine(roMine, FolderName("SARC0050") + @"\v1\0");
+                check("read-only saves: a failed import doesn't block the next", roFirstFailed && roReplaced == 1 && !Directory.Exists(roStage) && File.Exists(roIn) &&
+                      (File.GetAttributes(roIn) & FileAttributes.ReadOnly) == 0, roWhy ?? roFirstFailed + " " + roReplaced);
+
+                // a .zip whose entry unpacks to far more than the size it gives: stopped at the limit by what comes out
+                string bomb = Path.Combine(root, "bomb.zip"), bombUn = Path.Combine(root, "bomb-un");
+                using (FileStream z = new FileStream(bomb, FileMode.Create))
+                using (ZipArchive a = new ZipArchive(z, ZipArchiveMode.Create))
+                using (Stream s = a.CreateEntry("x/0").Open()) s.Write(new byte[50000], 0, 50000);
+                byte[] zb = File.ReadAllBytes(bomb);
+                for (int i = 0; i + 30 <= zb.Length; i++)       // (the sizes it gives made 10 bytes: local header, central directory)
+                {
+                    uint sig = BitConverter.ToUInt32(zb, i);
+                    if (sig == 0x04034b50) BitConverter.GetBytes(10u).CopyTo(zb, i + 22);
+                    else if (sig == 0x02014b50) BitConverter.GetBytes(10u).CopyTo(zb, i + 24);
+                }
+                File.WriteAllBytes(bomb, zb);
+                bool bombStopped = false;
+                try { Unzip(bomb, bombUn, 20000, null); } catch (InvalidDataException) { bombStopped = true; }
+                long bombOut = 0;
+                foreach (string f in Directory.GetFiles(bombUn, "*", SearchOption.AllDirectories)) bombOut += new FileInfo(f).Length;
+                check("a .zip that unpacks to more than it says", bombStopped && bombOut <= 20000, bombStopped + " " + bombOut);
+
+                // a look stopped when asked, before the next folder
+                int asked = 0;
+                SaveScan cut = Find(src, Places.Saves, delegate { return ++asked > 2; });
+                check("a look stopped when asked", cut.Stopped && cut.Looked == 2 && !cut.Cut, cut.Stopped + " " + cut.Looked);
+
+                // a .zip's unpacking stopped when asked (the window closing during the look), after the first file
+                int unzipAsked = 0;
+                string unStopped = Path.Combine(root, "unzip-stopped");
+                bool unzipDone = Unzip(zip, unStopped, delegate { return ++unzipAsked > 1; });
+                int unzipFiles = Directory.GetFiles(unStopped, "*", SearchOption.AllDirectories).Length;
+                check("a .zip's unpacking stopped when asked", !unzipDone && unzipFiles == 1, unzipDone + " " + unzipFiles);
+
+                // a backup stopped when asked, after its first file: the old ZIP stays and no fresh file is left; the
+                // saves themselves are only read
+                string stopDir = Path.Combine(root, "backup-stopped"), stopZip = Path.Combine(stopDir, "saves.zip");
+                Directory.CreateDirectory(stopDir);
+                File.WriteAllText(stopZip, "old");
+                List<SaveFound> toPack = ListInstalled(mine);
+                int backupAsked = 0;
+                bool backupStopped = false;
+                try { BackupZip(mine, stopZip, toPack, delegate { return ++backupAsked > 2; }); } catch (OperationCanceledException) { backupStopped = true; }
+                int stopLeft = Directory.GetFiles(stopDir).Length;
+                check("a backup stopped when asked", backupStopped && backupAsked == 3 && File.ReadAllText(stopZip) == "old" && stopLeft == 1 &&
+                      ListInstalled(mine).Count == toPack.Count, backupStopped + " " + backupAsked + " " + stopLeft);
+                check("a list of saves stopped when asked", ListInstalled(mine, false, delegate { return true; }).Count == 0 &&
+                      ListBackups(bdir, delegate { return true; }).Count == 0 && ListBackups(bdir).Count == 2, null);
+
                 check("words", Words(new SaveImportFailed("x", true, new IOException("in use", unchecked((int)0x80070020)))).StartsWith("A file is in use", StringComparison.Ordinal) &&
                       Hide(Places.LocalAppData + @"\larpslop") == @"%LOCALAPPDATA%\larpslop", Hide(Places.LocalAppData + @"\larpslop"));
             }
             catch (Exception e) { check("saves", false, e.ToString()); }
-            finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+            finally { try { Wipe(root); } catch (Exception) { } }
             total = count;
             return passed;
         }

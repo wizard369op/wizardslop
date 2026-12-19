@@ -16,6 +16,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -70,6 +71,7 @@ namespace LarpSlop
             "switch_mode|pc|both|Switch on-foot/vehicle keys|CapsLock",
             "reload|pc|both|Reload, melee|R",
             "zoom|pc|both|Zoom (while aiming)|MMB",
+            "focus|pc|both|Focus mode (L3 + R3)|none",
             "look_behind|pc|both|Look behind (hold)|C",
             "loadout|pc|both|Loadout (hold), holster|Tab",
             "detonate|pc|both|Detonate|G",
@@ -109,6 +111,7 @@ namespace LarpSlop
             "pad_rs_down|pad|both|Right stick down|K",
             "pad_rs_left|pad|both|Right stick left|J",
             "pad_rs_right|pad|both|Right stick right|L",
+            "pad_focus|pad|both|Focus mode (L3 + R3)|none",
             "pad_l3|pad|both|Left stick click|F",
             "pad_r3|pad|both|Right stick click|H",
         };
@@ -219,36 +222,38 @@ namespace LarpSlop
             "WheelDown|0F|Wheel down",
         };
 
-        // The page's capture (app.js CODE): KeyboardEvent.code -> key name, as the contract lists it. Escape cancels a
-        // capture; any other code (F9, F10, the Windows keys, the menu key, ...) is not taken. The build's self-check
-        // compares the page's own table with this one.
+        // The page's capture (app.js VK and SIDE): a key by its Windows virtual key, KeyboardEvent.keyCode in WebView2,
+        // which follows the keyboard layout as larp's GetAsyncKeyState does (Z on a German keyboard is Z, A on a French
+        // one A); rows "41|A", the virtual key in two hex digits. The left and right Shift, Ctrl and Alt share one key code
+        // each, so those go by KeyboardEvent.code: rows "ShiftLeft|Shift". Esc cancels a capture and F7 switches the game's
+        // first-person view, so neither is taken; a key with no name here goes as 0xNN (the page's own refusals: F9, F10,
+        // the Windows keys, the menu key, media keys). The build's self-check compares the page's own table with this one.
+        // (SideCodes and MouseButtons come first: BuildBrowserCodes reads them as the class starts.)
+        public static readonly string[] SideCodes = {
+            "ShiftLeft|Shift", "ShiftRight|RShift", "ControlLeft|Ctrl", "ControlRight|RCtrl", "AltLeft|Alt", "AltRight|RAlt",
+        };
+        // MouseEvent.button 0 to 4 -> key name (the wheel: deltaY < 0 WheelUp, > 0 WheelDown). With the buttons swapped in
+        // Windows the page exchanges 0 and 2: MouseEvent.button is the logical button, larp reads the physical one.
+        public static readonly string[] MouseButtons = { "LMB", "MMB", "RMB", "Mouse4", "Mouse5" };
         public static readonly string[] BrowserCodes = BuildBrowserCodes();
 
         static string[] BuildBrowserCodes()
         {
             List<string> c = new List<string>();
-            for (char k = 'A'; k <= 'Z'; k++) c.Add("Key" + k + "|" + k);
-            for (int d = 0; d <= 9; d++) c.Add("Digit" + d + "|" + d);
-            for (int f = 1; f <= 12; f++) if (f != 9 && f != 10) c.Add("F" + f + "|F" + f);
-            c.AddRange(new string[] {
-                "Enter|Enter", "NumpadEnter|Enter", "Tab|Tab", "Backspace|Backspace", "Space|Space",
-                "ArrowUp|Up", "ArrowDown|Down", "ArrowLeft|Left", "ArrowRight|Right",
-                "ShiftLeft|Shift", "ShiftRight|RShift", "ControlLeft|Ctrl", "ControlRight|RCtrl", "AltLeft|Alt", "AltRight|RAlt",
-                "CapsLock|CapsLock", "Insert|Insert", "Delete|Delete", "Home|Home", "End|End", "PageUp|PageUp", "PageDown|PageDown",
-            });
-            for (int d = 0; d <= 9; d++) c.Add("Numpad" + d + "|Num" + d);
-            c.AddRange(new string[] {
-                "NumpadMultiply|NumMultiply", "NumpadAdd|NumAdd", "NumpadSubtract|NumSubtract", "NumpadDecimal|NumDecimal", "NumpadDivide|NumDivide",
-                "Semicolon|Semicolon", "Equal|Equals", "Comma|Comma", "Minus|Minus", "Period|Period", "Slash|Slash", "Backquote|Backquote",
-                "BracketLeft|LBracket", "Backslash|Backslash", "BracketRight|RBracket", "Quote|Quote", "IntlBackslash|IntlBackslash",
-            });
+            foreach (string row in Keys)
+            {
+                string[] p = row.Split('|');
+                if (p.Length != 3 || Array.IndexOf(MouseButtons, p[0]) >= 0 || p[0] == "WheelUp" || p[0] == "WheelDown" || p[0] == "Esc" || p[0] == "F7") continue;
+                bool side = false;
+                foreach (string s in SideCodes) if (s.EndsWith("|" + p[0], StringComparison.Ordinal)) side = true;
+                if (!side) c.Add(p[1] + "|" + p[0]);
+            }
+            c.AddRange(SideCodes);
             return c.ToArray();
         }
-        // MouseEvent.button 0 to 4 -> key name (the wheel: deltaY < 0 WheelUp, > 0 WheelDown)
-        public static readonly string[] MouseButtons = { "LMB", "MMB", "RMB", "Mouse4", "Mouse5" };
 
-        // The two as one line, the way the page's LarpSlop.keyCodes() writes its own: code=name sorted by the code,
-        // joined by commas, then a |, then the mouse buttons' names in order.
+        // The two as one line, the way the page's LarpSlop.keyCodes() writes its own: code=name sorted by the code (the
+        // virtual keys' hex and the side codes, ordinal), joined by commas, then a |, then the mouse buttons' names in order.
         public static string PageCodes()
         {
             List<string> rows = new List<string>(BrowserCodes);
@@ -301,13 +306,87 @@ namespace LarpSlop
 
         public static Act Find(string id) { Act a; return id != null && byId.TryGetValue(id, out a) ? a : null; }
 
-        // name -> shown as, for the page
+        // name -> shown as, for the page: the table's, except the punctuation keys (virtual keys 0xBA to 0xF5), which carry
+        // what they type on the keyboard layout in use (Ö for Backquote on a German keyboard, ! for 0xDF on a French one).
+        // On a US layout every key shows as the table has it.
         public static Dictionary<string, object> Shown()
+        {
+            IntPtr hkl = IntPtr.Zero;
+            try { hkl = GetKeyboardLayout(0); } catch (Exception) { }
+            return Shown(delegate (int vk)
+            {
+                if (hkl == IntPtr.Zero) return null;
+                try
+                {
+                    uint typed = MapVirtualKeyExW((uint)vk, MapVkToChar, hkl);
+                    char c = (char)(typed & 0xFFFF), up = char.ToUpperInvariant(c);
+                    // (a capital where Shift on the same key types it: Ö on a German keyboard, ù stays on a French one)
+                    short shifted = up != c ? VkKeyScanExW(up, hkl) : (short)-1;
+                    return CapText(c, shifted != -1 && (shifted & 0xFF) == vk && ((shifted >> 8) & 0xFF) == 1);
+                }
+                catch (Exception) { return null; }
+            });
+        }
+
+        // The same, `cap` giving what a virtual key types on the layout (null: nothing, or not known).
+        public static Dictionary<string, object> Shown(Func<int, string> cap)
         {
             Dictionary<string, object> d = new Dictionary<string, object>();
             foreach (Key k in byName.Values) d[k.Name] = k.Shown;
+            for (int vk = 0xBA; vk <= 0xF5; vk++)
+            {
+                if (vk == 0xE5 || vk == 0xE7) continue;     // (the input method's and the typed character's own codes)
+                string t = cap(vk);
+                if (t == null) continue;
+                Key k;
+                if (!byVk.TryGetValue(vk, out k)) d[HexName(vk)] = t;
+                // (a US layout's < > key types \: it keeps the table's caps)
+                else if (!(vk == 0xE2 && t == "\\")) d[k.Name] = t;
+            }
             return d;
         }
+
+        // A key's cap from the character it types without Shift (a dead key: its accent), in capitals where Shift types
+        // the capital on that key; null for none, a control character, a space or a combining accent.
+        public static string CapText(char c, bool capital)
+        {
+            if (c <= ' ' || char.IsControl(c) || char.IsWhiteSpace(c) || char.IsSurrogate(c)) return null;
+            UnicodeCategory u = CharUnicodeInfo.GetUnicodeCategory(c);
+            if (u == UnicodeCategory.NonSpacingMark || u == UnicodeCategory.SpacingCombiningMark || u == UnicodeCategory.EnclosingMark) return null;
+            return (capital ? char.ToUpperInvariant(c) : c).ToString();
+        }
+
+        const uint MapVkToChar = 2;      // MAPVK_VK_TO_CHAR: the character in the low word, the top bit for a dead key
+        [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+        [DllImport("user32.dll")] static extern uint MapVirtualKeyExW(uint code, uint mapType, IntPtr hkl);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScanExW(char c, IntPtr hkl);
+
+        // Windows' "switch primary and secondary buttons": the page's mouse buttons are the logical ones, larp's the
+        // physical ones (GetAsyncKeyState), so the page exchanges left and right when this is on.
+        public static bool MouseSwapped()
+        {
+            try { return System.Windows.Forms.SystemInformation.MouseButtonsSwapped; } catch (Exception) { return false; }
+        }
+
+        // A virtual key's name in the file: the table's, else 0xNN; null for none (0, 0xFF, F9, F10).
+        public static string NameOfVk(int vk)
+        {
+            if (vk < 0x01 || vk > 0xFE || vk == F9 || vk == F10) return null;
+            Key k;
+            return byVk.TryGetValue(vk, out k) ? k.Name : HexName(vk);
+        }
+
+        // A key name's virtual key (any case, an earlier name, or 0xNN); -1 for none.
+        public static int VkOf(string name)
+        {
+            string n = name != null ? NameOf(name.Trim()) : null;
+            Key k;
+            if (n == null) return -1;
+            if (byName.TryGetValue(n, out k)) return k.Vk;
+            return int.Parse(n.Substring(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+        }
+
+        static string HexName(int vk) { return "0x" + vk.ToString("X2", CultureInfo.InvariantCulture); }
 
         // ---------------------------------------------------------------- the file
 
@@ -336,16 +415,21 @@ namespace LarpSlop
             public readonly string[] Texts;
             public readonly double[] Nums;
             public Pic(string key, string[] texts, double[] nums) { Key = key; Texts = texts; Nums = nums; }
-            public string Of(string raw)
-            {
-                string t = (raw ?? "").Trim().ToLowerInvariant();
-                int i = Array.IndexOf(Texts, t);
-                if (i >= 0) return Texts[i];
-                double n;
-                if (!double.TryParse(t, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out n)) return null;
-                for (i = 0; i < Nums.Length; i++) if (Math.Abs(Nums[i] - n) < 1e-4) return Texts[i];
-                return null;
-            }
+            public string Of(string raw) { return Choice(raw, Texts, Nums); }
+        }
+
+        // A choice as larp takes it from the file (crates\larp-hle\src\settings.rs, parse): its text in any case, or its
+        // number (`nums`, in the order of `texts`); null for anything else. The other names larp knows for some choices
+        // (button prompts: ps, kb ...) come from the environment only, never from the file.
+        static string Choice(string raw, string[] texts, double[] nums)
+        {
+            string t = (raw ?? "").Trim().ToLowerInvariant();
+            int i = Array.IndexOf(texts, t);
+            if (i >= 0) return texts[i];
+            double n;
+            if (!double.TryParse(t, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent, CultureInfo.InvariantCulture, out n)) return null;
+            for (i = 0; i < nums.Length; i++) if (Math.Abs(nums[i] - n) < 1e-4) return texts[i];
+            return null;
         }
         static Pic P(string key, string[] texts, double[] nums) { return new Pic(key, texts, nums); }
         static string[] Steps(int least, int most, double by, out double[] nums)
@@ -367,7 +451,7 @@ namespace LarpSlop
                 P("upscaler_mode", new[] { "quality", "balanced", "performance", "ultra performance" }, new[] { 2.0 / 3, 0.58, 0.5, 1.0 / 3 }),
                 P("upscaler_sharpening", sharp, sharpNums),
                 P("frame_generation", new[] { "off", "2x", "3x", "4x" }, new[] { 0.0, 1, 2, 3 }),
-                P("frame_generator", new[] { "dlss", "fsr", "xess" }, new[] { 1.0, 2, 3 }),
+                P("frame_generator", new[] { "dlss", "fsr", "xess", "fsr hybrid" }, new[] { 1.0, 2, 3, 4 }),
                 P("texture_detail", new[] { "full", "1 level down", "2 levels down" }, new[] { 0.0, 1, 2 }),
                 P("motion_blur", new[] { "off", "on" }, new[] { 0.0, 1 }),
                 P("gamma", gamma, gammaNums),
@@ -385,6 +469,14 @@ namespace LarpSlop
         // auto, once the mouse has been still for 1.5 s; off, never; on, the game's own.
         public static readonly string[] VehicleCameraChoices = { "auto", "off", "on" };
         public const double SensitivityLeast = 0.25, SensitivityMost = 3, SensitivityStep = 0.05;
+        // Each choice's number, which larp also takes from the file (crates\larp-game\src\settings.rs: SWITCH, the
+        // layouts, the eases in milliseconds, the prompts, the vehicle camera).
+        static readonly string[] Switch = { "off", "on" }, Layouts = { "pc", "pad" };
+        static readonly double[] SwitchNums = { 0, 1 }, LayoutNums = { 0, 1 }, EaseNums = { 0, 100, 150, 200, 250, 300 },
+                                 ThrottleEaseNums = { 0, 200, 300, 400, 600, 800 }, PromptNums = { 0, 1, 2, 3 }, VehicleCameraNums = { 0, 1, 2 };
+        // Where larp keeps its compiled pipelines when not in the cache folder (apps\larp\src\run.rs, pipelines_dir): a
+        // line of the file in any section, read as it is (CacheMove.PipelinesAt).
+        public const string PipelineCacheDir = "pipeline_cache_dir";
 
         // What the file says, each value as larp takes it: its default where the file has no line for it, says
         // `default`, or has a value larp does not take (larp warns of that one in its log and uses the default too).
@@ -437,16 +529,16 @@ namespace LarpSlop
                 if (Entry(l, out key, out value)) v.Raw[key] = value;
             }
             string raw;
-            if (v.Raw.TryGetValue(Layout, out raw)) v.Layout = Take(v, Layout, raw, OneOf(raw, "pc", "pad"), "pc");
-            if (v.Raw.TryGetValue(MouseLook, out raw)) v.MouseLook = Take(v, MouseLook, raw, OneOf(raw, "on", "off"), "on") == "on";
-            if (v.Raw.TryGetValue(RawMouse, out raw)) v.RawMouse = Take(v, RawMouse, raw, OneOf(raw, "on", "off"), "on") == "on";
-            if (v.Raw.TryGetValue(Invert, out raw)) v.Invert = Take(v, Invert, raw, OneOf(raw, "on", "off"), "off") == "on";
-            if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, OneOf(raw, Eases), "200");
-            if (v.Raw.TryGetValue(ThrottleEase, out raw)) v.ThrottleEase = Take(v, ThrottleEase, raw, OneOf(raw, ThrottleEases), "off");
-            if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, PromptOf(raw), "auto");
-            if (v.Raw.TryGetValue(MovingShadows, out raw)) v.MovingShadows = Take(v, MovingShadows, raw, OneOf(raw, "on", "off"), "on") == "on";
-            if (v.Raw.TryGetValue(FirstPerson, out raw)) v.FirstPerson = Take(v, FirstPerson, raw, OneOf(raw, "on", "off"), "off") == "on";
-            if (v.Raw.TryGetValue(VehicleCamera, out raw)) v.VehicleCamera = Take(v, VehicleCamera, raw, OneOf(raw, VehicleCameraChoices), "auto");
+            if (v.Raw.TryGetValue(Layout, out raw)) v.Layout = Take(v, Layout, raw, Choice(raw, Layouts, LayoutNums), "pc");
+            if (v.Raw.TryGetValue(MouseLook, out raw)) v.MouseLook = Take(v, MouseLook, raw, Choice(raw, Switch, SwitchNums), "on") == "on";
+            if (v.Raw.TryGetValue(RawMouse, out raw)) v.RawMouse = Take(v, RawMouse, raw, Choice(raw, Switch, SwitchNums), "on") == "on";
+            if (v.Raw.TryGetValue(Invert, out raw)) v.Invert = Take(v, Invert, raw, Choice(raw, Switch, SwitchNums), "off") == "on";
+            if (v.Raw.TryGetValue(Ease, out raw)) v.Ease = Take(v, Ease, raw, Choice(raw, Eases, EaseNums), "200");
+            if (v.Raw.TryGetValue(ThrottleEase, out raw)) v.ThrottleEase = Take(v, ThrottleEase, raw, Choice(raw, ThrottleEases, ThrottleEaseNums), "off");
+            if (v.Raw.TryGetValue(Prompts, out raw)) v.Prompts = Take(v, Prompts, raw, Choice(raw, PromptChoices, PromptNums), "auto");
+            if (v.Raw.TryGetValue(MovingShadows, out raw)) v.MovingShadows = Take(v, MovingShadows, raw, Choice(raw, Switch, SwitchNums), "on") == "on";
+            if (v.Raw.TryGetValue(FirstPerson, out raw)) v.FirstPerson = Take(v, FirstPerson, raw, Choice(raw, Switch, SwitchNums), "off") == "on";
+            if (v.Raw.TryGetValue(VehicleCamera, out raw)) v.VehicleCamera = Take(v, VehicleCamera, raw, Choice(raw, VehicleCameraChoices, VehicleCameraNums), "auto");
             foreach (Pic p in Picture)
                 v.PictureValues[p.Key] = v.Raw.TryGetValue(p.Key, out raw) ? Take(v, p.Key, raw, p.Of(raw), "default") : "default";
             if (v.Raw.TryGetValue(Sensitivity, out raw))
@@ -467,18 +559,6 @@ namespace LarpSlop
 
         static bool IsDefault(string raw) { return raw.Trim().Equals("default", StringComparison.OrdinalIgnoreCase); }
 
-        // A button prompts value as larp takes it: one of PromptChoices, or the other names larp reads for them (upstream
-        // larp's: ps and dualsense, keycaps, keyboard and kb); null for anything else.
-        static string PromptOf(string raw)
-        {
-            switch (raw.Trim().ToLowerInvariant())
-            {
-                case "ps": case "dualsense": return "playstation";
-                case "keycaps": case "keyboard": case "kb": return "keys";
-            }
-            return OneOf(raw, PromptChoices);
-        }
-
         // raw's value when it is one of `choices` (in any case), else null
         static string OneOf(string raw, params string[] choices)
         {
@@ -493,12 +573,14 @@ namespace LarpSlop
             return otherwise;
         }
 
-        // A sensitivity larp takes: a number from 0.25 to 3 (written with a point); NaN for anything else (and `default`).
+        // A sensitivity larp takes from the file: one of its choices, 0.25 to 3 in steps of 0.05, by its text or its
+        // number (written with a point), as that step; NaN for anything else (1.33, and `default`).
         public static double SensitivityOf(string raw)
         {
             double s;
-            if (!double.TryParse(raw.Trim(), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out s)) return double.NaN;
-            return s >= SensitivityLeast - 1e-9 && s <= SensitivityMost + 1e-9 ? s : double.NaN;
+            if (!double.TryParse(raw.Trim(), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent, CultureInfo.InvariantCulture, out s)) return double.NaN;
+            double stepped = Math.Round(Math.Round(s / SensitivityStep) * SensitivityStep, 2);
+            return Math.Abs(stepped - s) < 1e-4 && stepped >= SensitivityLeast - 1e-9 && stepped <= SensitivityMost + 1e-9 ? stepped : double.NaN;
         }
 
         // A sensitivity as the file has it: on the slider's step of 0.05, two decimals at most (1, 1.35, 0.5).
@@ -574,13 +656,17 @@ namespace LarpSlop
                 case Prompts: return OneOf(value, PromptChoices);
                 case VehicleCamera: return OneOf(value, VehicleCameraChoices);
                 case Sensitivity:
-                    double s = SensitivityOf(value);
-                    return double.IsNaN(s) ? null : SensitivityText(s);
+                    // (the page's slider: any number from 0.25 to 3, written on its step)
+                    double s;
+                    if (!double.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out s)) return null;
+                    return s >= SensitivityLeast - 1e-9 && s <= SensitivityMost + 1e-9 ? SensitivityText(s) : null;
             }
             if (!IsKeyLine(name)) return null;
-            // (one to KeysMost keys, as the file writes them, or none: Settings, Controls' list of an action's keys)
+            // (one to KeysMost keys, as the file writes them, or none: Settings, Controls' list of an action's keys; never
+            // F7, larp's first-person switch, which flips the view whatever else it is bound to: gameinput.rs. larp still
+            // reads F7 from the file.)
             string[] keys = ParseKeys(value);
-            return keys != null && keys.Length <= KeysMost ? KeysText(keys) : null;
+            return keys != null && keys.Length <= KeysMost && Array.IndexOf(keys, "F7") < 0 ? KeysText(keys) : null;
         }
 
         // The most keys Settings, Controls gives one action (larp takes any number; three fit its box).
@@ -593,7 +679,7 @@ namespace LarpSlop
         public static string MovingShadowsOnce(Values v)
         {
             string raw;
-            return v.Raw.TryGetValue(MovingShadows, out raw) && OneOf(raw, "on", "off") != null ? null : "off";
+            return v.Raw.TryGetValue(MovingShadows, out raw) && Choice(raw, Switch, SwitchNums) != null ? null : "off";
         }
 
         public static string SectionOf(string name)
@@ -685,7 +771,14 @@ namespace LarpSlop
         // only these lines). Null when done, else why not.
         public static string Write(string path, List<KeyValuePair<string, string>> changes, string backup = null)
         {
+            return Write(path, changes, backup, File.Replace);
+        }
+
+        // (`replace`: File.Replace; the self-test's own stands in for ReplaceFile's failures)
+        static string Write(string path, List<KeyValuePair<string, string>> changes, string backup, Action<string, string, string> replace)
+        {
             string tmp = path + ".new";
+            bool written = false;
             try
             {
                 bool crlf = false;
@@ -693,12 +786,20 @@ namespace LarpSlop
                 foreach (KeyValuePair<string, string> c in changes) Set(lines, c.Key, c.Value, SectionOf(c.Key));
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 File.WriteAllText(tmp, Text(lines, crlf), new UTF8Encoding(false));
-                if (File.Exists(path)) File.Replace(tmp, path, backup);
+                written = true;
+                if (File.Exists(path)) replace(tmp, path, backup);
                 else File.Move(tmp, path);
                 return null;
             }
             catch (Exception e)
             {
+                // ReplaceFile can fail half way with settings.ini gone: error 1176 without a backup name (the old file
+                // deleted, the new one still settings.ini.new), 1177 with one (the old file under the backup name). The new
+                // file is then moved into its place, or kept as settings.ini.new if even that fails. Otherwise it goes.
+                if (written && !File.Exists(path) && File.Exists(tmp))
+                {
+                    try { File.Move(tmp, path); return null; } catch (Exception) { return e.Message; }
+                }
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
                 return e.Message;
             }
@@ -724,14 +825,15 @@ namespace LarpSlop
                 string[] p = row.Split('|');
                 bool ok = p.Length == 5 && id.IsMatch(p[0]) && !ids.Contains(p[0]) && (p[1] == "pc" || p[1] == "pad") &&
                           Array.IndexOf(new string[] { "foot", "vehicle", "both", "aiming", "driving", "flying", "map" }, p[2]) >= 0 && (p[1] == "pc" || p[2] == "both") &&
-                          p[3].Length > 0 && p[3] == p[3].Trim() && p[4] == p[4].Trim() && ParseKeys(p[4]) != null && ParseKeys(p[4]).Length > 0 &&
+                          p[3].Length > 0 && p[3] == p[3].Trim() && p[4] == p[4].Trim() && ParseKeys(p[4]) != null &&
+                          (p[4] == "none") == (p[0] == "focus" || p[0] == "pad_focus") &&
                           KeysText(ParseKeys(p[4])) == p[4];
                 if (!ok) bad.Add(row);
                 if (p.Length > 0) ids.Add(p[0]);
             }
             check("actions: every row well formed", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
-            check("actions: 60 PC and 24 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 60 &&
-                  All.FindAll(delegate (Act a) { return a.Layout == "pad"; }).Count == 24 && All.Count == Actions.Length, All.Count.ToString(CultureInfo.InvariantCulture));
+            check("actions: 61 PC and 25 pad ones", All.FindAll(delegate (Act a) { return a.Layout == "pc"; }).Count == 61 &&
+                  All.FindAll(delegate (Act a) { return a.Layout == "pad"; }).Count == 25 && All.Count == Actions.Length, All.Count.ToString(CultureInfo.InvariantCulture));
             List<string> longer = All.FindAll(delegate (Act a) { return a.Label.Length > 30; }).ConvertAll(delegate (Act a) { return a.Label; });
             check("actions: no label over 30 characters (the F10 menu's column)", longer.Count == 0, string.Join(", ", longer.ToArray()));
             bad.Clear();
@@ -761,25 +863,82 @@ namespace LarpSlop
                         foreach (string k in a.Default) if (Array.IndexOf(b.Default, k) >= 0) bad.Add(a.Id + "/" + b.Id + ": " + k);
             check("actions: no default key bound twice in one mode", bad.Count == 0, string.Join(", ", bad.ToArray()));
 
-            // the page's capture: every browser code the contract lists, to a known name; every key name but Esc (which
-            // cancels a capture) reachable from a key, a mouse button or the wheel
+            // the page's capture: every virtual key the contract lists to the name of that key, every side code to a known
+            // name; every key name but Esc (which cancels a capture) and F7 (the first-person switch) reachable from a key,
+            // a mouse button or the wheel
             bad.Clear();
             List<string> codes = new List<string>(), reached = new List<string>();
             foreach (string row in BrowserCodes)
             {
                 string[] p = row.Split('|');
-                if (p.Length != 2 || codes.Contains(p[0]) || !byName.ContainsKey(p[1]) || byName[p[1]].Name != p[1]) bad.Add(row);
+                bool vkRow = p.Length == 2 && Regex.IsMatch(p[0], "^[0-9A-F]{2}$");
+                if (p.Length != 2 || codes.Contains(p[0]) || !byName.ContainsKey(p[1]) || byName[p[1]].Name != p[1] ||
+                    (vkRow ? byName[p[1]].Vk != int.Parse(p[0], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture) : Array.IndexOf(SideCodes, row) < 0)) bad.Add(row);
                 if (p.Length == 2) { codes.Add(p[0]); reached.Add(p[1]); }
             }
-            check("browser codes: each to a known name", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
-            check("browser codes: the contract's 95", BrowserCodes.Length == 95 && codes.Contains("NumpadEnter") && codes.Contains("Equal") && codes.Contains("BracketLeft") &&
-                  !codes.Contains("Escape") && !codes.Contains("F9") && !codes.Contains("F10") && !codes.Contains("MetaLeft") && !codes.Contains("ContextMenu"),
+            check("browser codes: each to its key's name", bad.Count == 0, string.Join(" ; ", bad.ToArray()));
+            check("browser codes: 87 virtual keys and the 6 side codes", BrowserCodes.Length == 93 && codes.Contains("5A") && codes.Contains("59") && codes.Contains("0D") &&
+                  codes.Contains("E2") && codes.Contains("ShiftRight") && codes.Contains("AltRight") && !codes.Contains("1B") && !codes.Contains("76") && !codes.Contains("78") &&
+                  !codes.Contains("79") && !codes.Contains("10") && !codes.Contains("11") && !codes.Contains("12") && !codes.Contains("A0") && !codes.Contains("A5") &&
+                  !codes.Contains("01") && !codes.Contains("0E") && !codes.Contains("5B") && !codes.Contains("5D"),
                   BrowserCodes.Length.ToString(CultureInfo.InvariantCulture));
             reached.AddRange(MouseButtons);
             reached.Add("WheelUp"); reached.Add("WheelDown");
             List<string> unreached = new List<string>();
             foreach (Key k in byName.Values) if (!reached.Contains(k.Name)) unreached.Add(k.Name);
-            check("browser codes: every key but Esc can be pressed on the page", unreached.Count == 1 && unreached[0] == "Esc", string.Join(", ", unreached.ToArray()));
+            unreached.Sort(string.CompareOrdinal);
+            check("browser codes: every key but Esc and F7 can be pressed on the page", string.Join(",", unreached.ToArray()) == "Esc,F7", string.Join(", ", unreached.ToArray()));
+            check("page codes: one line, sorted", PageCodes().StartsWith("08=Backspace,09=Tab,0D=Enter,", StringComparison.Ordinal) &&
+                  PageCodes().Contains(",59=Y,5A=Z,") && PageCodes().EndsWith(",ShiftRight=RShift|LMB,MMB,RMB,Mouse4,Mouse5", StringComparison.Ordinal), PageCodes());
+
+            // virtual keys and names, both ways (the page writes 0xNN for a key with no name)
+            bad.Clear();
+            foreach (Key k in byName.Values) if (NameOfVk(k.Vk) != k.Name || VkOf(k.Name) != k.Vk || VkOf(k.Name.ToLowerInvariant()) != k.Vk) bad.Add(k.Name);
+            check("virtual keys: every name both ways", bad.Count == 0, string.Join(", ", bad.ToArray()));
+            check("virtual keys: no name, 0xNN both ways", NameOfVk(0xDF) == "0xDF" && VkOf("0xdf") == 0xDF && NameOfVk(0x0C) == "0x0C" && VkOf("0x0C") == 0x0C &&
+                  NameOfVk(0x91) == "0x91" && VkOf("0X91") == 0x91 && VkOf("0x5a") == 0x5A && NameOfVk(0x76) == "F7" && VkOf("Back") == 0x08 && VkOf("x2") == 0x06, null);
+            check("virtual keys: none for F9, F10 and out of range", NameOfVk(0x78) == null && NameOfVk(0x79) == null && NameOfVk(0) == null && NameOfVk(0xFF) == null &&
+                  NameOfVk(-1) == null && NameOfVk(0x100) == null && VkOf("F10") == -1 && VkOf("0x79") == -1 && VkOf("Foo") == -1 && VkOf(null) == -1, null);
+            // the key a German (QWERTZ) and a French (AZERTY) keyboard gives the page, as Windows' virtual key, by the
+            // contract's table (else 0xNN): the key labelled Z binds Z, the one labelled A binds A, Ö binds what larp reads for it
+            Func<int, string> byPage = delegate (int vk)
+            {
+                string hex = vk.ToString("X2", CultureInfo.InvariantCulture);
+                foreach (string row in BrowserCodes) if (row.StartsWith(hex + "|", StringComparison.Ordinal)) return row.Substring(3);
+                return NameOfVk(vk);
+            };
+            check("browser codes: QWERTZ Z, Y, Ö, #, <", byPage(0x5A) == "Z" && byPage(0x59) == "Y" && byPage(0xC0) == "Backquote" && byPage(0xBF) == "Slash" &&
+                  byPage(0xE2) == "IntlBackslash", byPage(0x5A) + " " + byPage(0xC0));
+            check("browser codes: AZERTY A, Q, W, M, !, Num 5 with Num Lock off", byPage(0x41) == "A" && byPage(0x51) == "Q" && byPage(0x57) == "W" && byPage(0x4D) == "M" &&
+                  byPage(0xDF) == "0xDF" && byPage(0x0C) == "0x0C" && ParseKeys(byPage(0xDF))[0] == "0xDF", byPage(0xDF));
+
+            // each key as the player's keyboard labels it: the punctuation keys by what they type on the layout in use
+            Func<Dictionary<int, string>, Func<int, string>> layout = delegate (Dictionary<int, string> caps)
+            {
+                return delegate (int vk) { string t; return caps.TryGetValue(vk, out t) ? t : null; };
+            };
+            Dictionary<string, object> plain = Shown(layout(new Dictionary<int, string>()));
+            Dictionary<string, object> us = Shown(layout(new Dictionary<int, string> {
+                { 0xBA, ";" }, { 0xBB, "=" }, { 0xBC, "," }, { 0xBD, "-" }, { 0xBE, "." }, { 0xBF, "/" }, { 0xC0, "`" }, { 0xDB, "[" }, { 0xDC, "\\" }, { 0xDD, "]" },
+                { 0xDE, "'" }, { 0xE2, "\\" } }));
+            bad.Clear();
+            foreach (Key k in byName.Values) if (!(plain[k.Name] as string == k.Shown) || !(us[k.Name] as string == k.Shown)) bad.Add(k.Name);
+            check("shown: the table's on a US layout", bad.Count == 0 && plain.Count == Keys.Length && us.Count == Keys.Length, string.Join(", ", bad.ToArray()));
+            Dictionary<string, object> de = Shown(layout(new Dictionary<int, string> {
+                { 0xBA, "Ü" }, { 0xBB, "+" }, { 0xBC, "," }, { 0xBD, "-" }, { 0xBE, "." }, { 0xBF, "#" }, { 0xC0, "Ö" }, { 0xDB, "ß" }, { 0xDC, "^" }, { 0xDD, "´" },
+                { 0xDE, "Ä" }, { 0xE2, "<" } }));
+            check("shown: a German keyboard's caps", de["Backquote"] as string == "Ö" && de["Semicolon"] as string == "Ü" && de["Quote"] as string == "Ä" &&
+                  de["Backslash"] as string == "^" && de["Slash"] as string == "#" && de["IntlBackslash"] as string == "<" && de["Equals"] as string == "+" &&
+                  de["Z"] as string == "Z" && de["Num0"] as string == "Num 0" && de.Count == Keys.Length, de["Backquote"] as string);
+            Dictionary<string, object> fr = Shown(layout(new Dictionary<int, string> {
+                { 0xBA, "$" }, { 0xBB, "=" }, { 0xBC, "," }, { 0xBE, ";" }, { 0xBF, ":" }, { 0xC0, "ù" }, { 0xDB, ")" }, { 0xDC, "*" }, { 0xDD, "^" }, { 0xDE, "²" },
+                { 0xDF, "!" }, { 0xE2, "<" } }));
+            check("shown: a French keyboard's caps, and the key with no name", fr["0xDF"] as string == "!" && fr["Backquote"] as string == "ù" && fr["Period"] as string == ";" &&
+                  fr["Slash"] as string == ":" && fr["Quote"] as string == "²" && fr["A"] as string == "A" && fr.Count == Keys.Length + 1, fr.ContainsKey("0xDF") ? fr["0xDF"] as string : "(none)");
+            check("shown: a cap from what the key types", CapText('ö', true) == "Ö" && CapText('ù', false) == "ù" && CapText('^', false) == "^" && CapText('ß', true) == "ß" &&
+                  CapText('\r', false) == null && CapText(' ', false) == null && CapText('́', false) == null && CapText('\0', false) == null, null);
+            Dictionary<string, object> here = Shown();
+            check("shown: this PC's layout gives a cap for every key", here.Count >= Keys.Length && here["W"] as string == "W" && here["Num1"] as string == "Num 1", here.Count.ToString(CultureInfo.InvariantCulture));
 
             // key lists
             object[][] parses = {
@@ -840,9 +999,22 @@ namespace LarpSlop
                   FromLines(new List<string>()).RawMouse && FromLines(new List<string>()).VehicleCamera == "auto" &&
                   FromLines(new List<string>()).Sensitivity == 1 && FromLines(new List<string>()).Ease == "200" && !FromLines(new List<string>()).Invert &&
                   FromLines(new List<string>()).Prompts == "auto" && FromLines(new List<string>()).ThrottleEase == "off", null);
-            check("controls: button prompts by larp's other names", FromLines(new List<string> { "button_prompts = ps" }).Prompts == "playstation" &&
-                  FromLines(new List<string> { "button_prompts = Keyboard" }).Prompts == "keys" && FromLines(new List<string> { "button_prompts = default" }).Prompts == "auto" &&
+            // (larp's other names for the prompts, ps, kb ..., are read from the environment only: in the file larp ignores them)
+            check("controls: button prompts by the file's own names or numbers", FromLines(new List<string> { "button_prompts = ps" }).Prompts == "auto" &&
+                  FromLines(new List<string> { "button_prompts = Keyboard" }).Prompts == "auto" && FromLines(new List<string> { "button_prompts = ps" }).NotTaken.Count == 1 &&
+                  FromLines(new List<string> { "button_prompts = 2" }).Prompts == "playstation" && FromLines(new List<string> { "button_prompts = default" }).Prompts == "auto" &&
                   FromLines(new List<string> { "button_prompts = xbox" }).Prompts == "xbox", null);
+            // a hand-edited file: each choice by its number as larp takes it; a sensitivity off the 0.05 steps is not taken
+            Values hand = FromLines(new List<string> { "mouse_look = 0", "keyboard_layout = 1", "steering_ease = 100.0", "vehicle_auto_center = 2", "throttle_ease = 0",
+                                                       "raw_mouse = 0", "first_person = 1", "mouse_invert = 1", "mouse_sensitivity = 1.33" });
+            check("controls: a choice's number, as larp takes it from the file", !hand.MouseLook && hand.Layout == "pad" && hand.Ease == "100" && hand.VehicleCamera == "on" &&
+                  hand.ThrottleEase == "off" && !hand.RawMouse && hand.FirstPerson && hand.Invert && hand.Sensitivity == 1 &&
+                  hand.NotTaken.Count == 1 && hand.NotTaken[0] == "mouse_sensitivity = 1.33",
+                  hand.Layout + " " + hand.MouseLook + " " + hand.Ease + " " + hand.VehicleCamera + " " + string.Join(", ", hand.NotTaken.ToArray()));
+            check("sensitivity read on larp's steps", SensitivityOf("1.30") == 1.3 && SensitivityOf("1.35") == 1.35 && double.IsNaN(SensitivityOf("1.33")) &&
+                  double.IsNaN(SensitivityOf("3.05")) && SensitivityOf("2.95") == 2.95, null);
+            check("moving shadows: a number is the player's own value", MovingShadowsOnce(FromLines(new List<string> { "rt_dynamic_shadows = 1" })) == null &&
+                  !FromLines(new List<string> { "rt_dynamic_shadows = 0" }).MovingShadows, null);
             check("sensitivity read", SensitivityOf("0.25") == 0.25 && SensitivityOf("3") == 3 && double.IsNaN(SensitivityOf("0.2")) && double.IsNaN(SensitivityOf("1,5")) &&
                   double.IsNaN(SensitivityOf("abc")) && double.IsNaN(SensitivityOf("default")) && SensitivityOf(" 1.5 ") == 1.5, null);
             check("sensitivity written", SensitivityText(1) == "1" && SensitivityText(1.35) == "1.35" && SensitivityText(0.5) == "0.5" && SensitivityText(0.25) == "0.25" &&
@@ -854,6 +1026,9 @@ namespace LarpSlop
             check("keys: read from a file", show(cv.KeysFor(jump)) == "[Space|G]" && show(cv.KeysFor(forward)) == "[W]" && show(cv.KeysFor(padA)) == "[]" &&
                   cv.NotTaken.Count == 1 && cv.NotTaken[0] == "key_forward = Bogus", show(cv.KeysFor(jump)) + " " + string.Join(", ", cv.NotTaken.ToArray()));
             check("keys: changed or not", cv.Changed(jump) && !cv.Changed(forward) && cv.Changed(padA) && !cv.Changed(crouch), null);
+            Values focusKeys = FromLines(new List<string> { "[keys]", "key_focus = U" });
+            check("focus is optional and independent", show(focusKeys.KeysFor(Find("focus"))) == "[U]" &&
+                  focusKeys.KeysFor(Find("pad_focus")).Length == 0 && Find("focus").Default.Length == 0, null);
             Values mapKeys = FromLines(new List<string> { "[keys]", "key_map_up = T", "key_map_down = none" });
             check("map keys are independent of movement", show(mapKeys.KeysFor(Find("map_up"))) == "[T]" &&
                   show(mapKeys.KeysFor(Find("map_down"))) == "[]" && show(mapKeys.KeysFor(forward)) == "[W]" &&
@@ -877,13 +1052,18 @@ namespace LarpSlop
                   Checked("key_jump", "x  ctrl x") == "X, Ctrl" && Checked("key_jump", "A, B, C, D") == null && Checked("key_jump", "Space, F9") == null &&
                   Checked("key_jump", "default") == "default" && Checked("key_nope", "W") == null && Checked("key_shoot", "LMB") == "LMB" &&
                   Checked("key_jump", "none") == "none" && Checked("key_jump", "NONE") == "none" && Checked("reflex", "default") == null, null);
+            // F7 flips the first-person view in the game: never set from the page, still read as larp reads it
+            check("set: keys, never F7", Checked("key_jump", "F7") == null && Checked("key_jump", "f7") == null && Checked("key_jump", "0x76") == null &&
+                  Checked("key_jump", "X, F7") == null && Checked("key_jump", "F8") == "F8" && Checked("key_jump", "0xdf") == "0xDF" &&
+                  show(FromLines(new List<string> { "key_jump = F7, X" }).KeysFor(jump)) == "[F7|X]", null);
 
             // the picture settings: a choice's text in any case, or its number; `default`; nothing else; in [picture]
             check("picture: set", Checked("upscaler", "FSR") == "fsr" && Checked("upscaler", "2") == "fsr" && Checked("upscaler", "default") == "default" &&
                   Checked("upscaler", "XeSS") == "xess" && Checked("upscaler", "3") == "xess" && Checked("upscaler", "4") == null &&Checked("upscaler_mode", "Ultra Performance") == "ultra performance" && Checked("upscaler_mode", "0.5") == "performance" &&
                   Checked("upscaler_sharpening", "0.30") == "0.3" && Checked("upscaler_sharpening", "0") == "off" && Checked("upscaler_sharpening", "1.5") == null &&
                   Checked("frame_generation", "3X") == "3x" && Checked("frame_generator", "dlss") == "dlss" && Checked("frame_generator", "0") == null &&
-                  Checked("frame_generator", "XeSS") == "xess" && Checked("frame_generator", "3") == "xess" && Checked("frame_generator", "4") == null &&
+                  Checked("frame_generator", "XeSS") == "xess" && Checked("frame_generator", "3") == "xess" && Checked("frame_generator", "4") == "fsr hybrid" &&
+                  Checked("frame_generator", "FSR Hybrid") == "fsr hybrid" && Checked("frame_generator", "5") == null &&
                   Checked("texture_detail", "1") == "1 level down" && Checked("texture_detail", "3") == null && Checked("motion_blur", "on") == "on" &&
                   Checked("gamma", "15") == "15" && Checked("gamma", "31") == null && Checked("gamma", "7.5") == null &&
                   SectionOf("upscaler") == PictureSection && SectionOf("gamma") == PictureSection, null);
@@ -947,6 +1127,46 @@ namespace LarpSlop
                 check("file: read back", rerr == null && back.Sensitivity == 1.35 && back.Layout == "pc", rerr);
                 back = Read(Path.Combine(root, "none.ini"), out rerr);
                 check("file: not there, the defaults", rerr == null && back.Sensitivity == 1 && back.MouseLook, rerr);
+
+                // ReplaceFile's half-done failures, as it leaves the files: the new settings.ini is never lost
+                List<KeyValuePair<string, string>> invert = new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>(Invert, "on") };
+                string old = "[controls]\nmouse_look = off\n", made = "[controls]\nmouse_look = off\nmouse_invert = on\n";
+                File.WriteAllText(path, old);
+                // 1176 with no backup name: the old file deleted, the new one still under the temp name
+                err = Write(path, invert, null, delegate (string from, string to, string bak)
+                {
+                    File.Delete(to);
+                    throw new IOException("Unable to move the replacement file to the file to be replaced.", unchecked((int)0x80070498));
+                });
+                text = File.Exists(path) ? File.ReadAllText(path) : "(none)";
+                check("file: ReplaceFile 1176, the new file put in place", err == null && text == made && !File.Exists(path + ".new"), err ?? text);
+                // 1177 with a backup name: the old file under the backup name
+                string bakPath = path + ".bak";
+                File.WriteAllText(path, old);
+                err = Write(path, invert, bakPath, delegate (string from, string to, string bak)
+                {
+                    File.Move(to, bak);
+                    throw new IOException("Unable to move the replacement file.", unchecked((int)0x80070499));
+                });
+                text = File.Exists(path) ? File.ReadAllText(path) : "(none)";
+                check("file: ReplaceFile 1177, the new file put in place, the old one kept as the backup", err == null && text == made && !File.Exists(path + ".new") &&
+                      File.Exists(bakPath) && File.ReadAllText(bakPath) == old, err ?? text);
+                File.Delete(bakPath);
+                // 1175, nothing moved: the old file as it was, the temp file gone, the error said
+                File.WriteAllText(path, old);
+                err = Write(path, invert, null, delegate (string from, string to, string bak)
+                {
+                    throw new IOException("Unable to remove the file to be replaced.", unchecked((int)0x80070497));
+                });
+                check("file: ReplaceFile 1175, the old file kept", err != null && File.ReadAllText(path) == old && !File.Exists(path + ".new"), err);
+                // 1176, and the new file can't take the name either (a folder holds it): kept as settings.ini.new
+                err = Write(path, invert, null, delegate (string from, string to, string bak)
+                {
+                    File.Delete(to);
+                    Directory.CreateDirectory(to);
+                    throw new IOException("Unable to move the replacement file to the file to be replaced.", unchecked((int)0x80070498));
+                });
+                check("file: ReplaceFile 1176 and no way in, the new file kept beside", err != null && File.Exists(path + ".new") && File.ReadAllText(path + ".new") == made, err);
             }
             catch (Exception e) { check("file", false, e.Message); }
             finally { try { Directory.Delete(root, true); } catch (Exception) { } }

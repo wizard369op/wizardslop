@@ -32,7 +32,8 @@ namespace LarpSlop
         // failed or was not made).
         public class Card
         {
-            public int Index = -1;                 // its EnumAdapters1 index (0: the one larp makes its device on)
+            public int Index = -1;                 // its EnumAdapters1 index (0: the default adapter)
+            public int Preference = -1;            // its place in the high-performance order (IDXGIFactory6); -1 not known
             public string Name = "";
             public uint Vendor, Device;
             public long DedicatedMb = -1, BudgetMb = -1, Luid;
@@ -60,7 +61,7 @@ namespace LarpSlop
             public int OsAvx = -1;                 // Windows keeps AVX state (GetEnabledXStateFeatures() & 4): 1, 0, -1
             // the graphics card
             public bool GpuProbed;                 // DXGI answered (false: every card fact is unknown)
-            public Card Gpu;                       // the first adapter Windows lists, larp's (null: none)
+            public Card Gpu;                       // the one larp makes its device on (Pick; null: none)
             public List<Card> Adapters = new List<Card>();   // the hardware adapters, in Windows' order
             public string GpuError = "";
             // memory
@@ -388,6 +389,8 @@ namespace LarpSlop
         //                  17 GetSharedResourceAdapterLuid, 18 RegisterStereoStatusWindow, 19 RegisterStereoStatusEvent,
         //                  20 UnregisterStereoStatus, 21 RegisterOcclusionStatusWindow, 22 RegisterOcclusionStatusEvent,
         //                  23 UnregisterOcclusionStatus, 24 CreateSwapChainForComposition   (12 + 2 = 14 .. 14 + 11 - 1 = 24)
+        //   IDXGIFactory3  25 GetCreationFlags;  IDXGIFactory4  26 EnumAdapterByLuid, 27 EnumWarpAdapter
+        //   IDXGIFactory5  28 CheckFeatureSupport;  IDXGIFactory6  29 EnumAdapterByGpuPreference
         //   IDXGIAdapter   7 EnumOutputs, 8 GetDesc, 9 CheckInterfaceSupport
         //   IDXGIAdapter1  10 GetDesc1;  IDXGIAdapter2  11 GetDesc2
         //   IDXGIAdapter3  12 RegisterHardwareContentProtectionTeardownStatusEvent, 13 UnregisterHardwareContentProtection-
@@ -397,6 +400,7 @@ namespace LarpSlop
         //                  11 CreateComputePipelineState, 12 CreateCommandList, 13 CheckFeatureSupport   (6 + 7 = 13)
 
         static readonly Guid IidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        static readonly Guid IidFactory6 = new Guid("c1b6694f-ff09-44a9-b03c-77900a0a1d17");
         static readonly Guid IidAdapter1 = new Guid("29038f61-3839-4626-91fd-086879011a05");
         static readonly Guid IidAdapter3 = new Guid("645967a4-1392-4310-a798-8053ce3e93fd");
         static readonly Guid IidDxgiDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
@@ -406,6 +410,7 @@ namespace LarpSlop
         [DllImport("d3d12.dll")] static extern int D3D12CreateDevice(IntPtr adapter, int minimumFeatureLevel, ref Guid riid, out IntPtr device);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumAdapters1Fn(IntPtr self, uint index, out IntPtr adapter);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumAdapterByGpuPreferenceFn(IntPtr self, uint index, int preference, ref Guid riid, out IntPtr adapter);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetDesc1Fn(IntPtr self, IntPtr desc);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CheckInterfaceSupportFn(IntPtr self, ref Guid iid, out long umdVersion);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int QueryVideoMemoryInfoFn(IntPtr self, uint node, int group, IntPtr info);
@@ -417,10 +422,10 @@ namespace LarpSlop
             return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtable, slot * IntPtr.Size), typeof(T));
         }
 
-        // As larp does it: D3D12CreateDevice with no adapter (crates\larp-gpu\src\host.rs, and the translator's in
-        // crates\larp-shader\src\emit\host.rs), which takes the default adapter, the first EnumAdapters1 lists. (Windows'
-        // Graphics settings can put another first for larp.exe alone; this process sees its own order.) Every adapter is
-        // probed once, so the facts list them all with whether each would pass.
+        // As larp picks it (Pick, after crates\larp-gpu\src\host.rs, create_host_device): the adapters in IDXGIFactory6's
+        // high-performance order, else the default adapter. (Windows' Graphics settings can choose another for larp.exe
+        // alone; this process sees its own order.) Every adapter is probed once, so the facts list them all with whether
+        // each would pass.
         static void ProbeGpu(Facts f)
         {
             IntPtr factory = IntPtr.Zero;
@@ -438,12 +443,56 @@ namespace LarpSlop
                     try { Card c = ProbeAdapter(a, (int)i); if (c != null) all.Add(c); }
                     finally { Marshal.Release(a); }
                 }
+                try { Prefer(factory, all); } catch (Exception) { }     // (no order: Pick takes the default adapter)
                 f.GpuProbed = true;
                 foreach (Card c in all) if (!c.Software) f.Adapters.Add(c);
-                f.Gpu = all.Count > 0 && all[0].Index == 0 ? all[0] : null;
+                f.Gpu = Pick(all);
             }
             catch (Exception e) { f.GpuError = e.GetType().Name + ": " + e.Message; }
             finally { if (factory != IntPtr.Zero) Marshal.Release(factory); }
+        }
+
+        // Each card's place in the high-performance order: IDXGIFactory6::EnumAdapterByGpuPreference(i,
+        // DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE = 2), matched to the probed cards by LUID. Windows 10 before 1803 has no
+        // IDXGIFactory6: every Preference stays -1.
+        static void Prefer(IntPtr factory, List<Card> all)
+        {
+            Guid iid = IidFactory6;
+            IntPtr factory6;
+            if (Marshal.QueryInterface(factory, ref iid, out factory6) < 0 || factory6 == IntPtr.Zero) return;
+            try
+            {
+                EnumAdapterByGpuPreferenceFn byPreference = Slot<EnumAdapterByGpuPreferenceFn>(factory6, 29);
+                Guid adapter1 = IidAdapter1;
+                for (uint i = 0; i < 64; i++)
+                {
+                    IntPtr a;
+                    if (byPreference(factory6, i, 2, ref adapter1, out a) < 0 || a == IntPtr.Zero) break;
+                    try
+                    {
+                        Card seen = new Card();
+                        if (!ReadDesc(a, seen)) continue;
+                        foreach (Card c in all) if (c.Luid == seen.Luid && c.Preference < 0) { c.Preference = (int)i; break; }
+                    }
+                    finally { Marshal.Release(a); }
+                }
+            }
+            finally { Marshal.Release(factory6); }
+        }
+
+        // The card larp makes its device on (crates\larp-gpu\src\host.rs, create_host_device): in the high-performance
+        // order, the first that is not the software adapter (a remote one is tried like any other), makes a 12_0 device
+        // and has D3D12 enhanced barriers. Barriers Windows' own D3D12 cannot answer for (-1) count as there: larp's newer
+        // runtime decides. None of them, or no order: larp makes its device on the default adapter, the first
+        // EnumAdapters1 lists (the rules then say what it lacks). null: no adapter.
+        public static Card Pick(List<Card> all)
+        {
+            Card best = null;
+            foreach (Card c in all)
+                if (c.Preference >= 0 && !c.Software && c.Fl12 && c.Barriers != 0 && (best == null || c.Preference < best.Preference)) best = c;
+            if (best != null) return best;
+            foreach (Card c in all) if (c.Index == 0) return c;
+            return null;
         }
 
         // One adapter: its description; for a hardware one its driver, its budget and what a device on it answers.
@@ -665,7 +714,10 @@ namespace LarpSlop
         static void ProbeDisk(Facts f, string cacheDir)
         {
             if (string.IsNullOrEmpty(cacheDir)) cacheDir = Places.DefaultCache;
-            long cache = Places.FreeBytes(cacheDir), local = Places.FreeBytes(Places.LocalAppData);
+            // the volume that holds the folder (a junction or a mounted folder counts as its target's), as Storage measures it
+            long cache, local, size;
+            CacheMove.Space(cacheDir, out cache, out size);
+            CacheMove.Space(Places.LocalAppData, out local, out size);
             if (cache >= 0) f.CacheFreeGb = Math.Round(cache / 1073741824.0, 1);
             if (local >= 0) f.LocalFreeGb = Math.Round(local / 1073741824.0, 1);
             try { f.CacheKept = Places.HasAny(Path.Combine(cacheDir, "pipelines")) ? 1 : 0; } catch (Exception) { }
@@ -857,14 +909,15 @@ namespace LarpSlop
             Card g = f.Gpu;
             bool device = f.GpuProbed && g != null && !g.Software && g.Fl12;
 
-            // ---- gpu. larp makes its device on the first adapter, at feature level 12_0: without one nothing is drawn.
+            // ---- gpu. larp makes its device on the card Pick names, at feature level 12_0: without one nothing is drawn.
             // The next five fail too: the translated shaders are SM 6.6 DXIL that index the descriptor heaps (binding
             // tier 3; crates\larp-shader\src\emit\host.rs), pipelines with mesh shaders are refused without them
             // (crates\larp-gpu\src\pipeline\host.rs), wave programs need wave ops, and a device without D3D12 enhanced
             // barriers is no host device (crates\larp-gpu\src\host.rs, enhanced_barriers). A failed call counts as no,
-            // but two queries Windows' runtime may be too old to know: the shader model past 6.5 (every Windows 10) and the
-            // barriers. Those are not known here, a note each (larp's own runtime decides at the start). And a "no"
-            // to it is a warning, not a fail: it is Windows' own D3D12 that answers here, and larp makes its device with
+            // but three queries Windows' runtime may be too old to know: the shader model past 6.5 (every Windows 10), the
+            // mesh tier (before 2004, build 19041) and the barriers. Those are not known here, a note each (larp's own
+            // runtime decides at the start). And a "no" to the barriers
+            // is a warning, not a fail: it is Windows' own D3D12 that answers here, and larp makes its device with
             // the newer one it brings, which may say yes on the same card and driver; larp's own check decides. Below ray
             // tracing tier 1.1 larp turns ray tracing off (crates\larp-gpu\src\rt.rs): a warning. Two problems are
             // reported and not solved: a GPU hang about 13 s into the world on RX 6800 XT cards (RX 6000, 0x73xx), a
@@ -880,7 +933,7 @@ namespace LarpSlop
             {
                 if (g.ShaderModel < 0x66 && !smCapped) gpu.Add("fail", "no-sm66");
                 if (g.BindingTier < 3) gpu.Add("fail", "no-tier3");
-                if (g.MeshTier <= 0) gpu.Add("fail", "no-mesh");
+                if (g.MeshTier == 0) gpu.Add("fail", "no-mesh");
                 if (g.WaveOps != 1) gpu.Add("fail", "no-waveops");
                 if (g.Barriers == 0) gpu.Add("warn", "no-barriers");
                 if (gpu.Status != "fail")
@@ -896,10 +949,11 @@ namespace LarpSlop
                     if (Switches.AmdGen(g.Vendor, g.Device) == "rdna4") gpu.Add("warn", "rdna4-crash");
                     if (g.RtTier >= 0 && g.RtTier < 11) gpu.Add("warn", "no-rt11");
                     if (smCapped) gpu.Note("sm-unknown");
+                    if (g.MeshTier < 0) gpu.Note("mesh-unknown");
                     if (g.Barriers < 0) gpu.Note("barriers-unknown");
                 }
             }
-            // (Windows' own D3D12 answers here; under 19041 it does not know mesh shaders either, so a newer card may fail)
+            // (Windows' own D3D12 answers here; under 19041 it does not know mesh shaders either: mesh-unknown)
             gpu.Put("oldWindows", f.Build >= 0 && f.Build < 19041);
             if (g != null)
             {
@@ -908,7 +962,7 @@ namespace LarpSlop
                    .Put("lanesMin", N(g.LanesMin)).Put("lanesMax", N(g.LanesMax)).Put("software", g.Software)
                    .Put("barriers", Bool(g.Barriers)).Put("rtTier", N(g.RtTier));
             }
-            // more than one card: larp takes the first; Windows' Graphics settings choose another for larp.exe
+            // more than one card: larp takes the one Pick names; Windows' Graphics settings can choose another for larp.exe
             if (f.Adapters.Count > 1)
             {
                 List<string> others = new List<string>();
@@ -1151,6 +1205,7 @@ namespace LarpSlop
         {
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["index"] = c.Index;
+            d["preference"] = N(c.Preference);
             d["name"] = c.Name;
             d["vendorId"] = Hex4(c.Vendor);
             d["deviceId"] = Hex4(c.Device);
@@ -1474,6 +1529,81 @@ namespace LarpSlop
                 Row gpu = r.Find("gpu");
                 return r.Verdict == "tested" && gpu.Status == "tested" && gpu.Reasons.Contains("two-cards") &&
                        string.Join(",", ((List<string>)gpu.Numbers["others"]).ToArray()) == "AMD Radeon(TM) Graphics" ? null : Said(r);
+            });
+            test("Intel + NVIDIA laptop, the Intel chip adapter 0 and the RTX first by performance: the RTX is judged, as larp takes it", delegate
+            {
+                Facts f = IntelPc("13th Gen Intel(R) Core(TM) i7-13700H", 20);
+                Card intel = TestCard("Intel(R) Iris(R) Xe Graphics", 0x8086, 0xa7a0, 128, 8, 16);
+                intel.Index = 0; intel.Preference = 1; intel.MeshTier = 0;
+                Card rtx = TestCard("NVIDIA GeForce RTX 4060 Laptop GPU", 0x10de, 0x28a0, 8188, 32, 32);
+                rtx.Index = 1; rtx.Preference = 0;
+                List<Card> all = new List<Card> { intel, rtx };
+                f.Adapters.Clear(); f.Adapters.AddRange(all);
+                f.Gpu = Pick(all);
+                Result r = JudgeAll(f);
+                Row gpu = r.Find("gpu");
+                ThisPc pc = ThisPc.FromFacts(f);
+                return f.Gpu == rtx && r.Verdict == "should" && Has(r, "gpu", "ok", "wave32") && !gpu.Reasons.Contains("no-mesh") &&
+                       Equals(gpu.Numbers["name"], rtx.Name) && string.Join(",", ((List<string>)gpu.Numbers["others"]).ToArray()) == intel.Name &&
+                       Has(r, "vram", "warn", "vram-low") && pc.Gpu == rtx.Name && pc.Vram == 8 &&
+                       Equals(CardJson(rtx, false)["preference"], 0L) ? null : (f.Gpu != null ? f.Gpu.Name : "none") + ": " + Said(r);
+            });
+            test("no high-performance order (no IDXGIFactory6): the default adapter, adapter 0, as larp falls back to it", delegate
+            {
+                Facts f = IntelPc("13th Gen Intel(R) Core(TM) i7-13700H", 20);
+                Card intel = TestCard("Intel(R) Iris(R) Xe Graphics", 0x8086, 0xa7a0, 128, 8, 16);
+                intel.Index = 0; intel.MeshTier = 0;
+                Card rtx = TestCard("NVIDIA GeForce RTX 4060 Laptop GPU", 0x10de, 0x28a0, 8188, 32, 32);
+                rtx.Index = 1;
+                List<Card> all = new List<Card> { intel, rtx };
+                f.Adapters.Clear(); f.Adapters.AddRange(all);
+                f.Gpu = Pick(all);
+                Result r = JudgeAll(f);
+                return f.Gpu == intel && r.Verdict == "cant" && Has(r, "gpu", "fail", "no-mesh") && CardJson(rtx, false)["preference"] == null
+                    ? null : (f.Gpu != null ? f.Gpu.Name : "none") + ": " + Said(r);
+            });
+            test("the software adapter is passed over even first in the order; alone it is the default adapter and fails no-card", delegate
+            {
+                Card basic = new Card();
+                basic.Index = 1; basic.Preference = 0; basic.Name = "Microsoft Basic Render Driver"; basic.Vendor = 0x1414; basic.Device = 0x8c;
+                basic.Software = true; basic.Fl12 = true; basic.Barriers = 1;
+                Card amd = TestCard("AMD Radeon RX 7900 XTX", 0x1002, 0x744c, 24560, 32, 64);
+                amd.Index = 0; amd.Preference = 1;
+                Card first = Pick(new List<Card> { amd, basic });
+                basic.Index = 0;
+                Facts f = TestedPc();
+                f.Adapters.Clear();
+                f.Gpu = Pick(new List<Card> { basic });
+                Result r = JudgeAll(f);
+                return first == amd && f.Gpu == basic && Has(r, "gpu", "fail", "no-card") && Pick(new List<Card>()) == null
+                    ? null : (first != null ? first.Name : "none") + " / " + Said(r);
+            });
+            test("the fast card without enhanced barriers or a 12_0 device is passed over as larp passes it; barriers Windows cannot answer for count", delegate
+            {
+                Card igpu = TestCard("AMD Radeon(TM) 780M", 0x1002, 0x15bf, 512, 32, 64), dgpu = TestCard("AMD Radeon RX 7700S", 0x1002, 0x7480, 8176, 32, 64);
+                igpu.Index = 0; igpu.Preference = 1; dgpu.Index = 1; dgpu.Preference = 0;
+                List<Card> all = new List<Card> { igpu, dgpu };
+                List<string> got = new List<string>();
+                dgpu.Barriers = 0; got.Add(Pick(all) == igpu ? "ok" : "no barriers: took " + Pick(all).Name);
+                dgpu.Barriers = -1; got.Add(Pick(all) == dgpu ? "ok" : "barriers unknown: took " + Pick(all).Name);
+                dgpu.Barriers = 1; dgpu.Fl12 = false; got.Add(Pick(all) == igpu ? "ok" : "no 12_0: took " + Pick(all).Name);
+                dgpu.Fl12 = true; dgpu.Barriers = 0; igpu.Barriers = 0; got.Add(Pick(all) == igpu ? "ok" : "none can: took " + Pick(all).Name);
+                igpu.Barriers = 1; dgpu.Barriers = 1; got.Add(Pick(all) == dgpu ? "ok" : "both can: took " + Pick(all).Name);
+                got.RemoveAll(delegate (string s) { return s == "ok"; });
+                return got.Count == 0 ? null : string.Join("; ", got.ToArray());
+            });
+            test("Windows 10 1909 (18363), RTX 3060: its own D3D12 knows no mesh tier: should, mesh-unknown, not no-mesh", delegate
+            {
+                Facts f = TestedPc();
+                f.Product = "Windows 10 Pro"; f.DisplayVersion = "1909"; f.Build = 18363;
+                f.Gpu = TestCard("NVIDIA GeForce RTX 3060", 0x10de, 0x2504, 12288, 32, 32);
+                f.Gpu.FeatureLevel = 0xc100; f.Gpu.ShaderModel = 0x64; f.Gpu.SmCapped = true; f.Gpu.MeshTier = -1; f.Gpu.Barriers = -1;
+                f.Adapters.Clear(); f.Adapters.Add(f.Gpu);
+                Result r = JudgeAll(f);
+                Row gpu = r.Find("gpu");
+                return r.Verdict == "should" && Has(r, "gpu", "ok", "wave32") && !gpu.Reasons.Contains("no-mesh") && gpu.Reasons.Contains("mesh-unknown") &&
+                       gpu.Reasons.Contains("sm-unknown") && gpu.Reasons.Contains("barriers-unknown") && (bool)gpu.Numbers["oldWindows"] &&
+                       Has(r, "os", "ok", "win10-untested") ? null : Said(r);
             });
             test("Windows 10 1903 (18362): os-old; 1909 (18363): win10-untested", delegate
             {

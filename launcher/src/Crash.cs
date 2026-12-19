@@ -46,7 +46,9 @@ namespace LarpSlop
     static class Crash
     {
         public static bool Quiet;                  // the self-test: logged, never shown
-        static DateTime lastShown;
+        // when the dialog was last shown, in ms on the launcher's own clock (a clock change or a time sync does not move it)
+        static readonly Stopwatch clock = Stopwatch.StartNew();
+        static long lastShown;
         static string lastText;
         static int showing;
 
@@ -67,15 +69,15 @@ namespace LarpSlop
             LauncherLog.Write((ending ? "ERROR (the launcher has to close): " : "ERROR (the window goes on): ") + text);
             if (Quiet) return;
             // the same error again within 5 s (a loop of window messages): logged, not shown again
-            if (!ending && text == lastText && (DateTime.Now - lastShown).TotalSeconds < 5) return;
+            if (!ending && text == lastText && clock.ElapsedMilliseconds - Interlocked.Read(ref lastShown) < 5000) return;
             if (Interlocked.Exchange(ref showing, 1) == 1) return;
             try
             {
-                lastText = text; lastShown = DateTime.Now;
+                lastText = text; Interlocked.Exchange(ref lastShown, clock.ElapsedMilliseconds);
                 using (ErrorBox box = new ErrorBox(e, ending)) box.ShowDialog();
             }
             catch (Exception) { }
-            finally { Interlocked.Exchange(ref showing, 0); lastShown = DateTime.Now; }
+            finally { Interlocked.Exchange(ref showing, 0); Interlocked.Exchange(ref lastShown, clock.ElapsedMilliseconds); }
         }
     }
 
@@ -87,6 +89,9 @@ namespace LarpSlop
 
         public ErrorBox(Exception e, bool ending)
         {
+            // Sizes below are 96-dpi pixels: scaled to the screen's DPI when the layout resumes (the fonts, in points,
+            // grow with it on their own)
+            SuspendLayout();
             Text = "LARPSLOP";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false;
@@ -95,6 +100,7 @@ namespace LarpSlop
             BackColor = Ground;
             ForeColor = Ink;
             Font = new Font("Segoe UI", 10f);
+            AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(520, 300);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
@@ -102,14 +108,15 @@ namespace LarpSlop
             Label head = new Label { AutoSize = false, Location = new Point(24, 20), Size = new Size(472, 28), Font = new Font("Segoe UI Semibold", 13f), ForeColor = Ink };
             head.Text = ending ? "LARPSLOP has to close" : "Something in LARPSLOP's window went wrong";
             Label lead = new Label { AutoSize = false, Location = new Point(24, 54), Size = new Size(472, 60), ForeColor = Muted };
+            // (larp.exe ends at its next printed line once the launcher, which holds its output, is gone)
             lead.Text = ending
-                ? "An error it cannot go on from. A running game is not affected. The details are in launcher.log in the logs folder."
-                : "The window goes on, and a running game is not affected. The details are in launcher.log in the logs folder.";
+                ? "LARPSLOP hit an error it can’t recover from. A running game may close too: save in the game first, then press Close. The details are in launcher.log in the logs folder."
+                : "LARPSLOP keeps working, and a running game is not affected. The details are in launcher.log in the logs folder.";
             TextBox details = new TextBox
             {
                 Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None,
                 Location = new Point(24, 120), Size = new Size(472, 110), BackColor = Field, ForeColor = Muted,
-                Font = new Font("Consolas", 8.5f), Text = e == null ? "(no details)" : e.GetType().Name + ": " + e.Message + "\r\n" + e.StackTrace
+                Font = new Font("Consolas", 8.5f), Text = Details(e)
             };
             Button open = Btn("Open the logs folder", new Point(24, 248), 170);
             open.Click += delegate
@@ -121,6 +128,17 @@ namespace LarpSlop
             AcceptButton = go; CancelButton = go;
             Controls.AddRange(new Control[] { head, lead, details, open, go });
             Shown += delegate { go.Focus(); };
+            ResumeLayout(false);
+        }
+
+        // The exception as the box shows it, with the player's folders and name taken out (a screenshot of it may go in
+        // a bug report); launcher.log keeps it whole.
+        static string Details(Exception e)
+        {
+            if (e == null) return "(no details)";
+            string text = e.GetType().Name + ": " + e.Message + "\r\n" + e.StackTrace;
+            try { return SaveImport.Hide(text); }
+            catch (Exception) { return e.GetType().Name; }
         }
 
         protected override void OnHandleCreated(EventArgs e)

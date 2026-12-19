@@ -8,7 +8,7 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Playing with LARPSLOP 0.7.2
+## Playing with LARPSLOP 0.7.3
 
 Extract the entire ZIP into a writable folder, open `larpslop.exe`, choose
 your game folder on the first start and press **Play**. The launcher
@@ -20,10 +20,43 @@ there for the upscaler, texture detail and other fine adjustments.
 **Settings → Controls** has key bindings and **Advanced controls**.
 Use **Ctrl+F** in Settings to find an option, including ones in closed sections.
 
-**Keep your cache when updating.** The engine and shader cache keys are
-unchanged from 0.7.1. A new cache folder, a driver change or an unfinished
+**Keep your cache when updating.** The shader translator and replacement
+shaders are unchanged from 0.7.2. A new cache folder, a driver change or an unfinished
 first run can still mean more compilation. Leave the launcher open until
 the game is ready.
+
+### New in 0.7.3
+
+#### FSR Hybrid 4× on AMD (experimental)
+
+Fast camera turns can leave trails or double outlines around characters and
+moving objects. We’re still working on image quality. If you see these
+artifacts, set **Settings → Display → Frame generation** to **2×** for
+standard FSR frame generation.
+
+To try **4×**, enable an upscaler and choose **FSR Hybrid** under
+**Settings → Display → Advanced graphics → Frame generator**. Return to
+**Display** and set **Frame generation** to **4×** before starting.
+
+Hybrid adds two generated frames around the FSR midpoint. It uses more
+video memory and can increase input delay. If Hybrid setup fails, the
+engine falls back to standard FSR **2×** when available. The last sample
+in **Log** counts present calls. Your display may show fewer frames.
+
+#### Launcher and controls
+
+- **Focus mode** — Assign a key in Controls for either keyboard layout.
+  Existing bindings stay intact. The new action presses both sticks together.
+- **Player data** — In **Settings → Game**, select **Copy and switch** to
+  copy saves, settings, backups and logs to another drive. The launcher
+  verifies the copy before switching. Browser data starts fresh there.
+  Keep the original until you have checked your saves. Caches move separately
+  under **Settings → Advanced → Caches**.
+- **Text size** — Enlarge text in Settings, the log and dialogs under
+  **Settings → Game**. The launcher also improves keyboard navigation,
+  screen reader support and layout on smaller screens.
+- **Log** — Check which frame generator ran and see game FPS separately
+  from present calls.
 
 ### New in 0.7.2
 
@@ -54,7 +87,7 @@ overrides.
   (4K output, FSR 4 Quality) the frame rate went from about 39–40 to 42–44
   fps in the test scenes, and frames slower than 33 ms mostly disappeared.
   The picture stays the same. Only AMD cards get the shader part. Turn it off if
-  you see glitches or crashes. Compatibility mode and Safe launch pause it.
+  you see glitches or crashes. Compatibility mode and Safe start pause it.
 - **XeSS frame generation** (experimental): in Settings → Display, turn on
   **Frame generation** and choose **XeSS** under **Advanced graphics →
   Frame generator**. A choice made in F10 applies at the next start.
@@ -72,7 +105,7 @@ overrides.
   trying a preset.
 - In **Advanced graphics**, choose **FSR** under Upscaler and **FSR 4**
   under FSR version to request a 4.x upscaler. Check **Log** for the version the runtime actually used.
-  FSR frame generation remains a separate setting with a maximum of 2×.
+  Standard FSR frame generation adds one midpoint for 2×.
 - With the PC keyboard layout, open the map on foot or in a vehicle.
   Pan with **WASD**, zoom with the mouse wheel, recenter with **Shift**
   and move to the next tab with **Q**. Closing the map restores your
@@ -88,7 +121,7 @@ overrides.
 - **Settings → Advanced → Caches → Cache folder → Move** copies the pipeline, shader
   and stream caches to an empty folder. Leave room for a second copy.
   **Change folder** leaves existing files where they are.
-- **Settings → Advanced → Safe launch** skips troubleshooting settings,
+- **Settings → Advanced → Safe start** skips troubleshooting settings,
   extra switches and custom compilation choices for one run while
   keeping your picture settings and saves.
 - **Log → Compare sessions** compares two to four finished runs. After a

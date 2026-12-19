@@ -54,7 +54,7 @@ fn control_of(press: Press) -> Option<PadControl> {
         Press::Right(0, -1) => C::RightStickDown,
         Press::Right(-1, 0) => C::RightStickLeft,
         Press::Right(1, 0) => C::RightStickRight,
-        Press::Left(..) | Press::Right(..) | Press::Flip => return None,
+        Press::Left(..) | Press::Right(..) | Press::Flip | Press::Focus => return None,
     })
 }
 
@@ -343,11 +343,22 @@ mod tests {
     }
 
     #[test]
-    fn every_press_of_the_table_but_the_switch_is_a_control() {
+    fn binding_focus_does_not_relabel_either_stick_click() {
+        for layout in [keys::Layout::Pc, keys::Layout::Pad] {
+            let mut c = Controls { layout, ..Controls::default() };
+            let before = keys_for(&c);
+            let focus = ACTIONS.iter().position(|a| a.layout == layout && a.press == Press::Focus).unwrap();
+            c.binds[focus] = Some(vec![b'U']);
+            assert_eq!(keys_for(&c), before);
+        }
+    }
+
+    #[test]
+    fn every_single_control_press_has_a_prompt() {
         for a in ACTIONS {
             assert_eq!(
                 control_of(a.press).is_some(),
-                a.press != Press::Flip,
+                !matches!(a.press, Press::Flip | Press::Focus),
                 "{}",
                 a.id
             );

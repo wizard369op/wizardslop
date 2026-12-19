@@ -43,7 +43,7 @@ pub enum Target {
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 Intel
-    /// XeSS (a swap chain of Intel's, made at the start).
+    /// XeSS (a swap chain of Intel's, made at the start), 4 FSR hybrid.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
@@ -363,7 +363,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, XeSS one on AMD and NVIDIA cards and up to three on Intel's). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Choose 4x with FSR hybrid for experimental motion interpolation. Ordinary FSR and XeSS on AMD or NVIDIA support 2x. Needs an upscaler.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
@@ -373,9 +373,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or Intel XeSS's (libxess_fg.dll and libxell.dll in the xess folder beside larp.exe; a swap chain of Intel's, so picking it or leaving it takes effect when the game starts again). Each works with any of the upscalers.",
+        about: "FSR hybrid adds two motion frames to the FSR midpoint at 4x. It can cause ghosting, higher memory use and input delay. At 3x it uses 2x. Restart to switch to or from XeSS.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("fsr hybrid", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },

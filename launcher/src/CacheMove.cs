@@ -1,16 +1,20 @@
 // LARPSLOP launcher: the caches measured, and moved to another folder (another drive) safely.
 // Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
 //
-// larp keeps three folders in its cache folder (LARP_CACHE_DIR): pipelines, shaders and dstorage (the stream cache).
-// Only those three are measured and moved; anything else in the cache folder (a player's own files, when the folder
-// is one of theirs) is never read, copied or deleted.
+// larp keeps four folders in its cache folder (LARP_CACHE_DIR): pipelines, shaders, dstorage (the stream cache) and
+// images (the game's program, patched, one file per game build: larp-image-<hash>.dll, in images\plain-saves for the
+// plain saves the launcher asks for). Only those are measured and moved, and of images only larp's own files;
+// anything else in the cache folder (a player's own files, when the folder is one of theirs) is never read, copied or
+// deleted.
 //
 // A move: Plan (the target is empty or not there yet, not inside or around the source, not inside larp's source tree,
+// not in Windows, Program Files or around the user's own folder,
 // no links in the source, room on the target's drive), then Run: every file copied to the target (flushed to the disk),
 // the copy checked against the list of files taken before (and the source checked unchanged), then `commit` (the
 // launcher's settings saved with the new folder), and only then the source's files deleted, by that list. A failure
 // before the commit, or a commit that fails, deletes what was made in the target (only that) and leaves the source as
-// it was. Links (junctions, symbolic links) are never followed: a source holding one is not moved.
+// it was. Links (junctions, symbolic links) are never followed: a source holding one is not moved. A target holding
+// only what a move ended halfway left there (its Marker and the parts) is taken: that copy is deleted first.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -24,12 +28,27 @@ namespace LarpSlop
 {
     static class CacheMove
     {
-        // the folders larp makes in its cache folder (crates\larp-core\src\config.rs, cache_subdir)
-        public static readonly string[] Parts = { "pipelines", "shaders", "dstorage" };
+        // the folders larp makes in its cache folder (crates\larp-core\src\config.rs, cache_subdir; apps\larp\src\run.rs:
+        // images)
+        public static readonly string[] Parts = { "pipelines", "shaders", "dstorage", "images" };
         // a file left in a target while a copy is on: a move ended halfway (the PC turned off) says so
         public const string Marker = "LARPSLOP-move-unfinished.txt";
+        const string MarkerText = "LARPSLOP did not finish copying its caches here.";
         // room kept free on the target's drive beyond the copy
         public const long Headroom = 256L << 20;
+
+        // larp's own in a cache folder (`rel` relative to it, a part first): all of pipelines, shaders and dstorage; of
+        // images only the program images larp writes (larp-image-<hash>.dll, and its .tmp while it writes one), in images
+        // or images\plain-saves. A folder of the player's own called images is never measured, moved or deleted.
+        static bool Ours(string rel, bool dir)
+        {
+            string[] p = rel.Split('\\');
+            if (!p[0].Equals("images", StringComparison.OrdinalIgnoreCase)) return true;
+            if (p.Length == 1) return dir;
+            bool plain = p[1].Equals("plain-saves", StringComparison.OrdinalIgnoreCase);
+            if (dir) return p.Length == 2 && plain;
+            return (p.Length == 2 || (p.Length == 3 && plain)) && p[p.Length - 1].StartsWith("larp-image-", StringComparison.OrdinalIgnoreCase);
+        }
 
         // ---------------------------------------------------------------- measuring
 
@@ -42,13 +61,16 @@ namespace LarpSlop
         }
 
         // The size of each part of the cache folder `dir` (0 for one not there), without following links.
-        public static Usage Measure(string dir)
+        public static Usage Measure(string dir) { return Measure(dir, null); }
+
+        // The same, with the pipelines measured in `pipelines` when larp keeps them elsewhere (PipelinesAt).
+        public static Usage Measure(string dir, string pipelines)
         {
             Usage u = new Usage();
             foreach (string part in Parts)
             {
                 Walk w = new Walk();
-                w.Run(Path.Combine(dir, part), "");
+                w.Run(part == "pipelines" && !string.IsNullOrEmpty(pipelines) ? pipelines : Path.Combine(dir, part), part);
                 u.Bytes[part] = w.Bytes;
                 u.Total += w.Bytes;
                 u.Files += w.Files.Count;
@@ -58,13 +80,34 @@ namespace LarpSlop
             return u;
         }
 
-        // A folder's files and folders, relative to it; links and unreadable entries noted, never followed.
+        // The folder larp keeps its compiled pipelines in (apps\larp\src\run.rs, pipelines_dir; crates\larp-core\src\
+        // config.rs, pipelines_override): `env`, LARP_PIPELINE_CACHE_DIR from the Extra switches, when not empty; else
+        // `setting`, pipeline_cache_dir in the game's settings.ini, trimmed and unquoted, unless empty or `default`;
+        // else <cache>\pipelines. A relative folder is taken from `root`, larp.exe's working folder. (larp uses
+        // <cache>\pipelines when the folder asked for can't be made; that is not foreseen here.)
+        public static string PipelinesAt(string cache, string env, string setting, string root)
+        {
+            string own = Path.Combine(cache, "pipelines"), dir = null;
+            if (!string.IsNullOrEmpty(env)) dir = env;
+            else if (setting != null)
+            {
+                string s = setting.Trim().Trim('"').Trim();
+                if (s.Length > 0 && !s.Equals("default", StringComparison.OrdinalIgnoreCase)) dir = s;
+            }
+            if (dir == null) return own;
+            try { return Trim(Path.GetFullPath(string.IsNullOrEmpty(root) ? dir : Path.Combine(root, dir))); }
+            catch (Exception) { return own; }
+        }
+
+        // A folder's files and folders, relative to it; links and unreadable entries noted, never followed; what is not
+        // larp's (Ours) passed over.
         class Walk
         {
             public List<Entry> Files = new List<Entry>();
             public List<string> Dirs = new List<string>();
             public List<string> Links = new List<string>();
             public long Bytes;
+            public int Others;             // entries passed over as not larp's
             public string Error;
 
             public void Run(string root, string prefix)
@@ -90,6 +133,7 @@ namespace LarpSlop
                     string r = rel.Length > 0 ? rel + "\\" + f.Name : f.Name;
                     try
                     {
+                        if (!Ours(r, (f.Attributes & FileAttributes.Directory) != 0)) { Others++; continue; }
                         if ((f.Attributes & FileAttributes.ReparsePoint) != 0) { Links.Add(r); continue; }
                         if ((f.Attributes & FileAttributes.Directory) != 0) { Dirs.Add(r); Into((DirectoryInfo)f, r); continue; }
                         FileInfo fi = (FileInfo)f;
@@ -124,6 +168,27 @@ namespace LarpSlop
                 if (!GetDiskFreeSpaceEx(at.EndsWith("\\") ? at : at + "\\", out avail, out total, out all)) return;
                 free = (long)avail;
                 size = (long)total;
+            }
+            catch (Exception) { }
+        }
+
+        // The same, and the volume's cluster: the least room a file takes there (4 KB on most NTFS drives, 128 KB on a
+        // large exFAT one); -1 when it cannot be told.
+        public static void Space(string path, out long free, out long size, out long cluster)
+        {
+            Space(path, out free, out size);
+            cluster = -1;
+            if (free < 0) return;
+            try
+            {
+                string at = Existing(path);
+                if (at == null) return;
+                StringBuilder volume = new StringBuilder(1024);
+                if (!GetVolumePathName(at.EndsWith("\\") ? at : at + "\\", volume, (uint)volume.Capacity)) return;
+                string root = volume.ToString();
+                uint perCluster, perSector, freeClusters, clusters;
+                if (!GetDiskFreeSpace(root.EndsWith("\\") ? root : root + "\\", out perCluster, out perSector, out freeClusters, out clusters)) return;
+                cluster = (long)perCluster * perSector;
             }
             catch (Exception) { }
         }
@@ -186,6 +251,10 @@ namespace LarpSlop
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool GetDiskFreeSpaceEx(string dir, out ulong freeForUser, out ulong total, out ulong totalFree);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetDiskFreeSpace(string root, out uint sectorsPerCluster, out uint bytesPerSector, out uint freeClusters, out uint clusters);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumePathName(string path, StringBuilder volume, uint length);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern uint GetFinalPathNameByHandle(SafeFileHandle h, StringBuilder path, uint length, uint flags);
@@ -198,13 +267,16 @@ namespace LarpSlop
             public List<Entry> Files = new List<Entry>();
             public List<string> Dirs = new List<string>();   // relative, parents first (the parts themselves among them)
             public long Bytes, Need, Free, DriveSize;
+            public long Cluster;                       // the target drive's cluster each file was rounded up to
             public bool ToExisted;                     // the target folder was there (empty) before
+            public bool Unfinished;                    // it held only what a move ended halfway left (deleted first)
+            public long UnfinishedBytes;               // that copy's size, room given back when it goes
             public string Refused;                     // why not, in the player's words (null: it can go)
         }
 
         // What a move from `from` to `to` copies, or why it cannot. `avoid`: folders the target may not be in (the
-        // launcher's profile, the game's folder). `space`: the free bytes and size for a path (Space; the tests give
-        // their own). Reads only.
+        // launcher's profile, the game's folder). `space`: the free bytes, size and cluster for a path (Space; the
+        // tests give their own). Reads only.
         public static Plan Make(string from, string to, string[] avoid, SpaceOf space)
         {
             Plan p = new Plan();
@@ -216,6 +288,7 @@ namespace LarpSlop
             catch (Exception) { p.Refused = "That folder can’t be used."; return p; }
             if (p.To.Length <= 3 || string.Equals(p.To, Trim(Path.GetPathRoot(p.To)), StringComparison.OrdinalIgnoreCase)) { p.Refused = "Choose a folder, not the whole drive. Make a new folder for the caches."; return p; }
             string rf = Real(p.From), rt = Real(p.To);
+            if (SystemFolder(rt)) { p.Refused = "That is a Windows or Program Files folder, or your user folder. Make a new folder for the caches."; return p; }
             if (Within(rt, rf)) { p.Refused = "The new folder is the cache folder or inside it. Choose a folder outside it."; return p; }
             if (Within(rf, rt)) { p.Refused = "The cache folder is inside the new folder. Choose an empty folder elsewhere."; return p; }
             if (avoid != null)
@@ -227,7 +300,7 @@ namespace LarpSlop
                     if (Within(rt, ra) || Within(ra, rt)) { p.Refused = "That folder is LARPSLOP’s or the game’s own. Choose another."; return p; }
                 }
             string tree = Places.LarpTree(p.To);
-            if (tree != null) { p.Refused = "larp.exe writes nothing inside its source folder (" + Places.Short(tree) + "). Choose a folder outside it."; return p; }
+            if (tree != null) { p.Refused = "Caches can’t go inside a LARPSLOP source folder (" + Places.Short(tree) + "). Choose a folder outside it."; return p; }
             try
             {
                 if (File.Exists(p.To)) { p.Refused = "That is a file, not a folder."; return p; }
@@ -235,7 +308,14 @@ namespace LarpSlop
                 if (p.ToExisted)
                 {
                     if ((new DirectoryInfo(p.To).Attributes & FileAttributes.ReparsePoint) != 0) { p.Refused = "That folder is a link to another one. Choose a real folder."; return p; }
-                    if (Places.HasAny(p.To) || !Readable(p.To)) { p.Refused = "That folder isn’t empty. Choose an empty folder, or make a new one."; return p; }
+                    if (!Readable(p.To)) { p.Refused = "That folder isn’t empty. Choose an empty folder, or make a new one."; return p; }
+                    if (Places.HasAny(p.To))
+                    {
+                        long left;
+                        if (!Leftover(p.To, out left)) { p.Refused = "That folder isn’t empty. Choose an empty folder, or make a new one."; return p; }
+                        p.Unfinished = true;
+                        p.UnfinishedBytes = left;
+                    }
                 }
             }
             catch (Exception e) { p.Refused = "That folder can’t be read: " + e.Message; return p; }
@@ -250,17 +330,97 @@ namespace LarpSlop
                 p.Bytes += w.Bytes;
             }
             if (p.Files.Count == 0) { p.Refused = "The caches are empty: there is nothing to move. Use Change folder instead."; return p; }
-            foreach (Entry f in p.Files) p.Need += (f.Length + 4095) / 4096 * 4096;      // (4 KB clusters)
-            p.Need += Headroom;
-            long free, size;
-            space(p.To, out free, out size);
+            long free, size, cluster;
+            space(p.To, out free, out size, out cluster);
             p.Free = free; p.DriveSize = size;
+            // (each file takes whole clusters on the target: a large exFAT drive's 128 KB make many small pipelines far
+            // bigger there; 4 KB, NTFS's usual, when the drive doesn't say)
+            p.Cluster = cluster >= 512 && cluster <= (64L << 20) ? cluster : 4096;
+            foreach (Entry f in p.Files) p.Need += (f.Length + p.Cluster - 1) / p.Cluster * p.Cluster;
+            p.Need += Headroom;
             if (free < 0) { p.Refused = "The free space on that drive can’t be read. Choose a folder on a local drive."; return p; }
-            if (free < p.Need) { p.Refused = "Not enough free space there: the caches need " + Gb(p.Need) + ", the drive has " + Gb(free) + " free."; return p; }
+            if (free + p.UnfinishedBytes < p.Need) { p.Refused = "Not enough free space there: the caches need " + Gb(p.Need) + ", the drive has " + Gb(free) + " free."; return p; }
             return p;
         }
 
-        public delegate void SpaceOf(string path, out long free, out long size);
+        public delegate void SpaceOf(string path, out long free, out long size, out long cluster);
+
+        // `real` (a path as its links lead, Real) is in Windows or Program Files, or is the user's own folder or one that
+        // holds it (C:\Users): no place for the caches. Change folder refuses the same (Launcher.cs CacheFolderProblem).
+        public static bool SystemFolder(string real)
+        {
+            foreach (string s in new string[] { Environment.GetFolderPath(Environment.SpecialFolder.Windows), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                                                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), Environment.GetEnvironmentVariable("ProgramW6432") })
+            {
+                if (string.IsNullOrEmpty(s)) continue;
+                try { if (Within(real, Real(s))) return true; } catch (Exception) { }
+            }
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            try { return !string.IsNullOrEmpty(profile) && Within(Real(profile), real); } catch (Exception) { return false; }
+        }
+
+        // `dir` holds only what a move ended halfway left: the Marker (its own words) and parts of a copy, all larp's,
+        // no link. `bytes`: that copy's size. Reads only.
+        static bool Leftover(string dir, out long bytes)
+        {
+            bytes = 0;
+            try
+            {
+                FileInfo m = new FileInfo(Path.Combine(dir, Marker));
+                if (!m.Exists || (m.Attributes & FileAttributes.ReparsePoint) != 0 || m.Length > 4096) return false;
+                if (!File.ReadAllText(m.FullName, Encoding.UTF8).StartsWith(MarkerText, StringComparison.Ordinal)) return false;
+                foreach (FileSystemInfo f in new DirectoryInfo(dir).GetFileSystemInfos())
+                {
+                    if (f.Name.Equals(Marker, StringComparison.OrdinalIgnoreCase)) continue;
+                    if ((f.Attributes & FileAttributes.Directory) == 0 || Array.FindIndex(Parts, delegate (string part) { return part.Equals(f.Name, StringComparison.OrdinalIgnoreCase); }) < 0)
+                        return false;
+                    Walk w = new Walk();
+                    w.Run(f.FullName, f.Name);
+                    if (w.Error != null || w.Links.Count > 0 || w.Others > 0) return false;
+                    bytes += w.Bytes;
+                }
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // What Leftover found deleted: the parts' files, then their folders (deepest first), the Marker last, so a stop
+        // part-way still leaves it marked. True when all of it went.
+        static bool DropLeftover(string dir)
+        {
+            long bytes;
+            if (!Leftover(dir, out bytes)) return false;
+            bool all = true;
+            foreach (string part in Parts)
+            {
+                Walk w = new Walk();
+                w.Run(Path.Combine(dir, part), part);
+                foreach (Entry f in w.Files) all &= Gone(Path.Combine(dir, f.Rel));
+                List<string> deep = new List<string>(w.Dirs);
+                deep.Sort(delegate (string a, string b) { return b.Length.CompareTo(a.Length); });
+                foreach (string d in deep) all &= Emptied(Path.Combine(dir, d));
+            }
+            return all && Gone(Path.Combine(dir, Marker));
+        }
+
+        // larp's caches in the folder `dir` deleted (the old cache folder after Change folder or Use default): only what
+        // Ours names, never through a link, never a file of the player's own. True when all of larp's went (a link or
+        // an unreadable folder in a part: false, and left as it is).
+        public static bool DropCaches(string dir)
+        {
+            bool all = true;
+            foreach (string part in Parts)
+            {
+                Walk w = new Walk();
+                w.Run(Path.Combine(dir, part), part);
+                if (w.Error != null || w.Links.Count > 0) all = false;
+                foreach (Entry f in w.Files) all &= Gone(Path.Combine(dir, f.Rel));
+                List<string> deep = new List<string>(w.Dirs);
+                deep.Sort(delegate (string a, string b) { return b.Length.CompareTo(a.Length); });
+                foreach (string d in deep) all &= Emptied(Path.Combine(dir, d)) || NoneOurs(dir, d);
+            }
+            return all;
+        }
 
         // An empty folder can be listed (a folder that can't be listed is not taken as empty).
         static bool Readable(string dir)
@@ -271,6 +431,9 @@ namespace LarpSlop
         static string Gb(long b) { return (b / 1073741824.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " GB"; }
 
         // ---------------------------------------------------------------- the move
+
+        // Run's Error when `stop` ended it (a Cancel): the launcher tells it apart from a failure by these words.
+        public const string StoppedWords = "The move was stopped. Nothing was moved; the caches are where they were.";
 
         public class Outcome
         {
@@ -283,13 +446,18 @@ namespace LarpSlop
 
         // progress(done bytes, of bytes, step): step is "copying", "checking", "saving" or "removing".
         // commit: makes the target the cache folder (the launcher's settings saved); null when done, else why not.
-        public static Outcome Run(Plan p, Action<long, long, string> progress, Func<string> commit)
+        public static Outcome Run(Plan p, Action<long, long, string> progress, Func<string> commit) { return Run(p, progress, commit, null); }
+
+        // The same, stopped (and undone) when `stop` says so while the copy and its check are on: a Cancel. Once the
+        // commit is asked for, the move goes on to its end.
+        public static Outcome Run(Plan p, Action<long, long, string> progress, Func<string> commit, Func<bool> stop)
         {
             Outcome o = new Outcome();
             List<string> made = new List<string>();        // folders this move made in the target (relative), parents first
             List<string> copied = new List<string>();      // files this move wrote there (relative)
             List<string> above = new List<string>();      // the target and the folders above it this move made (deepest first)
             bool marker = false;
+            const string stopped = StoppedWords;
             try
             {
                 progress(0, p.Bytes, "copying");
@@ -298,12 +466,18 @@ namespace LarpSlop
                     for (string at = p.To; at != null && !Directory.Exists(at); at = Path.GetDirectoryName(at)) above.Add(at);
                     Directory.CreateDirectory(p.To);
                 }
-                else if (Places.HasAny(p.To)) throw new MoveFailed("The new folder isn’t empty any more. Nothing was moved.", null);
+                else
+                {
+                    // (an earlier move's unfinished copy, found by the plan: deleted first, and only that)
+                    if (p.Unfinished && Places.HasAny(p.To) && !DropLeftover(p.To))
+                        throw new MoveFailed("Part of an unfinished copy in the new folder could not be deleted. Nothing was moved.", null);
+                    if (Places.HasAny(p.To)) throw new MoveFailed("The new folder isn’t empty any more. Nothing was moved.", null);
+                }
                 using (var file = new FileStream(Path.Combine(p.To, Marker), FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 using (var writer = new StreamWriter(file, new UTF8Encoding(false)))
                 {
                     marker = true;
-                    writer.WriteLine("LARPSLOP did not finish copying its caches here. The original folder is still in use.");
+                    writer.WriteLine(MarkerText + " The original folder is still in use.");
                 }
                 foreach (string d in p.Dirs)
                 {
@@ -316,6 +490,7 @@ namespace LarpSlop
                 byte[] buffer = new byte[1 << 20];
                 foreach (Entry f in p.Files)
                 {
+                    if (stop != null && stop()) throw new MoveFailed(stopped, null);
                     string src = Path.Combine(p.From, f.Rel), dst = Path.Combine(p.To, f.Rel);
                     long n = 0;
                     using (FileStream i = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.SequentialScan))
@@ -326,6 +501,7 @@ namespace LarpSlop
                         int got;
                         while ((got = i.Read(buffer, 0, buffer.Length)) > 0)
                         {
+                            if (stop != null && stop()) throw new MoveFailed(stopped, null);
                             w.Write(buffer, 0, got);
                             hash.TransformBlock(buffer, 0, got, null, 0);
                             n += got;
@@ -342,6 +518,7 @@ namespace LarpSlop
                 progress(p.Bytes, p.Bytes, "checking");
                 string wrong = Check(p.To, p.Files, false) ?? Check(p.From, p.Files, true);
                 if (wrong != null) throw new MoveFailed(wrong, null);
+                if (stop != null && stop()) throw new MoveFailed(stopped, null);
                 File.Delete(Path.Combine(p.To, Marker));
                 marker = false;
                 progress(p.Bytes, p.Bytes, "saving");
@@ -425,7 +602,8 @@ namespace LarpSlop
         }
 
         // The listed files deleted from `root` when they are still as listed, then the listed folders that are empty
-        // (deepest first). Anything not on the list stays. True when all of it went.
+        // (deepest first). Anything not on the list stays. True when all of it went (a folder kept for files not
+        // larp's, a player's own in a folder called images, counts as gone).
         static bool DropFiles(string root, List<Entry> files, List<string> dirs)
         {
             bool all = true;
@@ -444,8 +622,16 @@ namespace LarpSlop
             }
             List<string> deep = new List<string>(dirs);
             deep.Sort(delegate (string a, string b) { return b.Length.CompareTo(a.Length); });
-            foreach (string d in deep) all &= Emptied(Path.Combine(root, d));
+            foreach (string d in deep) all &= Emptied(Path.Combine(root, d)) || NoneOurs(root, d);
             return all;
+        }
+
+        // The folder `rel` of `root` holds files that are not larp's (Ours), and nothing of larp's.
+        static bool NoneOurs(string root, string rel)
+        {
+            Walk w = new Walk();
+            w.Run(Path.Combine(root, rel), rel);
+            return w.Others > 0 && w.Error == null && w.Files.Count == 0 && w.Links.Count == 0 && w.Dirs.Count <= 1;
         }
 
         static bool Gone(string file)
@@ -489,8 +675,8 @@ namespace LarpSlop
                 try { why = test(); } catch (Exception e) { why = "threw " + e.GetType().Name + ": " + e.Message; }
                 if (why == null) passed++; else failures.Add("cache move: " + name + ": " + why);
             };
-            SpaceOf plenty = delegate (string at, out long free, out long size) { free = 1L << 40; size = 2L << 40; };
-            SpaceOf little = delegate (string at, out long free, out long size) { free = 1L << 20; size = 2L << 40; };
+            SpaceOf plenty = delegate (string at, out long free, out long size, out long cluster) { free = 1L << 40; size = 2L << 40; cluster = 4096; };
+            SpaceOf little = delegate (string at, out long free, out long size, out long cluster) { free = 1L << 20; size = 2L << 40; cluster = 4096; };
             Action<long, long, string> quiet = delegate (long a, long b, string c) { };
             try
             {
@@ -521,6 +707,24 @@ namespace LarpSlop
                 {
                     Usage u = Measure(Path.Combine(root, "none"));
                     return u.Total == 0 && u.Error == null ? null : "total " + u.Total + ", error " + u.Error;
+                });
+                must("old caches deleted: larp's parts and program images gone, the player's own files kept", delegate
+                {
+                    string c = cache("drop");
+                    Put(Path.Combine(c, @"images\larp-image-ab12.dll"), 700);
+                    Put(Path.Combine(c, @"images\own.txt"), 5);
+                    Put(Path.Combine(c, @"dstorage\d.bin"), 40);
+                    if (!DropCaches(c)) return "said not all went";
+                    if (Directory.Exists(Path.Combine(c, "pipelines")) || Directory.Exists(Path.Combine(c, "shaders")) || Directory.Exists(Path.Combine(c, "dstorage")))
+                        return "a part is still there";
+                    if (File.Exists(Path.Combine(c, @"images\larp-image-ab12.dll"))) return "the program image is still there";
+                    if (!File.Exists(Path.Combine(c, @"images\own.txt")) || !File.Exists(Path.Combine(c, "mine.txt")) || !File.Exists(Path.Combine(c, @"other\keep.bin")))
+                        return "the player's own files were touched";
+                    return Measure(c).Total == 0 ? null : "measured " + Measure(c).Total + " after";
+                });
+                must("old caches deleted: a folder not there is nothing to do", delegate
+                {
+                    return DropCaches(Path.Combine(root, "none-drop")) && !Directory.Exists(Path.Combine(root, "none-drop")) ? null : "failed or made the folder";
                 });
 
                 must("moved: copied, checked, committed, the old files gone and the player's own kept", delegate
@@ -667,6 +871,22 @@ namespace LarpSlop
                     if (Make(c, Path.Combine(root, "k-none"), new[] { Path.Combine(root, @"k-none\profile") }, plenty).Refused == null) return "around taken";
                     return null;
                 });
+                must("refused: Windows, Program Files, the user folder and the folder above it (nothing made there)", delegate
+                {
+                    string c = cache("sys"), tag = "larpslop-move-test-" + Guid.NewGuid().ToString("N");
+                    string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    const string want = "That is a Windows or Program Files folder, or your user folder. Make a new folder for the caches.";
+                    foreach (string to in new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), tag),
+                                                  Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), tag),
+                                                  profile, Path.GetDirectoryName(profile) })
+                    {
+                        Plan p = Make(c, to, null, plenty);
+                        if (p.Refused != want) return to + ": " + (p.Refused ?? "taken");
+                        if (to.EndsWith(tag, StringComparison.Ordinal) && Directory.Exists(to)) return "a refused plan made " + to;
+                    }
+                    // (a folder in the user's own, as larp's default cache is, stays allowed)
+                    return Make(c, Path.Combine(root, "sys-to"), null, plenty).Refused == null ? null : "a folder in the user's own refused";
+                });
                 must("refused: inside larp's source tree", delegate
                 {
                     string c = cache("l"), tree = Path.Combine(root, "l-tree");
@@ -693,6 +913,107 @@ namespace LarpSlop
                     Plan p = Make(c, Path.Combine(root, "n-to"), null, plenty);
                     if (p.Refused == null) return "taken";
                     return File.Exists(Path.Combine(elsewhere, "big.bin")) ? null : "the link's target was touched";
+                });
+
+                must("images: larp's program images measured and moved, the player's own files in images kept", delegate
+                {
+                    string c = cache("img"), to = Path.Combine(root, "img-to");
+                    Put(Path.Combine(c, @"images\larp-image-0123456789abcdef.dll"), 4000);
+                    Put(Path.Combine(c, @"images\plain-saves\larp-image-fedcba9876543210.dll"), 6000);
+                    Put(Path.Combine(c, @"images\photo.jpg"), 700);
+                    Put(Path.Combine(c, @"images\holiday\beach.jpg"), 800);
+                    Usage u = Measure(c);
+                    if (u.Bytes["images"] != 10000 || u.Total != 19234 || u.Files != 5) return "measured " + u.Bytes["images"] + ", total " + u.Total + ", files " + u.Files;
+                    Plan p = Make(c, to, null, plenty);
+                    if (p.Refused != null) return "refused: " + p.Refused;
+                    Outcome o = Run(p, quiet, delegate { return null; });
+                    if (!o.Ok) return "failed: " + o.Error;
+                    if (o.Left != null) return "said the old copy wasn't all deleted";
+                    if (!Content(Path.Combine(to, @"images\plain-saves\larp-image-fedcba9876543210.dll"), 6000) || !Content(Path.Combine(to, @"images\larp-image-0123456789abcdef.dll"), 4000))
+                        return "images not moved";
+                    if (File.Exists(Path.Combine(to, @"images\photo.jpg")) || Directory.Exists(Path.Combine(to, @"images\holiday"))) return "the player's own files were copied";
+                    if (!Content(Path.Combine(c, @"images\photo.jpg"), 700) || !Content(Path.Combine(c, @"images\holiday\beach.jpg"), 800)) return "the player's own files were touched";
+                    return File.Exists(Path.Combine(c, @"images\larp-image-0123456789abcdef.dll")) || Directory.Exists(Path.Combine(c, @"images\plain-saves")) ? "old images left" : null;
+                });
+
+                must("room counted in the target drive's clusters (128 KB on a large exFAT drive)", delegate
+                {
+                    string c = cache("cl");
+                    SpaceOf coarse = delegate (string at, out long free, out long size, out long cluster) { free = Headroom + 20000; size = 2L << 40; cluster = 128 << 10; };
+                    SpaceOf fine = delegate (string at, out long free, out long size, out long cluster) { free = Headroom + 20000; size = 2L << 40; cluster = 4096; };
+                    SpaceOf unknown = delegate (string at, out long free, out long size, out long cluster) { free = Headroom + 20000; size = 2L << 40; cluster = -1; };
+                    Plan big = Make(c, Path.Combine(root, "cl-to"), null, coarse), small = Make(c, Path.Combine(root, "cl-to"), null, fine), told = Make(c, Path.Combine(root, "cl-to"), null, unknown);
+                    if (big.Refused == null || big.Need != 3 * (128 << 10) + Headroom) return "128 KB clusters: need " + big.Need + ", refused " + big.Refused;
+                    if (small.Refused != null || small.Need != 16384 + Headroom) return "4 KB clusters: need " + small.Need + ", refused " + small.Refused;
+                    if (told.Refused != null || told.Cluster != 4096) return "an unknown cluster: " + told.Cluster;
+                    long driveFree, driveSize, driveCluster;
+                    Space(root, out driveFree, out driveSize, out driveCluster);
+                    return driveFree > 0 && driveCluster >= 512 && (driveCluster & (driveCluster - 1)) == 0 ? null : "this drive's cluster read as " + driveCluster;
+                });
+
+                must("a move ended halfway: its copy, and only that, deleted before the next", delegate
+                {
+                    string c = cache("u"), to = Path.Combine(root, "u-to");
+                    Put(Path.Combine(to, @"pipelines\a.bin"), 100);
+                    Put(Path.Combine(to, @"shaders\old.dxil"), 50);
+                    File.WriteAllText(Path.Combine(to, Marker), MarkerText + " The original folder is still in use.\r\n");
+                    Plan p = Make(c, to, null, plenty);
+                    if (p.Refused != null) return "refused: " + p.Refused;
+                    if (!p.Unfinished || p.UnfinishedBytes != 150) return "unfinished " + p.Unfinished + ", " + p.UnfinishedBytes + " bytes";
+                    Outcome o = Run(p, quiet, delegate { return null; });
+                    if (!o.Ok) return "failed: " + o.Error;
+                    if (!Content(Path.Combine(to, @"pipelines\a.bin"), 3000) || File.Exists(Path.Combine(to, @"shaders\old.dxil")) || File.Exists(Path.Combine(to, Marker)))
+                        return "the old copy is still in the target";
+                    return Directory.Exists(Path.Combine(c, "pipelines")) ? "the source's parts are still there" : null;
+                });
+                must("refused: a marked folder holding anything else, a folder with parts but no marker, another file of that name", delegate
+                {
+                    string c = cache("v"), mixed = Path.Combine(root, "v-mixed"), bare = Path.Combine(root, "v-bare"), other = Path.Combine(root, "v-other");
+                    Put(Path.Combine(mixed, @"pipelines\a.bin"), 10);
+                    Put(Path.Combine(mixed, "notes.txt"), 10);
+                    File.WriteAllText(Path.Combine(mixed, Marker), MarkerText);
+                    Put(Path.Combine(bare, @"shaders\s.dxil"), 10);
+                    Put(Path.Combine(other, @"pipelines\a.bin"), 10);
+                    File.WriteAllText(Path.Combine(other, Marker), "my own notes");
+                    if (Make(c, mixed, null, plenty).Refused == null) return "a marked folder with a file of the player's taken";
+                    if (Make(c, bare, null, plenty).Refused == null) return "parts with no marker taken";
+                    if (Make(c, other, null, plenty).Refused == null) return "another file called " + Marker + " taken";
+                    return File.Exists(Path.Combine(mixed, "notes.txt")) && File.Exists(Path.Combine(mixed, @"pipelines\a.bin")) && File.Exists(Path.Combine(bare, @"shaders\s.dxil")) ? null : "touched";
+                });
+
+                must("stopped during the copy: undone, nothing committed, the source as it was", delegate
+                {
+                    string c = cache("w"), to = Path.Combine(root, "w-to");
+                    Plan p = Make(c, to, null, plenty);
+                    if (p.Refused != null) return "refused: " + p.Refused;
+                    int asked = 0;
+                    bool committed = false;
+                    Outcome o = Run(p, quiet, delegate { committed = true; return null; }, delegate { return ++asked > 1; });
+                    if (o.Ok || committed || !o.Undone) return "outcome " + o.Ok + "/" + committed + "/" + o.Undone + "/" + o.Error;
+                    if (Directory.Exists(to)) return "the target is still there";
+                    return Content(Path.Combine(c, @"pipelines\sub\b.bin"), 5000) && Content(Path.Combine(c, @"shaders\s.dxil"), 1234) ? null : "the source changed";
+                });
+
+                must("the pipelines folder as larp finds it: the Extra switch, then settings.ini, then the cache's own", delegate
+                {
+                    string c = Path.Combine(root, "x-cache"), own = Path.Combine(c, "pipelines"), larp = Path.Combine(root, "x-larp");
+                    string[][] cases = {
+                        new[] { null, null, own }, new[] { @"D:\pso", null, @"D:\pso" }, new[] { null, @"E:\larp\pipelines", @"E:\larp\pipelines" },
+                        new[] { @"D:\pso", @"E:\larp\pipelines", @"D:\pso" }, new[] { "", @"E:\larp\pipelines", @"E:\larp\pipelines" },
+                        new[] { null, "", own }, new[] { null, "   ", own }, new[] { null, "Default", own }, new[] { null, "\"\"", own },
+                        new[] { @"D:\pso", "default", @"D:\pso" }, new[] { null, "  \"E:\\my cache\\pipelines\" ", @"E:\my cache\pipelines" },
+                        new[] { null, "pso", Path.Combine(larp, "pso") }, new[] { @"D:\pso\", null, @"D:\pso" },
+                    };
+                    foreach (string[] k in cases)
+                    {
+                        string got = PipelinesAt(c, k[0], k[1], larp);
+                        if (got != k[2]) return "env " + (k[0] ?? "(none)") + ", setting " + (k[1] ?? "(none)") + ": " + got;
+                    }
+                    string elsewhere = Path.Combine(root, "x-pso");
+                    Put(Path.Combine(elsewhere, "p.bin"), 2500);
+                    Put(Path.Combine(own, "stale.bin"), 10);
+                    Usage u = Measure(c, elsewhere), here = Measure(c);
+                    return u.Bytes["pipelines"] == 2500 && here.Bytes["pipelines"] == 10 ? null : "measured " + u.Bytes["pipelines"] + " / " + here.Bytes["pipelines"];
                 });
             }
             catch (Exception e) { failures.Add("cache move: the fixtures: " + e.Message); count++; }

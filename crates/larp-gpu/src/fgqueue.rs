@@ -1,4 +1,4 @@
-//! A queue of its own for the swap chain when starting with FSR 2x
+//! A queue of its own for the swap chain when starting with FSR 2x or hybrid 4x
 //! (`LARP_FG_PRESENT_QUEUE=0` disables it, read once,
 //! where the swap chain is made, `crate::host`).
 //!

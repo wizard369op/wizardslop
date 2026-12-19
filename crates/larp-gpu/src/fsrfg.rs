@@ -52,7 +52,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 /// the first output. The runtime takes a distinct output target for each
 /// frame a generation is asked for (`frame-interpolation-api.md`); only the
 /// first is given here, and nothing of the runtime's is asked for or said
-/// to offer more. [`crate::dlssfg`] offers FSR no more than this.
+/// to offer more. In hybrid mode a separate pass supplies both quarter frames.
 pub(crate) const GENERATED: u32 = 1;
 
 /// `FfxApiBackbufferTransferFunction`.

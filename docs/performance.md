@@ -182,4 +182,4 @@ A GPU removal report distinguishes missing progress counters from a zero
 count. A queued pipeline may have been waiting to run. The last recorded
 frame-generation transition is a timing clue and does not establish a cause.
 When reporting a problem, include the affected session, the last action
-before it happened and whether you can repeat it with **Safe launch**.
+before it happened and whether you can repeat it with **Safe start**.

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the LARPSLOP contributors. GPL-3.0-or-later.
 using System;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -54,7 +55,11 @@ namespace LarpSlop
             IFileDialog d = (IFileDialog)new FileOpenDialogObject();
             try
             {
-                d.SetOptions(0x20 | 0x40 | 0x800);    // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+                // the dialog's own defaults kept, and FOS_NOCHANGEDIR | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+                // (no current directory left on the folder: a USB stick picked from stays removable)
+                uint options;
+                d.GetOptions(out options);
+                d.SetOptions(options | 0x8 | 0x20 | 0x40 | 0x800);
                 d.SetTitle(title);
                 d.SetOkButtonLabel(ok);
                 if (!string.IsNullOrEmpty(start) && Directory.Exists(start))
@@ -110,23 +115,59 @@ namespace LarpSlop
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Program.PrivateTest ? "LARPSLOP - Launcher test.lnk" : "LARPSLOP.lnk"); }
         }
 
+        // Why the last MakeShortcut failed, in words for the page (null: it worked); launcher.log has the exception.
+        public static string ShortcutError;
+
         public static bool MakeShortcut(string exe)
         {
+            IShellLinkW link = null;
             try
             {
-                IShellLinkW link = (IShellLinkW)new ShellLinkObject();
+                link = (IShellLinkW)new ShellLinkObject();
                 link.SetPath(exe);
                 link.SetWorkingDirectory(Path.GetDirectoryName(exe));
                 link.SetIconLocation(exe, 0);
                 link.SetDescription("LARPSLOP: settings and start");
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(ShortcutPath, false);
-                Marshal.ReleaseComObject(link);
+                ShortcutError = null;
                 return true;
             }
-            catch (Exception) { return false; }
+            catch (Exception e)
+            {
+                string code = "0x" + ((uint)Marshal.GetHRForException(e)).ToString("X8", CultureInfo.InvariantCulture);
+                LauncherLog.Write("shortcut: not made at " + Places.Short(ShortcutPath) + ": " + e.GetType().Name + " " + code + " " + e.Message);
+                ShortcutError = e is UnauthorizedAccessException || code == "0x80070005"
+                    ? "Windows didn't let LARPSLOP save a shortcut on your Desktop. Controlled folder access in Windows Security can block this."
+                    : "The shortcut couldn't be made (" + code + "). launcher.log has the details.";
+                return false;
+            }
+            finally { if (link != null) Marshal.ReleaseComObject(link); }
         }
 
-        public static void RemoveShortcut() { try { File.Delete(ShortcutPath); } catch (Exception) { } }
+        // Whether the desktop shortcut is there and starts `exe` (one left by a copy in another folder starts that
+        // copy). A shortcut that cannot be read counts when it is there.
+        public static bool ShortcutStarts(string exe)
+        {
+            string at = ShortcutPath;
+            if (!File.Exists(at)) return false;
+            IShellLinkW link = null;
+            try
+            {
+                link = (IShellLinkW)new ShellLinkObject();
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(at, 0 /* STGM_READ */);
+                StringBuilder target = new StringBuilder(1024);
+                link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+                return string.Equals(Path.GetFullPath(target.ToString()), Path.GetFullPath(exe), StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return true; }
+            finally { if (link != null) Marshal.ReleaseComObject(link); }
+        }
+
+        public static void RemoveShortcut()
+        {
+            try { File.Delete(ShortcutPath); }
+            catch (Exception e) { LauncherLog.Write("shortcut: not removed: " + e.GetType().Name + " " + e.Message); }
+        }
 
         // ---- the title bar in the page's colours (Windows 11; Windows 10 keeps its own) ----
 

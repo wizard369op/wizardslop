@@ -12,7 +12,7 @@
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
-//! Hidden, a present reads one atomic here. Shown, each of the title's
+//! Hidden, a frame updates the counter and checks the toggle. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
 //! second the panel is made anew from counts kept elsewhere: atomics, the
 //! frame line's per-second figures ([`second`]) and the system's memory
@@ -50,6 +50,75 @@ pub fn toggle() {
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static GAME_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Include regular presents and frames the generator hands back to the
+/// caller. A Present call says nothing about scan-out or pictures made
+/// inside a vendor's swap chain. Never infer a rate from a multiplier.
+#[derive(Clone, Copy)]
+struct RateSample {
+    at: std::time::Instant,
+    game: u64,
+    presents: u64,
+    mode: (Option<crate::dlssfg::Generator>, u32, bool),
+}
+
+impl RateSample {
+    fn since(self, previous: &mut Option<Self>) -> Option<(f64, f64)> {
+        let first = *previous.get_or_insert(self);
+        if first.mode != self.mode {
+            *previous = Some(self);
+            return None;
+        }
+        let elapsed = self.at.saturating_duration_since(first.at);
+        if elapsed < std::time::Duration::from_secs(5) {
+            return None;
+        }
+        *previous = Some(self);
+        let seconds = elapsed.as_secs_f64();
+        Some((
+            self.game.wrapping_sub(first.game) as f64 / seconds,
+            self.presents.wrapping_sub(first.presents) as f64 / seconds,
+        ))
+    }
+}
+
+fn report_rates() {
+    // The host samples once a second even with the panel hidden. No
+    // per-frame lock or additional GPU query is needed.
+    static PREVIOUS: std::sync::Mutex<Option<RateSample>> = std::sync::Mutex::new(None);
+    let sample = RateSample {
+        at: std::time::Instant::now(),
+        game: GAME_FRAMES.load(Ordering::Relaxed),
+        presents: PRESENTS.load(Ordering::Relaxed),
+        mode: (crate::dlssfg::running(), crate::dlssfg::generated_each(), crate::xefg::wants_inputs()),
+    };
+    let rates = sample.since(&mut PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some((game, presents)) = rates {
+        tracing::info!("frame generation rates: game {game:.1} fps, present calls {presents:.1}/s");
+    }
+}
+
+#[test]
+fn rates_include_direct_frames_and_restart_after_a_mode_change() {
+    let start = std::time::Instant::now();
+    let mut previous = None;
+    let mut sample = RateSample { at: start, game: 100, presents: 100, mode: (None, 0, false) };
+    assert_eq!(sample.since(&mut previous), None);
+    sample.at += std::time::Duration::from_secs(5);
+    sample.game += 150;
+    sample.presents += 150;
+    assert_eq!(sample.since(&mut previous), Some((30.0, 30.0)));
+    sample.mode = (Some(crate::dlssfg::Generator::Fsr), 1, false);
+    sample.at += std::time::Duration::from_secs(5);
+    assert_eq!(sample.since(&mut previous), None);
+    sample.at += std::time::Duration::from_secs(4);
+    assert_eq!(sample.since(&mut previous), None);
+    sample.at += std::time::Duration::from_secs(1);
+    sample.game += 150;
+    sample.presents += 295;
+    assert_eq!(sample.since(&mut previous), Some((30.0, 59.0)));
+}
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
@@ -64,6 +133,7 @@ static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    report_rates();
     BUSY.store(
         (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
         Ordering::Relaxed,
@@ -123,6 +193,7 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        super::GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
         if toggles() % 2 == 0 {
             return;
         }
@@ -299,6 +370,7 @@ mod sampler {
             return Some(("XeSS paused".to_owned(), Tone::Dim));
         }
         match (crate::dlssfg::running(), crate::dlssfg::generated_each()) {
+            (Some(crate::dlssfg::Generator::Fsr), 3) => Some(("FSR hybrid 4x".to_owned(), Tone::Rgb(GENERATED))),
             (Some(generator), each) if each > 0 => Some((format!("{} {}x", generator.name(), each + 1), Tone::Rgb(GENERATED))),
             _ => None,
         }

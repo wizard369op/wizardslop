@@ -20,8 +20,8 @@
     <div class="mark" id="mark" role="img" aria-label="LARPSLOP"></div>
     <nav class="tools" aria-label="Tools">
       <span class="upd-slot" id="upd"></span>
-      <button class="ib" type="button" data-act="drawer" data-drawer="settings" aria-controls="d-settings" aria-expanded="false" aria-label="Settings"><span class="ib-ic" data-icon="sliders"></span><span class="tip" aria-hidden="true">Settings</span></button>
-      <button class="ib" type="button" data-act="drawer" data-drawer="log" aria-controls="d-log" aria-expanded="false" aria-label="Log"><span class="ib-ic" data-icon="log"></span><span class="tip" aria-hidden="true">Log</span></button>
+      <button class="ib lab" type="button" data-act="drawer" data-drawer="settings" aria-controls="d-settings" aria-expanded="false" aria-keyshortcuts="Control+,"><span class="ib-ic" data-icon="sliders"></span><span>Settings</span><span class="tip" aria-hidden="true"><kbd>Ctrl+,</kbd></span></button>
+      <button class="ib lab" type="button" data-act="drawer" data-drawer="log" aria-controls="d-log" aria-expanded="false" aria-keyshortcuts="Control+L"><span class="ib-ic" data-icon="log"></span><span>Log</span><span class="tip" aria-hidden="true"><kbd>Ctrl+L</kbd></span></button>
     </nav>
   </header>
 
@@ -43,14 +43,17 @@
 <!-- Fixed title artwork, paired with the home wordmark. -->
 <template id="settings-title"><svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" viewBox="-85 -85 3972 1008"><path fill="#fff" stroke="#060611" stroke-width="158" stroke-linejoin="round" paint-order="stroke" d="M363 639C432 639 467 613 467 560V319C467 266 432 240 363 240H210C209 240 208 239 208 238V162C208 161 209 160 210 160H257C258 160 259 161 259 162V199H467V81C467 27 432 0 363 0H104C35 0 0 27 0 81V319C0 373 35 400 104 400H257C258 400 259 401 259 402V478C259 479 258 480 257 480H210C209 480 208 479 208 478V440H0V560C0 613 35 639 104 639ZM868 639V480H723V400H865V240H723V160H867V0H515V639ZM1330 639C1399 639 1434 613 1434 560V240H1227V478C1227 479 1226 480 1225 480H1177C1176 480 1175 479 1175 478V199H1434V41H1175V0H967V41H916V199H967V560C967 613 1002 639 1071 639ZM1896 639C1965 639 2000 613 2000 560V240H1793V478C1793 479 1792 480 1791 480H1743C1742 480 1741 479 1741 478V199H2000V41H1741V0H1533V41H1482V199H1533V560C1533 613 1568 639 1637 639ZM2256 639V0H2048V639ZM3287 838V679H2773C2772 679 2771 678 2771 677V81C2771 27 2736 0 2667 0C2599 0 2547 14 2512 41V0H2304V639H2512V162C2512 161 2513 160 2514 160H2561C2562 160 2563 161 2563 162V759C2563 812 2598 838 2668 838ZM3287 639V248H3079V480H3030C3029 480 3028 479 3028 478V162C3028 161 3029 160 3030 160H3077C3078 160 3079 161 3079 162V189H3287V81C3287 27 3252 0 3183 0H2924C2855 0 2820 27 2820 81V560C2820 613 2855 639 2924 639ZM3698 639C3767 639 3802 613 3802 560V319C3802 266 3767 240 3698 240H3545C3544 240 3543 239 3543 238V162C3543 161 3544 160 3545 160H3592C3593 160 3594 161 3594 162V199H3802V81C3802 27 3767 0 3698 0H3439C3370 0 3335 27 3335 81V319C3335 373 3370 400 3439 400H3592C3593 400 3594 401 3594 402V478C3594 479 3593 480 3592 480H3545C3544 480 3543 479 3543 478V440H3335V560C3335 613 3370 639 3439 639Z"/></svg></template>
 
-<!-- the one dialog: confirmations (stop the game, clear a cache) and the export -->
+<!-- the one dialog: confirmations (stop the game, clear a cache) and the export. The title and the buttons stay in view;
+     the words between them scroll -->
 <div class="modal" id="modal" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-h" aria-describedby="dlg-lead" tabindex="-1">
     <h2 class="dlg-h" id="dlg-h"></h2>
-    <p class="dlg-lead" id="dlg-lead"></p>
-    <div class="dlg-body" id="dlg-body"></div>
+    <div class="dlg-scroll" id="dlg-scroll">
+      <p class="dlg-lead" id="dlg-lead"></p>
+      <div class="dlg-body" id="dlg-body"></div>
+    </div>
     <footer class="dlg-foot">
-      <button class="btn quiet" type="button" id="dlg-no"></button>
+      <button class="btn" type="button" id="dlg-no"></button>
       <button class="btn" type="button" id="dlg-yes"></button>
     </footer>
   </div>

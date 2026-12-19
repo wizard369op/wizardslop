@@ -17,7 +17,9 @@
 // the folder is touched, nor anything outside it: the saves, settings, logs and caches are in %LOCALAPPDATA%.
 //
 // A newer release whose signature is bad (checked against the zip GitHub lists before downloading, when it lists one) is
-// remembered and passed over for the next older one: a bad upload never blocks a good release.
+// remembered and passed over for the next older one: a bad upload never blocks a good release. One whose signature is
+// good but that could not be made ready on this PC (the disk full, an antivirus holding or taking a file) is tried
+// again by "Check now", or by the checks that come by themselves a day later: it is not downloaded at every start.
 //
 // Not updated in place: a launcher built from the source (larp.exe not beside it, or in larp's source tree; git
 // updates that), and a folder Windows does not let it write in (Program Files). There a newer version is only said,
@@ -50,6 +52,10 @@ namespace LarpSlop
     // A release the updater would not take (its signature, its zip's contents); said as it is.
     class Refused : Exception { public Refused(string why) : base(why) { } }
 
+    // A newer release not unpacked because the update already ready could not be set aside (a file of it held): that
+    // one stays ready, and the newer one is not counted as failed on this PC. Said as it is.
+    class EarlierHeld : Exception { public EarlierHeld(string why, Exception inner) : base(why, inner) { } }
+
     static class Updates
     {
 #if UPDATETEST
@@ -62,6 +68,8 @@ namespace LarpSlop
         static readonly string[][] Keys = { new string[] { Environment.GetEnvironmentVariable("LARPSLOP_TEST_KEY") ?? "", "AQAB" } };
 #else
         const string Repo = "wizard369op/wizardslop";
+        // (GitHub's API without a sign-in: about 60 asks an hour from one address. A 403 or 429 is said, and the next
+        // check asks again; there is no second route)
         const string Api = "https://api.github.com/repos/" + Repo + "/releases?per_page=30";
         const string Pages = "https://github.com/" + Repo + "/releases/";
         const string Downloads = Pages + "download/";
@@ -80,7 +88,8 @@ namespace LarpSlop
         const string TagPrefix = "larpslop-";
         public const string Staging = ".larpslop-update", Backup = ".larpslop-old";
         // where an update's zip is downloaded to (and deleted from once it is unpacked)
-        public static readonly string Folder = Path.Combine(Places.Home, "updates");
+        // Resolve only after the single launcher has selected the profile.
+        public static string Folder { get { return Path.Combine(Places.Home, "updates"); } }
         const long MaxZip = 512L << 20, MaxUnpacked = 2L << 30;
         const int MaxList = 4 << 20, MaxSig = 4096;
 
@@ -240,7 +249,7 @@ namespace LarpSlop
             {
                 byte[] buf = new byte[16384];
                 int n;
-                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                while ((n = Receive(s, buf)) > 0)
                 {
                     if (m.Length + n > max) throw new InvalidDataException("GitHub's answer is larger than LARPSLOP takes");
                     m.Write(buf, 0, n);
@@ -251,6 +260,14 @@ namespace LarpSlop
 
         public static string Releases() { return Fetch(Api, "application/vnd.github+json", MaxList); }
 
+        // A read from the network. A connection lost while the answer comes in is the network's fault and said so (Say
+        // reads any other IOException as the disk's).
+        static int Receive(Stream s, byte[] buf)
+        {
+            try { return s.Read(buf, 0, buf.Length); }
+            catch (IOException e) { throw new WebException(e.Message, e, WebExceptionStatus.ConnectionClosed, null); }
+        }
+
         // ---------------------------------------------------------------- the releases' notes
 
         // The most of a release's notes kept and shown (its body on the releases page; Markdown).
@@ -258,7 +275,8 @@ namespace LarpSlop
         const int NotesKept = 24;
 
         // Every listed release's notes by version (drafts left out): its body, at most NotesMost characters, "\n" lines.
-        // Text only: the page shows it through its own small Markdown reader, which makes no links and no HTML.
+        // Text only: the page shows it through its own small Markdown reader, which makes no links and no HTML. Not
+        // signed (the signature covers the zip): whoever can edit the releases page can change what it says.
         public static Dictionary<string, string> NotesOf(string json)
         {
             Dictionary<string, string> d = new Dictionary<string, string>();
@@ -355,7 +373,7 @@ namespace LarpSlop
                     long got = 0;
                     DateTime said = DateTime.MinValue;
                     int n;
-                    while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                    while ((n = Receive(s, buf)) > 0)
                     {
                         got += n;
                         if (got > MaxZip || (of > 0 && got > of)) throw new Refused("the download is larger than the releases page gives");
@@ -364,7 +382,7 @@ namespace LarpSlop
                         if ((DateTime.UtcNow - said).TotalMilliseconds >= 250) { said = DateTime.UtcNow; progress(got, of); }
                     }
                     h.TransformFinalBlock(buf, 0, 0);
-                    if (of > 0 && got != of) throw new IOException("the download ended early");
+                    if (of > 0 && got != of) throw new WebException("the download ended early", WebExceptionStatus.ConnectionClosed);
                     progress(got, of);
                     hex = Hex(h.Hash);
                 }
@@ -429,54 +447,96 @@ namespace LarpSlop
 
         // ---------------------------------------------------------------- the zip, staged
 
-        // The zip's LARPSLOP folder into <install>\.larpslop-update\files, checked as it goes: every entry inside that
-        // folder (no "..", no drive, no name Windows would change), larpslop.exe and larp.exe in it, and the launcher
-        // the version the release says; then ready.json beside it, last. An earlier staging is replaced.
+        // The zip's LARPSLOP folder into <install>\.larpslop-update\files, checked as it goes: the zip the one whose
+        // SHA-256 is `sha256`, every entry inside that folder (no "..", no drive, no name Windows would change),
+        // larpslop.exe and larp.exe in it, and the launcher the version the release says; then ready.json beside it,
+        // last (with how many files and bytes were unpacked, for Apply). It is unpacked into .larpslop-update.new
+        // first and takes the place of an earlier staging only once it is whole: one that fails is deleted and an
+        // update already ready stays as it was.
         public static void Unpack(string zip, string install, string version, string sha256)
         {
-            string stage = Path.Combine(install, Staging), files = Path.Combine(stage, "files");
-            Wipe(stage);
-            Directory.CreateDirectory(files);
-            Hide(stage);
-            string root = Path.GetFullPath(files).TrimEnd('\\') + "\\";
-            long total = 0;
-            using (FileStream f = File.OpenRead(zip))
-            using (ZipArchive a = new ZipArchive(f, ZipArchiveMode.Read))
+            string stage = Path.Combine(install, Staging), next = stage + Next, files = Path.Combine(next, "files");
+            Wipe(next);
+            try
             {
-                foreach (ZipArchiveEntry e in a.Entries)
+                Directory.CreateDirectory(files);
+                Hide(next);
+                string root = Path.GetFullPath(files).TrimEnd('\\') + "\\";
+                long total = 0, count = 0;
+                // (opened once, so nothing can write to it until it is unpacked, and hashed again through that handle:
+                // the bytes unpacked are the bytes whose signature was checked)
+                using (FileStream f = new FileStream(zip, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
-                    string rel = Inside(e.FullName);
-                    if (rel == null) continue;                    // (the LARPSLOP folder itself)
-                    string to = Path.GetFullPath(Path.Combine(files, rel.TrimEnd('/').Replace('/', '\\')));
-                    if (!to.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new Refused("the zip names a file outside its LARPSLOP folder");
-                    if (rel.EndsWith("/", StringComparison.Ordinal)) { Directory.CreateDirectory(to); continue; }
-                    Directory.CreateDirectory(Path.GetDirectoryName(to));
-                    using (Stream s = e.Open())
-                    using (FileStream o = new FileStream(to, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (SHA256 h = SHA256.Create())
+                        if (!string.Equals(Hex(h.ComputeHash(f)), sha256, StringComparison.OrdinalIgnoreCase))
+                            throw new Refused("the downloaded zip changed on the disk before it was unpacked");
+                    f.Position = 0;
+                    using (ZipArchive a = new ZipArchive(f, ZipArchiveMode.Read))
                     {
-                        byte[] buf = new byte[81920];
-                        int n;
-                        while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                        foreach (ZipArchiveEntry e in a.Entries)
                         {
-                            total += n;
-                            if (total > MaxUnpacked) throw new Refused("the zip unpacks to more than LARPSLOP takes");
-                            o.Write(buf, 0, n);
+                            string rel = Inside(e.FullName);
+                            if (rel == null) continue;                    // (the LARPSLOP folder itself)
+                            string to = Path.GetFullPath(Path.Combine(files, rel.TrimEnd('/').Replace('/', '\\')));
+                            if (!to.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new Refused("the zip names a file outside its LARPSLOP folder");
+                            if (rel.EndsWith("/", StringComparison.Ordinal)) { Directory.CreateDirectory(to); continue; }
+                            Directory.CreateDirectory(Path.GetDirectoryName(to));
+                            using (Stream s = e.Open())
+                            using (FileStream o = new FileStream(to, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            {
+                                byte[] buf = new byte[81920];
+                                int n;
+                                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    total += n;
+                                    if (total > MaxUnpacked) throw new Refused("the zip unpacks to more than LARPSLOP takes");
+                                    o.Write(buf, 0, n);
+                                }
+                                o.Flush(true);           // (on the disk before ready.json says it is: a power cut keeps no half files)
+                            }
+                            count++;
                         }
-                        o.Flush(true);           // (on the disk before ready.json says it is: a power cut keeps no half files)
                     }
                 }
+                string launcher = Path.Combine(files, "larpslop.exe");
+                if (!File.Exists(launcher) || !File.Exists(Path.Combine(files, "larp.exe"))) throw new Refused("the zip has no larpslop.exe or no larp.exe in its LARPSLOP folder");
+                // (a launcher that says another version would find this release newer again at every start)
+                string says = FileVersionInfo.GetVersionInfo(launcher).ProductVersion;
+                if (says != version) throw new Refused("the release " + version + " holds a launcher that says it is " + (string.IsNullOrEmpty(says) ? "no version" : says));
+                Dictionary<string, object> ready = new Dictionary<string, object>();
+                ready["version"] = version;
+                ready["sha256"] = sha256;
+                ready["at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                ready["files"] = count;
+                ready["bytes"] = total;
+                WriteFlushed(Path.Combine(next, "ready.json"), Json.Write(ready));
+                // the earlier staging renamed aside whole, this one moved into its place, and only then the earlier one
+                // deleted: a file of it held (a scanner) leaves it ready as it was, never half deleted (EarlierHeld)
+                string earlier = stage + Earlier;
+                if (Directory.Exists(stage))
+                {
+                    try { Wipe(earlier); Move(stage, earlier); }
+                    catch (Exception e)
+                    {
+                        Log("update: the update ready before could not be set aside (" + e.Message + "), so it stays and " + version + " is not unpacked");
+                        throw new EarlierHeld(version + " wasn’t unpacked because a file of the update downloaded before is in use, perhaps by a virus scanner", e);
+                    }
+                }
+                try { Move(next, stage, 25); }    // (a scanner may still be reading the new files: a few seconds)
+                catch (Exception)
+                {
+                    if (Directory.Exists(earlier) && !Directory.Exists(stage)) try { Move(earlier, stage); } catch (Exception) { }     // (else Tidy)
+                    throw;
+                }
+                try { Wipe(earlier); } catch (Exception) { }      // (else Tidy, at the next start)
             }
-            string launcher = Path.Combine(files, "larpslop.exe");
-            if (!File.Exists(launcher) || !File.Exists(Path.Combine(files, "larp.exe"))) throw new Refused("the zip has no larpslop.exe or no larp.exe in its LARPSLOP folder");
-            // (a launcher that says another version would find this release newer again at every start)
-            string says = FileVersionInfo.GetVersionInfo(launcher).ProductVersion;
-            if (says != version) throw new Refused("the release " + version + " holds a launcher that says it is " + (string.IsNullOrEmpty(says) ? "no version" : says));
-            Dictionary<string, object> ready = new Dictionary<string, object>();
-            ready["version"] = version;
-            ready["sha256"] = sha256;
-            ready["at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-            WriteFlushed(Path.Combine(stage, "ready.json"), Json.Write(ready));
+            catch (Exception)
+            {
+                try { Wipe(next); } catch (Exception) { }      // (else Tidy, at the next start)
+                throw;
+            }
         }
+        const string Next = ".new", Earlier = ".old";
 
         static void WriteFlushed(string path, string text)
         {
@@ -506,8 +566,18 @@ namespace LarpSlop
         }
         static readonly char[] Bad = { ':', '*', '?', '"', '<', '>', '|', '\0' };
 
-        // a staged update dropped (it does not go in)
-        public static void Unstage(string install) { try { Wipe(Path.Combine(install, Staging)); } catch (Exception) { } }
+        // A staged update dropped (it does not go in). While an Apply stopped halfway is not undone (its journal there),
+        // only ready.json goes: the staging holds new files Recover still has to move out of the way.
+        public static void Unstage(string install)
+        {
+            string stage = Path.Combine(install, Staging);
+            try
+            {
+                if (File.Exists(Path.Combine(stage, Journal))) File.Delete(Path.Combine(stage, "ready.json"));
+                else Wipe(stage);
+            }
+            catch (Exception) { }
+        }
 
         // The version staged in this folder and ready (ready.json is written last), or null.
         public static string Staged(string install)
@@ -534,7 +604,16 @@ namespace LarpSlop
             version = Staged(install);
             if (version == null) return "no update is downloaded";
             string files = Path.Combine(install, Staging, "files"), journal = Path.Combine(install, Staging, Journal);
-            if (File.Exists(journal)) return "an update was stopped halfway and could not all be undone: unzip LARPSLOP again";
+            if (File.Exists(journal)) return "an update was stopped halfway and could not all be undone: extract the LARPSLOP ZIP again";
+            string missing;
+            try { missing = Missing(install, version); }
+            catch (Exception e) { return "LARPSLOP could not read the downloaded update (" + e.Message + ")"; }
+            if (missing != null)
+            {
+                Log("update: the staged " + version + " is no longer whole (" + missing + "), dropped");
+                Unstage(install);
+                return "the downloaded update changed since it was checked (" + missing + "), so it was dropped";
+            }
             string busy = InUse(install);
             if (busy != null) return busy;
             // (larpslop.exe last: a folder that will not move stops it before the launcher is touched)
@@ -552,9 +631,15 @@ namespace LarpSlop
                 List<string> plan = new List<string>();
                 plan.Add(Path.GetFileName(old));
                 foreach (string e in entries) plan.Add(Path.GetFileName(e));
-                WriteFlushed(journal, string.Join("\n", plan.ToArray()));
+                // (written beside it and renamed once on the disk: the journal is whole or not there, never empty)
+                WriteFlushed(journal + Next, string.Join("\n", plan.ToArray()));
+                File.Move(journal + Next, journal);
             }
-            catch (Exception e) { return "LARPSLOP could not write in its folder (" + e.Message + ")"; }
+            catch (Exception e)
+            {
+                try { File.Delete(journal + Next); } catch (Exception) { }
+                return "LARPSLOP could not write in its folder (" + e.Message + ")";
+            }
             List<KeyValuePair<string, string>> moved = new List<KeyValuePair<string, string>>();
             try
             {
@@ -588,6 +673,24 @@ namespace LarpSlop
         }
         const string Journal = "applying", Done = "done";
 
+        // What the staged update lacks to be the release it was checked as, or null: larpslop.exe and larp.exe, the
+        // launcher the version staged, and as many files and bytes as Unpack wrote (an antivirus may take a file days
+        // after it was checked). A ready.json from a launcher before this one gives no count: the first checks only.
+        static string Missing(string install, string version)
+        {
+            string stage = Path.Combine(install, Staging), files = Path.Combine(stage, "files"), launcher = Path.Combine(files, "larpslop.exe");
+            if (!File.Exists(launcher)) return "larpslop.exe is missing";
+            if (!File.Exists(Path.Combine(files, "larp.exe"))) return "larp.exe is missing";
+            if (FileVersionInfo.GetVersionInfo(launcher).ProductVersion != version) return "its larpslop.exe is not " + version;
+            Dictionary<string, object> ready = Json.Read(File.ReadAllText(Path.Combine(stage, "ready.json"), Encoding.UTF8));
+            long count = Long(ready, "files"), bytes = Long(ready, "bytes");
+            if (count <= 0) return null;
+            long n = 0, b = 0;
+            foreach (string f in Directory.GetFiles(files, "*", SearchOption.AllDirectories)) { n++; b += new FileInfo(f).Length; }
+            if (n < count) return count - n == 1 ? "one of its files is missing" : (count - n).ToString(CultureInfo.InvariantCulture) + " of its files are missing";
+            return n != count || b != bytes ? "its files changed" : null;
+        }
+
         // the launcher's log, but not from the self-test's own folder (its failures are made on purpose)
         static bool testing;
         static void Log(string text) { if (!testing) LauncherLog.Write(text); }
@@ -599,9 +702,18 @@ namespace LarpSlop
         {
             string stage = Path.Combine(install, Staging), journal = Path.Combine(stage, Journal), files = Path.Combine(stage, "files");
             if (!File.Exists(journal)) return null;
-            string[] plan;
-            try { plan = File.ReadAllText(journal, Encoding.UTF8).Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries); }
+            string text;
+            try { text = File.ReadAllText(journal, Encoding.UTF8); }
             catch (Exception e) { return "its journal could not be read (" + e.Message + ")"; }
+            // (nothing written in it: a power cut as it was made, before the first move, or as "done" took the plan's
+            // place, after the last; nothing to undo either way)
+            if (text.Trim('\0', ' ', '\t', '\r', '\n').Length == 0)
+            {
+                try { File.Delete(journal); } catch (Exception) { }
+                Log("update: an empty journal was let go");
+                return null;
+            }
+            string[] plan = text.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
             if (plan.Length == 1 && plan[0].Trim() == Done) { try { File.Delete(journal); } catch (Exception) { } return null; }
             Func<string, bool> plain = delegate (string n) { return n.Length > 0 && n.IndexOfAny(new char[] { '\\', '/', ':' }) < 0 && n != "." && n != ".."; };
             if (plan.Length == 0 || !plain(plan[0]) || !plan[0].StartsWith(Backup, StringComparison.OrdinalIgnoreCase))
@@ -639,6 +751,8 @@ namespace LarpSlop
 
         // larp.exe, or the D3D12 runtime it loads, running from this folder: Windows keeps a running program's files
         // from being opened for writing (nothing is written; a few tries, for a scanner that holds a file a moment).
+        // A file marked read-only (some unzip tools keep the mark) loses the mark: the update only renames it, and the
+        // mark would keep its old copy from being deleted later.
         static string InUse(string install)
         {
             foreach (string c in new string[] { "larp.exe", @"D3D12\D3D12Core.dll", @"D3D12\d3d12SDKLayers.dll" })
@@ -648,12 +762,37 @@ namespace LarpSlop
                 for (int i = 0; ; i++)
                 {
                     try { using (new FileStream(p, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } break; }
-                    catch (UnauthorizedAccessException) { return "Windows does not let LARPSLOP change " + c; }
-                    catch (IOException) { if (i >= 5) return "larp.exe is running from LARPSLOP's folder (" + c + " is in use)"; }
+                    catch (UnauthorizedAccessException)
+                    {
+                        if (Unmark(p)) continue;
+                        return "Windows does not let LARPSLOP change " + c;
+                    }
+                    catch (IOException e)
+                    {
+                        if (!File.Exists(p)) break;
+                        // (only a file another program has open is "in use"; anything else is said as it is)
+                        if (!Held(e)) return "Windows does not let LARPSLOP change " + c + " (" + e.Message + ")";
+                        if (i >= 5) return "larp.exe is running from LARPSLOP's folder (" + c + " is in use)";
+                    }
                     Thread.Sleep(300);
                 }
             }
             return null;
+        }
+        // (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION)
+        static bool Held(IOException e) { uint hr = (uint)e.HResult; return hr == 0x80070020u || hr == 0x80070021u; }
+
+        // A file's read-only mark taken off: true when it had one and it went. Never a link's.
+        static bool Unmark(string path)
+        {
+            try
+            {
+                FileAttributes a = File.GetAttributes(path);
+                if ((a & FileAttributes.ReadOnly) == 0 || (a & FileAttributes.ReparsePoint) != 0) return false;
+                File.SetAttributes(path, a & ~FileAttributes.ReadOnly);
+                return true;
+            }
+            catch (Exception) { return false; }
         }
 
         static string FreshBackup(string install)
@@ -661,7 +800,7 @@ namespace LarpSlop
             string old = Path.Combine(install, Backup);
             if (Directory.Exists(old))
             {
-                try { Directory.Delete(old, true); }
+                try { DropBackup(install, old); }
                 catch (Exception) { old += "-" + DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture); }
             }
             Directory.CreateDirectory(old);
@@ -669,18 +808,48 @@ namespace LarpSlop
             return old;
         }
 
-        // a file or a folder renamed (a few tries: a scanner may hold a new file a moment)
-        static void Move(string from, string to)
+        // A folder of old files (.larpslop-old*) deleted. What in it LARPSLOP's folder no longer has goes back first (an
+        // undo that did not finish, its journal since gone with its staging): only old files with a new one in their
+        // place are deleted. One that cannot go back keeps the whole folder (this throws).
+        static void DropBackup(string install, string dir)
         {
-            for (int i = 0; ; i++)
+            foreach (string e in Directory.GetFileSystemEntries(dir))
+            {
+                string name = Path.GetFileName(e), to = Path.Combine(install, name);
+                if (File.Exists(to) || Directory.Exists(to)) continue;
+                Move(e, to);
+                Log("update: " + name + " was missing and is put back from " + Path.GetFileName(dir));
+            }
+            try { Directory.Delete(dir, true); }
+            catch (Exception)
+            {
+                // (a file marked read-only, kept from the player's unzip: the marks go, then once more)
+                Writable(dir);
+                Directory.Delete(dir, true);
+            }
+        }
+
+        // every read-only mark in a folder taken off (links are not followed: what they point at is not ours)
+        static void Writable(string dir)
+        {
+            Unmark(dir);
+            foreach (string f in Directory.GetFiles(dir)) Unmark(f);
+            foreach (string d in Directory.GetDirectories(dir))
+                if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Writable(d);
+        }
+
+        // a file or a folder renamed (a few tries: a scanner may hold a new file a moment)
+        static void Move(string from, string to, int tries = 6)
+        {
+            for (int i = 1; ; i++)
             {
                 try
                 {
                     if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to);
                     return;
                 }
-                catch (IOException) { if (i >= 5) throw; }
-                catch (UnauthorizedAccessException) { if (i >= 5) throw; }
+                catch (IOException) { if (i >= tries) throw; }
+                catch (UnauthorizedAccessException) { if (i >= tries) throw; }
                 Thread.Sleep(200);
             }
         }
@@ -768,14 +937,30 @@ namespace LarpSlop
             public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
         }
 
-        // What updates leave behind, after a start: the old files (.larpslop-old*), a staged update that is not newer
-        // than this launcher, and the downloads.
+        // What updates leave behind, after a start: the old files (.larpslop-old*, what the folder lacks put back from
+        // them first), a staged update that is not newer than this launcher, an unpack cut short (an earlier staging it
+        // set aside put back), and the downloads.
         public static void Tidy(string install, string downloads)
         {
+            try { Wipe(Path.Combine(install, Staging + Next)); } catch (Exception) { }
+            // (an Unpack ended between its two renames: the update ready before goes back, unless the new one is in place)
+            string earlier = Path.Combine(install, Staging + Earlier);
+            try
+            {
+                if (Directory.Exists(earlier) && !Directory.Exists(Path.Combine(install, Staging))) Move(earlier, Path.Combine(install, Staging));
+                else Wipe(earlier);
+            }
+            catch (Exception) { }
             // (an update stopped halfway and not undone: its old files are kept, and its staging)
             if (!File.Exists(Path.Combine(install, Staging, Journal)))
             {
-                try { foreach (string d in Directory.GetDirectories(install, Backup + "*")) try { Directory.Delete(d, true); } catch (Exception) { } }
+                try
+                {
+                    // (the newest first: .larpslop-old-<ticks> is made when .larpslop-old could not be deleted)
+                    List<string> olds = new List<string>(Directory.GetDirectories(install, Backup + "*"));
+                    olds.Sort(delegate (string a, string b) { return string.CompareOrdinal(b, a); });
+                    foreach (string d in olds) try { DropBackup(install, d); } catch (Exception) { }
+                }
                 catch (Exception) { }
                 string staged = Staged(install);
                 if (Directory.Exists(Path.Combine(install, Staging)) && (staged == null || !Newer(staged, Build.Version)))
@@ -819,12 +1004,46 @@ namespace LarpSlop
                     case WebExceptionStatus.ConnectFailure: return "no connection to GitHub";
                     case WebExceptionStatus.TrustFailure:
                     case WebExceptionStatus.SecureChannelFailure: return "the connection to GitHub could not be made secure";
+                    case WebExceptionStatus.ConnectionClosed: return "the connection to GitHub was cut off";
                     default: return "the connection to GitHub failed";
                 }
             }
             if (e is Refused || e is InvalidDataException) return e.Message;
             if (e is IOException || e is UnauthorizedAccessException) return "the files could not be written (" + e.Message + ")";
             return e.Message;
+        }
+
+        // ---------------------------------------------------------------- a failure on this PC
+
+        // A release that could not be downloaded or made ready because of this PC (the disk full, an antivirus holding
+        // or taking a file, a path too long), or whose signed zip Unpack refused, is remembered with when and why
+        // (settings: "update_failed"). The checks that come by themselves pass it over for a day and say why; "Check now"
+        // tries it at once. The network's faults are not remembered: the next check tries again.
+        public const string FailedKey = "update_failed";
+
+        public static string FailedNote(string version, string why, DateTime utc)
+        {
+            return version + "\n" + utc.ToString("o", CultureInfo.InvariantCulture) + "\n" + why;
+        }
+
+        // Why `version` failed here less than a day before `utc`, as FailedNote kept it, or null. (A clock set back
+        // since: tried again.)
+        public static string FailedRecently(string note, string version, DateTime utc)
+        {
+            string[] p = (note ?? "").Split(new char[] { '\n' }, 3);
+            DateTime at;
+            if (p.Length < 3 || p[2].Length == 0 || !Same(p[0], version) ||
+                !DateTime.TryParseExact(p[1], "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out at)) return null;
+            TimeSpan ago = utc - at.ToUniversalTime();
+            return ago >= TimeSpan.Zero && ago < TimeSpan.FromDays(1) ? p[2] : null;
+        }
+
+        // `version`'s failure here kept in the settings, or with `version` null the one kept forgotten.
+        public static void KeepFailure(Store store, string version, string why)
+        {
+            if (version == null && store.Raw(FailedKey) == null) return;
+            store.Set(FailedKey, version == null ? null : FailedNote(version, why ?? "", DateTime.UtcNow));
+            store.Save();
         }
 
         // ---------------------------------------------------------------- at a start
@@ -849,6 +1068,8 @@ namespace LarpSlop
             {
                 StartError = error;
                 LauncherLog.Write("update: " + v + " not put in place at the start: " + error);
+                // (dropped as no longer whole: not downloaded again by the check that follows, but said by it)
+                if (v != null && Staged(install) == null) KeepFailure(store, v, error);
                 return false;
             }
             bool minimized = StartedMinimized();
@@ -962,9 +1183,24 @@ namespace LarpSlop
                                        refused("LARPSLOP/C:/evil.exe") && refused("LARPSLOP//evil.exe") && refused("LARPSLOP/./x") && refused("LARPSLOP/x./y") &&
                                        refused("LARPSLOP/x /y") && refused("LARPSLOP/.larpslop-old/x") && refused("/LARPSLOP/x"));
 
+            // a connection cut while an answer comes in is the network's fault and said so; the disk's stay the disk's
+            string said = null;
+            try { Receive(new CutOff(), new byte[16]); } catch (WebException w) { said = Say(w); }
+            check("a download cut off is said as one", said == "the connection to GitHub was cut off" &&
+                  Say(new WebException("the download ended early", WebExceptionStatus.ConnectionClosed)) == said &&
+                  Say(new IOException("There is not enough space on the disk.")).StartsWith("the files could not be written", StringComparison.Ordinal));
+
+            // a failure on this PC: that version left for a day (a clock set back: tried again)
+            DateTime failedAt = new DateTime(2026, 12, 15, 10, 0, 0, DateTimeKind.Utc);
+            string note = FailedNote("0.2.1", "the files could not be written (full)", failedAt);
+            check("a failure here is left for a day, that version only", FailedRecently(note, "0.2.1", failedAt.AddHours(23)) == "the files could not be written (full)" &&
+                  FailedRecently(note, "0.2.1", failedAt.AddHours(25)) == null && FailedRecently(note, "0.2.2", failedAt.AddHours(1)) == null &&
+                  FailedRecently(note, "0.2.1", failedAt.AddHours(-1)) == null && FailedRecently(null, "0.2.1", failedAt) == null && FailedRecently("0.2.1", "0.2.1", failedAt) == null);
+
             // a folder of LARPSLOP updated, in the temporary folder
             string root = Path.Combine(Path.GetTempPath(), "larpslop-update-test-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             testing = true;
+            Func<string, string> shaOf = delegate (string file) { using (SHA256 h = SHA256.Create()) using (FileStream f = File.OpenRead(file)) return Hex(h.ComputeHash(f)); };
             try
             {
                 string install = Path.Combine(root, "LARPSLOP");
@@ -975,7 +1211,7 @@ namespace LarpSlop
                 string zip = Path.Combine(root, "new.zip");
                 MakeZip(zip, "LARPSLOP/larpslop.exe", null, "LARPSLOP/larp.exe", "new larp", "LARPSLOP/D3D12/D3D12Core.dll", "new core",
                         "LARPSLOP/shader-replace/a.bin", "new a", "LARPSLOP/README.md", "new readme", "LARPSLOP/saves/seed.sav", "seed");
-                Unpack(zip, install, Build.Version, "00");
+                Unpack(zip, install, Build.Version, shaOf(zip));
                 check("unpacked and ready", Staged(install) == Build.Version);
                 string why, v;
                 using (new FileStream(Path.Combine(install, "larp.exe"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -1005,7 +1241,7 @@ namespace LarpSlop
                 // undone then, and put in place again
                 string next = Path.Combine(root, "next.zip");
                 MakeZip(next, "LARPSLOP/larpslop.exe", null, "LARPSLOP/larp.exe", "next larp", "LARPSLOP/D3D12/D3D12Core.dll", "next core", "LARPSLOP/extra.txt", "next extra");
-                Unpack(next, install, Build.Version, "00");
+                Unpack(next, install, Build.Version, shaOf(next));
                 string stg = Path.Combine(install, Staging), sf = Path.Combine(stg, "files"), aside = Path.Combine(install, Backup);
                 Directory.CreateDirectory(aside);
                 File.WriteAllText(Path.Combine(stg, Journal), Backup + "\nD3D12\nextra.txt\nlarp.exe\nlarpslop.exe");
@@ -1027,23 +1263,133 @@ namespace LarpSlop
                 File.WriteAllText(Path.Combine(stg, Journal), Done);
                 check("a journal that says done is let go", Recover(install) == null && !File.Exists(Path.Combine(stg, Journal)) && Get(install, "larp.exe") == "next larp");
                 Tidy(install, downloads);
-                // zips that are refused, with nothing written outside the staging
+                // zips that are refused, with nothing written outside the staging, and nothing left beside it
+                string nx = Path.Combine(install, Staging + Next), bad = Path.Combine(root, "bad.zip");
                 Func<string, bool> refusesZip = delegate (string entries)
                 {
-                    string z = Path.Combine(root, "bad.zip");
-                    File.Delete(z);
+                    File.Delete(bad);
                     string[] e = entries.Split('|');
-                    MakeZip(z, e);
-                    try { Unpack(z, install, Build.Version, "00"); return false; }
-                    catch (Refused) { return Staged(install) == null; }
+                    MakeZip(bad, e);
+                    try { Unpack(bad, install, Build.Version, shaOf(bad)); return false; }
+                    catch (Refused) { return Staged(install) == null && !Directory.Exists(nx); }
                 };
                 check("a zip that reaches outside", refusesZip("LARPSLOP/larpslop.exe|*|LARPSLOP/larp.exe|x|LARPSLOP/../evil.txt|x") && !File.Exists(Path.Combine(install, "evil.txt")));
                 check("a zip with no larp.exe", refusesZip("LARPSLOP/larpslop.exe|*"));
                 check("a zip whose launcher is another version", refusesZip("LARPSLOP/larpslop.exe|old|LARPSLOP/larp.exe|x"));
                 check("the folder as it was after them", Get(install, "larp.exe") == "next larp" && !File.Exists(Path.Combine(root, "evil.txt")));
+
+                // the zip unpacked is the one whose signature was checked (hashed again through the handle it is read from)
+                threw = false;
+                try { Unpack(next, install, Build.Version, new string('0', 64)); } catch (Refused) { threw = true; }
+                check("a zip other than the one checked is not unpacked", threw && Staged(install) == null && !Directory.Exists(nx));
+
+                // an update that fails to unpack leaves the one already ready as it was, and nothing half unpacked
+                Unpack(next, install, Build.Version, shaOf(next));
+                File.Delete(bad);
+                MakeZip(bad, "LARPSLOP/larpslop.exe", "*");
+                threw = false;
+                try { Unpack(bad, install, Build.Version, shaOf(bad)); } catch (Refused) { threw = true; }
+                check("an update that fails to unpack leaves the one ready", threw && Staged(install) == Build.Version && Get(sf, "larp.exe") == "next larp" && !Directory.Exists(nx));
+                Put(nx, @"files\larp.exe", "half");
+                Tidy(install, downloads);
+                check("an unpack cut short is tidied", !Directory.Exists(nx));
+
+                // a staging that is no longer whole when it goes in (an antivirus took a file): dropped, the folder as it was
+                string third = Path.Combine(root, "third.zip");
+                MakeZip(third, "LARPSLOP/larpslop.exe", null, "LARPSLOP/larp.exe", "third larp", "LARPSLOP/D3D12/D3D12Core.dll", "third core", "LARPSLOP/README.md", "third readme");
+
+                // a file of the update ready held (a scanner) while a newer one unpacks: the one ready stays whole, the
+                // newer one is said as not unpacked (not failed here), and nothing is left beside them
+                Unpack(next, install, Build.Version, shaOf(next));
+                threw = false;
+                using (new FileStream(Path.Combine(sf, "larp.exe"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    try { Unpack(third, install, Build.Version, shaOf(third)); } catch (EarlierHeld) { threw = true; }
+                }
+                check("a held file of the update ready keeps it ready", threw && Staged(install) == Build.Version && Get(sf, "larp.exe") == "next larp" &&
+                      !Directory.Exists(nx) && !Directory.Exists(stg + Earlier));
+                // an Unpack ended between its two renames: the tidy puts the update set aside back (one said newer than
+                // this launcher here, so the tidy keeps it)
+                File.WriteAllText(Path.Combine(stg, "ready.json"), "{\"version\":\"99.0.0\"}");
+                Directory.Move(stg, stg + Earlier);
+                Tidy(install, downloads);
+                check("an update set aside by an unpack cut short is put back", Staged(install) == "99.0.0" && Get(sf, "larp.exe") == "next larp" && !Directory.Exists(stg + Earlier));
+                Unstage(install);
+                Func<Action, string> applyAfter = delegate (Action spoil) { Unpack(third, install, Build.Version, shaOf(third)); spoil(); return Apply(install, out v); };
+                why = applyAfter(delegate { File.Delete(Path.Combine(sf, "larp.exe")); });
+                check("a staging that lost larp.exe is dropped", why != null && why.Contains("larp.exe is missing") && Staged(install) == null && Get(install, "larp.exe") == "next larp");
+                why = applyAfter(delegate { File.WriteAllText(Path.Combine(sf, "larpslop.exe"), "x"); });
+                check("a staging whose launcher changed is dropped", why != null && why.Contains("larpslop.exe is not") && Staged(install) == null &&
+                      Get(install, @"D3D12\D3D12Core.dll") == "next core");
+                why = applyAfter(delegate { File.Delete(Path.Combine(sf, @"D3D12\D3D12Core.dll")); });
+                check("a staging that lost another file is dropped", why != null && why.Contains("one of its files is missing") && Staged(install) == null &&
+                      Get(install, @"D3D12\D3D12Core.dll") == "next core");
+                why = applyAfter(delegate { File.WriteAllText(Path.Combine(sf, @"D3D12\D3D12Core.dll"), "changed core"); });
+                check("a staging whose file changed is dropped", why != null && why.Contains("files changed") && Staged(install) == null);
+                // (a ready.json written by a launcher before this one gives no count: its two files are checked, and it goes in)
+                why = applyAfter(delegate
+                {
+                    Dictionary<string, object> before = new Dictionary<string, object>();
+                    before["version"] = Build.Version; before["sha256"] = shaOf(third); before["at"] = "2026-12-14T18:00:00.0000000Z";
+                    File.WriteAllText(Path.Combine(stg, "ready.json"), Json.Write(before));
+                });
+                check("a staging from an older launcher goes in", why == null && Get(install, "larp.exe") == "third larp" && Get(install, "README.md") == "third readme");
+
+                // a journal with nothing in it (a power cut as it was written, or as "done" replaced it): nothing to
+                // undo, and it does not stop the next update
+                Unpack(next, install, Build.Version, shaOf(next));
+                File.WriteAllText(Path.Combine(stg, Journal), "");
+                bool emptyLetGo = Recover(install) == null && !File.Exists(Path.Combine(stg, Journal));
+                File.WriteAllBytes(Path.Combine(stg, Journal), new byte[16]);
+                emptyLetGo &= Recover(install) == null && !File.Exists(Path.Combine(stg, Journal));
+                why = Apply(install, out v);
+                check("an empty journal is let go", emptyLetGo && why == null && Get(install, "larp.exe") == "next larp" &&
+                      !File.Exists(Path.Combine(stg, Journal)) && !File.Exists(Path.Combine(stg, Journal + Next)));
+
+                // an update stopped halfway, then withdrawn: only its ready.json goes, so the undo still finds the new
+                // files' place and puts the old ones back
+                Tidy(install, downloads);
+                Unpack(third, install, Build.Version, shaOf(third));
+                Directory.CreateDirectory(aside);
+                File.WriteAllText(Path.Combine(stg, Journal), Backup + "\nD3D12");
+                Directory.Move(Path.Combine(install, "D3D12"), Path.Combine(aside, "D3D12"));
+                Directory.Move(Path.Combine(sf, "D3D12"), Path.Combine(install, "D3D12"));
+                Unstage(install);
+                check("a withdrawn update stopped halfway keeps its journal", Staged(install) == null && File.Exists(Path.Combine(stg, Journal)) &&
+                      Get(install, @"D3D12\D3D12Core.dll") == "third core");
+                check("and is undone after", Recover(install) == null && Get(install, @"D3D12\D3D12Core.dll") == "next core" && !File.Exists(Path.Combine(stg, Journal)));
+                Tidy(install, downloads);
+
+                // old files the folder no longer has (an undo whose journal went with its staging) are put back before
+                // their folder is deleted, by the tidy and by the next update
+                Directory.CreateDirectory(aside);
+                Directory.Move(Path.Combine(install, "D3D12"), Path.Combine(aside, "D3D12"));
+                Put(aside, "larp.exe", "older larp");
+                Tidy(install, downloads);
+                check("the tidy puts back what the folder lacks", Get(install, @"D3D12\D3D12Core.dll") == "next core" && Get(install, "larp.exe") == "next larp" &&
+                      Directory.GetDirectories(install, Backup + "*").Length == 0);
+                Directory.CreateDirectory(aside);
+                Directory.Move(Path.Combine(install, "D3D12"), Path.Combine(aside, "D3D12"));
+                string fresh = FreshBackup(install);
+                check("so does the next update", fresh == aside && Directory.GetFileSystemEntries(fresh).Length == 0 && Get(install, @"D3D12\D3D12Core.dll") == "next core");
+                Directory.Delete(fresh);
+
+                // files marked read-only (as some unzip tools leave them): renamed all the same, and their old copies deleted
+                File.SetAttributes(Path.Combine(install, "larp.exe"), FileAttributes.ReadOnly);
+                File.SetAttributes(Path.Combine(install, "README.md"), FileAttributes.ReadOnly);
+                Unpack(third, install, Build.Version, shaOf(third));
+                why = Apply(install, out v);
+                check("a read-only larp.exe does not stop an update", why == null && Get(install, "larp.exe") == "third larp" && Get(install, "README.md") == "third readme");
+                Tidy(install, downloads);
+                check("nor its old copy the tidy", Directory.GetDirectories(install, Backup + "*").Length == 0);
             }
             catch (Exception e) { count++; failures.Add("update: the folder test threw " + e.GetType().Name + ": " + e.Message); }
-            finally { testing = false; try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch (Exception) { } }
+            finally
+            {
+                testing = false;
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+                catch (Exception) { try { Writable(root); Directory.Delete(root, true); } catch (Exception) { } }
+            }
 
             total = count;
             return passed;
@@ -1056,6 +1402,12 @@ namespace LarpSlop
             File.WriteAllText(p, text);
         }
         static string Get(string dir, string rel) { string p = Path.Combine(dir, rel); return File.Exists(p) ? File.ReadAllText(p) : null; }
+
+        // an answer whose connection is lost at the first read
+        sealed class CutOff : MemoryStream
+        {
+            public override int Read(byte[] buffer, int offset, int count) { throw new IOException("An existing connection was forcibly closed by the remote host."); }
+        }
 
         // a zip of (name, text) pairs; a null or "*" text is this launcher's own bytes
         static void MakeZip(string file, params string[] pairs)
@@ -1143,11 +1495,13 @@ namespace LarpSlop
             changed();
             string install = Install, cant = Cant;
             List<string> refusedBefore = new List<string>(store.Text(RefusedKey, "").Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries));
+            string failedBefore = asked ? null : store.Text(Updates.FailedKey, null);     // ("Check now" tries again at once)
             LauncherLog.Write("update: checking the releases" + (asked ? " (asked)" : ""));
             ThreadPool.QueueUserWorkItem(delegate
             {
                 Offer o = null;
                 string unsignedV = null, fault = null, zip = null, refusal = null, refusedV = null;
+                string failedHere = null, held = null;      // (a version that failed on this PC now; why one is left for now)
                 List<string> refusedNow = new List<string>();
                 try
                 {
@@ -1169,7 +1523,12 @@ namespace LarpSlop
                         int tried = 0;
                         foreach (Offer c in offers)
                         {
-                            if (staged != null && !Updates.Newer(c.Version, staged)) { o = c; break; }   // (staged already)
+                            // (staged already. The staged zip is not compared with the listed one again: a version is
+                            // never uploaded twice, and a release is withdrawn by a newer one)
+                            if (staged != null && !Updates.Newer(c.Version, staged)) { o = c; break; }
+                            // (failed on this PC less than a day ago: left, and said, until then or "Check now")
+                            held = Updates.FailedRecently(failedBefore, c.Version, DateTime.UtcNow);
+                            if (held != null) { LauncherLog.Write("update: " + c.Version + " failed here at the last try (" + held + "); tried again after a day or from Check now"); break; }
                             if (tried++ == 3) break;
                             string sig = Updates.SigOf(c), key = Updates.RefusalKey(c, sig), listed = Updates.ListedSha(c);
                             if (refusedBefore.Contains(key)) { if (refusedV == null) refusedV = c.Version; continue; }
@@ -1183,7 +1542,11 @@ namespace LarpSlop
                             Offer seen = c;
                             ui(delegate { stage = "downloading"; version = seen.Version; got = 0; of = seen.Size; changed(); });
                             zip = Path.Combine(Updates.Folder, "LARPSLOP-" + c.Version + ".zip");
-                            string sha = Updates.Download(c, zip, delegate (long g, long all) { ui(delegate { got = g; of = all; changed(); }); });
+                            string sha;
+                            // (the network's faults are WebExceptions, tried again at the next check; the disk's are this PC's)
+                            try { sha = Updates.Download(c, zip, delegate (long g, long all) { ui(delegate { got = g; of = all; changed(); }); }); }
+                            catch (IOException) { failedHere = c.Version; throw; }
+                            catch (UnauthorizedAccessException) { failedHere = c.Version; throw; }
                             // (another file than GitHub lists: the download went wrong, not the release; said, tried again
                             // at the next check)
                             if (listed != null && sha != listed) throw new Refused("the download is not the file the releases page lists");
@@ -1194,7 +1557,11 @@ namespace LarpSlop
                                 try { File.Delete(zip); } catch (Exception) { }
                                 continue;
                             }
-                            Updates.Unpack(zip, install, c.Version, sha);
+                            failedHere = c.Version;      // (from here a failure is this PC's, or the signed zip's)
+                            // (the update ready before held: it stays ready, and this one is not left for a day)
+                            try { Updates.Unpack(zip, install, c.Version, sha); }
+                            catch (EarlierHeld) { failedHere = null; throw; }
+                            failedHere = null;
                             LauncherLog.Write("update: " + c.Version + " downloaded, its signature good (zip " + sha + "), staged");
                             o = c;
                             break;
@@ -1205,14 +1572,17 @@ namespace LarpSlop
                 catch (Exception e)
                 {
                     fault = Updates.Say(e);
-                    LauncherLog.Write("update: " + fault + (e is Refused ? "" : " (" + e.GetType().Name + ": " + e.Message + ")"));
+                    LauncherLog.Write("update: " + fault + (e is Refused || e is EarlierHeld ? "" : " (" + e.GetType().Name + ": " + e.Message + ")"));
                 }
+                if (fault == null && o == null && held != null) fault = held;
                 if (zip != null) try { File.Delete(zip); File.Delete(zip + ".part"); } catch (Exception) { }
                 ui(delegate
                 {
                     working = false;
                     checkedAt = DateTime.UtcNow;
                     unsigned = unsignedV;
+                    if (failedHere != null && fault != null) Updates.KeepFailure(store, failedHere, fault);
+                    else if (o != null && cant == null && fault == null) Updates.KeepFailure(store, null, null);
                     // (a newer one refused for its signature, now or at an earlier check: said as one not installed)
                     if (fault == null && refusedV != null && (unsigned == null || Updates.Newer(refusedV, unsigned))) unsigned = refusedV;
                     if (refusedNow.Count > 0)
@@ -1265,9 +1635,21 @@ namespace LarpSlop
                 ui(delegate
                 {
                     applying = false;
-                    if (fault != null) { error = fault; changed(); return; }
+                    if (fault != null)
+                    {
+                        error = fault;
+                        // (the staging dropped as no longer whole: nothing is ready now, and it is not downloaded again
+                        // by the checks that come by themselves for a day)
+                        if (Updates.Staged(install) == null)
+                        {
+                            stage = "error";
+                            if (v != null) Updates.KeepFailure(store, v, fault);
+                        }
+                        changed();
+                        return;
+                    }
                     if (restart != null)
-                        MessageBox.Show("LARPSLOP is updated to " + v + ", but its new launcher did not start (" + restart + "). Start LARPSLOP again.", "LARPSLOP",
+                        MessageBox.Show("LARPSLOP is updated to " + v + ", but its new launcher did not start (" + restart + "). Open LARPSLOP again.", "LARPSLOP",
                                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     quit();
                 });

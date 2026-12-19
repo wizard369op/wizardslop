@@ -4,7 +4,7 @@
 //! the title's (none, or one, two or three: 2x to 4x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers (DLSS up to three, native FSR one, hybrid FSR three); off until
 //! asked. Unless one is named, DLSS generates where NGX offers frame
 //! generation, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -91,6 +91,8 @@
 //! from the set it is about to generate into, or everything where the
 //! oldest is more than a frame's time overdue. No picture is let go.
 
+mod hybrid;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -143,9 +145,34 @@ const FAILURES_TO_GIVE_UP: u32 = 8;
 /// them (`frame-interpolation.md`), as many as [`crate::fsrfg`] gives the
 /// runtime outputs for. A count asked above it runs at it ([`wanted`]).
 const FSR_MOST: u32 = crate::fsrfg::GENERATED;
-// More needs an output of ours filled for each frame in `fsrfg`'s generation,
-// pictures and pacing for them here, and the runtime's word that it makes them.
-const _: () = assert!(FSR_MOST == 1 && FSR_MOST <= MOST_GENERATED);
+// AMD still receives just one target. Only the hybrid path supplies
+// both additional outputs, at 1/4 and 3/4 of the source interval.
+const _: () = assert!(FSR_MOST == 1 && MOST_GENERATED == 3);
+const HYBRID: u32 = 4;
+static HYBRID_OFF: OnceLock<String> = OnceLock::new();
+
+fn hybrid_failed(reason: String) {
+    if HYBRID_OFF.set(reason.clone()).is_ok() {
+        tracing::warn!("FSR frame generation: hybrid unavailable, returning to 2x: {reason}");
+    }
+}
+
+fn limit(generator: Generator, requested: u32, native: u32, mode: u32, disabled: bool) -> u32 {
+    if generator != Generator::Fsr {
+        return requested.min(native);
+    }
+    // The menu may pass the already expanded 4x capability. Hybrid has
+    // no 3x mode, so a saved 3x request still gets only the midpoint.
+    if mode == HYBRID && requested == MOST_GENERATED && native >= FSR_MOST && !disabled {
+        MOST_GENERATED
+    } else {
+        requested.min(native).min(FSR_MOST)
+    }
+}
+
+fn effective(generator: Generator, requested: u32, native: u32) -> u32 {
+    limit(generator, requested, native, ASKED_GENERATOR.load(Relaxed), HYBRID_OFF.get().is_some())
+}
 
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +202,7 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS
-/// ([`crate::xefg`]), 0 the default.
+/// ([`crate::xefg`]), 4 FSR hybrid, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -216,20 +243,20 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
-        2 => Generator::Fsr,
+        2 | HYBRID => Generator::Fsr,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (hybrid uses 1 or 3); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
-    offered_by(generator).map(|most| (generator, most)).map_err(|why| {
+    offered_by(generator).map(|most| (generator, effective(generator, MOST_GENERATED, most))).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
             format!("DLSS: {why}; FSR: {fsr}")
@@ -247,14 +274,14 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 FSR hybrid; default DLSS
 /// where it can generate, else FSR), from any thread at any time; DLSS and
 /// FSR are taken at the title's next present, XeSS where its swap chain was
 /// made at the start ([`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=3)) => n,
+            Some(n @ (1..=HYBRID)) => n,
             _ => 0,
         },
         Relaxed,
@@ -288,16 +315,19 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
-    let count = asked.min(most);
+    let count = effective(generator, asked, most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         format!("{}: taken at the title's next present.", generator.name())
     } else {
         match generator {
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x).", count + 1),
+            Generator::Fsr if count == 3 => format!("Experimental 4x: FSR {} midpoint plus two motion frames.", fsr_version()),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
         }
     };
-    if asked > most {
+    if generator == Generator::Fsr && ASKED_GENERATOR.load(Relaxed) == HYBRID && asked > count {
+        said.push_str(if HYBRID_OFF.get().is_some() { " Hybrid unavailable this run. Using 2x." } else { " Hybrid uses 2x or 4x." });
+    } else if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
     }
     said
@@ -326,7 +356,7 @@ fn wanted() -> (Generator, u32) {
         return (generator, 0);
     }
     match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
+        Some(Ok(most)) if can(generator) => (generator, effective(generator, asked(), *most)),
         _ => (generator, 0),
     }
 }
@@ -339,7 +369,7 @@ static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn fsr_pair_requested() -> bool {
-    wanted() == (Generator::Fsr, 1)
+    matches!(wanted(), (Generator::Fsr, 1 | 3))
 }
 
 // The title may be more than one pair ahead of the card. The pacer
@@ -1000,6 +1030,8 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
+    hybrid: Option<hybrid::State>,
+    reported_fsr: bool,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -1147,6 +1179,8 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             feature: None,
+            hybrid: None,
+            reported_fsr: false,
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
@@ -1523,6 +1557,20 @@ fn plan_waiting<T>(
 #[cfg(test)]
 mod queued_tests {
     use super::*;
+
+    #[test]
+    fn hybrid_is_explicit_and_native_counts_stay_native() {
+        for mode in [0, 1, 2, 3] {
+            assert_eq!(limit(Generator::Fsr, 3, 1, mode, false), 1);
+        }
+        for (asked, count) in [(0, 0), (1, 1), (2, 1), (3, 3)] {
+            assert_eq!(limit(Generator::Fsr, asked, 1, HYBRID, false), count);
+            assert_eq!(limit(Generator::Fsr, asked, 3, HYBRID, false), count);
+        }
+        assert_eq!(limit(Generator::Fsr, 3, 1, HYBRID, true), 1);
+        assert_eq!(limit(Generator::Fsr, 3, 0, HYBRID, false), 0);
+        assert_eq!(limit(Generator::Dlss, 3, 2, HYBRID, false), 2);
+    }
     use crate::fgpace::PairClock;
 
     /// (made by, generated, time)
@@ -1951,6 +1999,8 @@ fn switch(
         Some(p) => {
             p.anew = true;
             p.earlier = None;
+            p.hybrid = None;
+            p.reported_fsr = false;
             p.failures = 0;
             if let Some(q) = p.queued.as_mut() {
                 q.clock.restart();
@@ -2122,7 +2172,11 @@ pub(crate) fn present(
         p.pictures_for(size, format, each as usize, over).map(|pictures| (0, pictures))
     };
     let Some((slot, pictures)) = made_pictures else {
-        give_up(generator, format_args!("no textures for the generated frames"));
+        if generator == Generator::Fsr && each == 3 {
+            hybrid_failed("no textures for the two extra pictures".to_owned());
+        } else {
+            give_up(generator, format_args!("no textures for the generated frames"));
+        }
         return aside(p, failed);
     };
     // Queue mode: the generation writes the set only once the presentation
@@ -2139,6 +2193,18 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let quarters = if generator == Generator::Fsr && each == 3 {
+        match hybrid::prepare(&mut p.hybrid, &host.device, wanted, &pictures, &inputs, hudless.as_ref(), reset) {
+            Ok(dispatch) => Some(dispatch),
+            Err(why) => {
+                hybrid_failed(why);
+                return aside(p, failed);
+            }
+        }
+    } else {
+        None
+    };
+    let warming = quarters.as_ref().is_some_and(|d| d.warmup);
     let ran = p.run_after(host, after, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2213,7 +2279,7 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
-                            output: &pictures.generated[0],
+                            output: quarters.as_ref().map_or_else(|| &pictures.generated[0], |d| d.begin(list)),
                             size,
                             format,
                             render: inputs.render,
@@ -2230,6 +2296,9 @@ pub(crate) fn present(
                             hudless: hudless.as_ref(),
                         };
                         failure = context.generate(list, &frame).err();
+                        if let Some(dispatch) = &quarters {
+                            dispatch.finish(list, frame.picture, frame.hudless, failure.is_none());
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2250,7 +2319,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), quarters)));
     if ran && p.queued.is_some() {
         // The graphics list copied these title resources directly, before
         // the presentation queue ever sees the private picture set.
@@ -2271,8 +2340,11 @@ pub(crate) fn present(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
-    if feature.is_none() || failure.is_some() {
-        failed.fetch_add(1, Relaxed);
+    if feature.is_none() || failure.is_some() || warming {
+        let seeded = warming && feature.is_some() && failure.is_none();
+        if !seeded {
+            failed.fetch_add(1, Relaxed);
+        }
         if let Some(why) = failure {
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
             if !SAID[generator.index()].swap(true, Relaxed) {
@@ -2286,9 +2358,11 @@ pub(crate) fn present(
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
-        // The title's picture is in ours: shown from there, once.
-        p.anew = true;
-        p.earlier = None;
+        // On reset, seed history and present the real image only. The
+        // quarter outputs have not been written and must not be scheduled.
+        p.anew = !seeded;
+        p.earlier = seeded.then_some(view);
+        if seeded { p.failures = 0; }
         if let Some(q) = p.queued.as_mut() {
             q.pending.push_back(Pending { made: p.sent, slot, pictures, shown: Shown::Kept, at: None });
             q.next = (slot + 1) % SLOTS;
@@ -2298,6 +2372,14 @@ pub(crate) fn present(
         }
         p.show(host, Shown::Kept);
         return true;
+    }
+    if !p.reported_fsr && let Some(Of::Fsr(context)) = feature.as_ref().map(|f| &f.of) {
+        tracing::info!(
+            version = %context.provider,
+            "FSR frame generation: submitted {}",
+            if each == 3 { "hybrid 4x" } else { "2x" }
+        );
+        p.reported_fsr = true;
     }
     p.failures = 0;
     p.anew = false;

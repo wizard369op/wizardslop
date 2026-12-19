@@ -13,8 +13,8 @@ namespace LarpSlop
         public int Width, Height, Hz, Threads;
         public double Ram;
 
-        // The card is the first adapter Windows lists, the one larp makes its device on (Compat.ProbeGpu), not the one
-        // with the most memory of its own. None, or only the software adapter: no card.
+        // The card is the one larp makes its device on (Compat.Pick: the first by performance that can, else adapter 0),
+        // not the one with the most memory of its own. None, or only the software adapter: no card.
         public static ThisPc FromFacts(Compat.Facts f)
         {
             ThisPc pc = new ThisPc();

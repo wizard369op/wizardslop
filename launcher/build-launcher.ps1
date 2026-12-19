@@ -54,6 +54,22 @@ if (Test-Path (Join-Path $fontsDir 'fonts.css')) {
         "url('data:font/woff2;base64," + [Convert]::ToBase64String($bytes) + "')"
     })
 }
+# (the four tags below are replaced as written: each must be there, and no other stylesheet or script, or the page is
+#  built without its script, its styles or its policy and nothing says so)
+$tags = '<meta charset="utf-8">', '<link rel="stylesheet" href="app.css">', '<link rel="stylesheet" href="midnight.css">', '<script src="app.js"></script>'
+foreach ($t in $tags) { if (-not $html.Contains($t)) { throw "index.html has no $t for the build to fill in." } }
+$rest = $html
+foreach ($t in $tags) { $rest = $rest.Replace($t, '') }
+if ($rest -match '(?i)<link\b|<script\b[^>]*\bsrc\s*=') { throw 'index.html links a stylesheet or a script that the build does not inline.' }
+# (every icon asked for by name is drawn: a name ICON lacks makes an empty box)
+$icons = [regex]::Match($js, '(?s)const ICON = \{(.*?)\n  \};')
+if (-not $icons.Success) { throw 'app.js: no ICON table.' }
+$drawn = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+foreach ($m in [regex]::Matches($icons.Groups[1].Value, '(?m)^\s*(\w+):')) { [void]$drawn.Add($m.Groups[1].Value) }
+$asked = @([regex]::Matches($js, "\bicon\('(\w+)'|\bic: '(\w+)'") | ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } }) +
+         @([regex]::Matches($html, 'data-icon="(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+$undrawn = @($asked | Where-Object { -not $drawn.Contains($_) } | Sort-Object -Unique)
+if ($undrawn.Count) { throw ('app.js asks for icons its ICON table does not draw: ' + ($undrawn -join ', ')) }
 $csp = '<meta http-equiv="Content-Security-Policy" content="default-src ''none''; style-src ''unsafe-inline''; script-src ''unsafe-inline''; img-src data:; font-src data:">'
 $html = $html.Replace('<meta charset="utf-8">', "<meta charset=""utf-8"">`n$csp")
 $html = $html.Replace('<link rel="stylesheet" href="app.css">', "<style>`n$fontsCss`n$css`n</style>")

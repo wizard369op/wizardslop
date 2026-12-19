@@ -11,6 +11,18 @@ namespace LarpSlop
     {
         public static readonly string Folder = Path.Combine(Places.Home, "automatic-backups");
         static readonly Regex Name = new Regex(@"^auto-\d{8}-\d{13}-[a-f0-9]{8}\.zip\z", RegexOptions.CultureInvariant);
+        const string Stamp = "yyyyMMdd-HHmmssfffffff";
+
+        // What the last automatic backup that failed said (Before's text, for the page beside Play's refusal); null once
+        // one is made, or with backups off.
+        static volatile string failure;
+        public static string Failure { get { return failure; } }
+
+        // A backup refused for a reason the player can act on: its text is said as it is.
+        sealed class Refused : IOException
+        {
+            public Refused(string text, Exception inner) : base(text, inner) { }
+        }
 
         public static int Keep(Store store)
         {
@@ -29,29 +41,43 @@ namespace LarpSlop
             return files;
         }
 
-        public static string Before(int keep)
+        public static string Before(int keep) { return Before(SaveImport.Root, Folder, keep); }
+
+        public static string Before(string root, string folder, int keep)
         {
-            if (keep == 0) return null;
-            try { Capture(SaveImport.Root, Folder, keep); return null; }
+            if (keep == 0) { failure = null; return null; }
+            try { Capture(root, folder, keep); failure = null; return null; }
             catch (Exception e)
             {
                 LauncherLog.Write("automatic backup: " + e.Message);
-                return "Automatic backup failed. " + SaveImport.Words(e) + " Check Settings → Game → Automatic backups before retrying.";
+                string said = "Automatic backup failed. " + (e is Refused ? e.Message : SaveImport.Words(e)) + " Check Settings → Game → Automatic backups before retrying.";
+                failure = said;
+                return said;
             }
         }
 
         public static void Capture(string root, string folder, int keep)
         {
             if (keep <= 0 || !Directory.Exists(root)) return;
-            List<SaveFound> saves = SaveImport.ListInstalled(root, true);
-            if (saves.Count == 0)
+            List<SaveFound> saves;
+            try { saves = SaveImport.ListInstalled(root, true); }
+            catch (IOException e)
             {
-                if (Directory.GetDirectories(root).Length > 0) throw new IOException("No complete save was readable.");
-                return;
+                string damaged = Damaged(root);
+                if (damaged == null) throw;
+                throw new Refused(damaged, e);
             }
+            // No whole save, nothing to back up: a folder that is no save (the v1.new a game stopped during its first save
+            // leaves, which larp removes at its next start) is not one. A save with no whole version is refused above.
+            if (saves.Count == 0) return;
             Directory.CreateDirectory(folder);
             List<string> previous = Files(folder);
-            string name = "auto-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmssfffffff", CultureInfo.InvariantCulture) + "-" +
+            // Names sort by time. After the clock went back, one tick past the newest backup's time keeps the new one first.
+            DateTime now = DateTime.UtcNow, newest;
+            if (previous.Count > 0 && DateTime.TryParseExact(Path.GetFileName(previous[0]).Substring(5, Stamp.Length), Stamp, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out newest) && now <= newest && newest < DateTime.MaxValue)
+                now = newest.AddTicks(1);
+            string name = "auto-" + now.ToString(Stamp, CultureInfo.InvariantCulture) + "-" +
                           Guid.NewGuid().ToString("N").Substring(0, 8) + ".zip";
             string file = Path.Combine(folder, name);
             SaveImport.BackupZip(root, file, saves);
@@ -61,6 +87,24 @@ namespace LarpSlop
             if (duplicate) File.Delete(file);
             for (int i = duplicate ? keep : keep - 1; i < previous.Count; i++)
                 try { File.Delete(previous[i]); } catch (Exception e) { LauncherLog.Write("backup retention: " + e.Message); }
+        }
+
+        // The first save in `root` with no whole version, as the player is told of it; null when there is none (the
+        // listing failed for another reason).
+        static string Damaged(string root)
+        {
+            try
+            {
+                foreach (DirectoryInfo d in new DirectoryInfo(root).EnumerateDirectories())
+                {
+                    if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    string why;
+                    if (SaveImport.Read(d.FullName, new List<DirectoryInfo>(d.EnumerateDirectories()), out why) == null && why != null)
+                        return "The save in " + Places.Short(d.FullName) + " has no complete version (" + why + ").";
+                }
+            }
+            catch (Exception) { }
+            return null;
         }
 
         static bool Same(string a, string b)

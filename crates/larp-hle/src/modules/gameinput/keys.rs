@@ -188,6 +188,8 @@ pub(crate) fn write_keys(vks: &[u8]) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Press {
     Button(u32),
+    /// Both stick clicks together. Neither single-stick prompt describes this action.
+    Focus,
     LeftTrigger,
     RightTrigger,
     /// A step of the left stick, x and y each -1, 0 or 1 (up positive).
@@ -321,6 +323,7 @@ const ARROW_RIGHT: u8 = 0x27;
 /// mouse at rest is a stick at rest, and with raw look the mouse is no
 /// stick at all in the world (players could not get past such a prompt).
 ///
+/// Focus sends both stick clicks together. It starts unbound so custom layouts keep their keys.
 /// The pause map uses W A S D for the left stick even in the driver's
 /// seat. The wheel and mouse buttons work the triggers for zoom.
 ///
@@ -373,6 +376,7 @@ pub(crate) const ACTIONS: &[Action] = {
         pc("switch_mode", Both, "Switch on-foot/vehicle keys", &[CAPS], Flip),
         pc("reload", Both, "Reload, melee", b"R", Button(X)),
         pc("zoom", Both, "Zoom (while aiming)", &[MMB], Button(RIGHT_STICK)),
+        pc("focus", Both, "Focus mode (L3 + R3)", &[], Focus),
         pc("look_behind", Both, "Look behind (hold)", b"C", Button(RIGHT_STICK)),
         pc("loadout", Both, "Loadout (hold), holster", &[TAB], Button(LEFT_SHOULDER)),
         pc("detonate", Both, "Detonate", b"G", Button(RIGHT)),
@@ -412,6 +416,7 @@ pub(crate) const ACTIONS: &[Action] = {
         pad("pad_rs_down", "Right stick down", b"K", Right(0, -1)),
         pad("pad_rs_left", "Right stick left", b"J", Right(-1, 0)),
         pad("pad_rs_right", "Right stick right", b"L", Right(1, 0)),
+        pad("pad_focus", "Focus mode (L3 + R3)", &[], Focus),
         pad("pad_l3", "Left stick click", b"F", Button(LEFT_STICK)),
         pad("pad_r3", "Right stick click", b"H", Button(RIGHT_STICK)),
     ]
@@ -1164,12 +1169,13 @@ impl KeyPad {
                 continue;
             }
             match press {
+                Press::Focus if !self.map => pad.buttons |= LEFT_STICK | RIGHT_STICK,
                 Press::Button(bit) => pad.buttons |= bit,
                 Press::LeftTrigger => pad.left_trigger = 1.0,
                 Press::RightTrigger => pad.right_trigger = 1.0,
                 Press::Left(x, y) => left = (left.0 + i32::from(x), left.1 + i32::from(y)),
                 Press::Right(x, y) => right = (right.0 + i32::from(x), right.1 + i32::from(y)),
-                Press::Flip => {}
+                Press::Focus | Press::Flip => {}
             }
         }
         let unit = |v: i32| v.clamp(-1, 1) as f32;
@@ -1304,7 +1310,7 @@ mod tests {
     fn the_table_is_sound() {
         for (i, a) in ACTIONS.iter().enumerate() {
             assert!(a.label.len() <= 30, "{}: label over 30 characters", a.id);
-            assert!(!a.keys.is_empty(), "{}: no default key", a.id);
+            assert_eq!(a.keys.is_empty(), a.press == Press::Focus, "{}", a.id);
             assert!(ACTIONS[..i].iter().all(|b| b.id != a.id), "{}: twice", a.id);
             assert!(a.id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'), "{}", a.id);
             for &vk in a.keys {
@@ -1632,6 +1638,25 @@ mod tests {
         p.context(false, None, 20_000);
         for now in [20_000, 120_000, 180_000] {
             assert_eq!(clicks(&mut p, 0b10, now), PadState { left_trigger: 1.0, ..PadState::default() });
+        }
+    }
+
+    #[test]
+    fn focus_is_optional_and_presses_both_sticks_for_one_layout() {
+        for (layout, id) in [(Layout::Pc, "key_focus"), (Layout::Pad, "key_pad_focus")] {
+            let mut c = Controls { layout, ..Controls::default() };
+            let i = action_of_key(id).unwrap();
+            assert!(c.keys_of(i).is_empty());
+            c.binds[i] = parse_keys("U").unwrap();
+            let mut p = pad_with(c.clone());
+            assert_eq!(press(&mut p, b"U", 10_000).buttons, LEFT_STICK | RIGHT_STICK);
+            assert_eq!(press(&mut p, b"", 20_000).buttons, 0);
+            if layout == Layout::Pc {
+                p.context(true, None, 30_000);
+                assert_eq!(press(&mut p, b"U", 40_000).buttons, 0);
+            }
+            c.binds[i] = parse_keys("default").unwrap();
+            assert!(c.keys_of(i).is_empty());
         }
     }
 

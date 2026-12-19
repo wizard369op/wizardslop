@@ -27,7 +27,7 @@ namespace LarpSlop
         public static readonly string LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         static Places() { } // initialized only after --selftest has selected its temporary profile
         public static readonly string Home = Program.TestHome ?? (Program.PrivateTest ?
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TestProfile") : Path.Combine(LocalAppData, "larpslop"));
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TestProfile") : Program.ProfileHome ?? Path.Combine(LocalAppData, "larpslop"));
         public static readonly string SettingsFile = Path.Combine(Home, "settings.json");
         public static readonly string Logs = Path.Combine(Home, "logs");
         public static readonly string WebViewData = Path.Combine(Home, "webview");                // the page's browser data
@@ -44,9 +44,16 @@ namespace LarpSlop
         {
             if (string.IsNullOrEmpty(path)) return "";
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (path.StartsWith(LocalAppData, StringComparison.OrdinalIgnoreCase)) return "%LOCALAPPDATA%" + path.Substring(LocalAppData.Length);
-            if (profile.Length > 0 && path.StartsWith(profile, StringComparison.OrdinalIgnoreCase)) return "%USERPROFILE%" + path.Substring(profile.Length);
+            if (Under(path, LocalAppData)) return "%LOCALAPPDATA%" + path.Substring(LocalAppData.Length);
+            if (Under(path, profile)) return "%USERPROFILE%" + path.Substring(profile.Length);
             return path;
+        }
+
+        // Whether `path` is `folder` or inside it, by whole folder names (C:\Users\Samantha is not under C:\Users\Sam).
+        static bool Under(string path, string folder)
+        {
+            if (string.IsNullOrEmpty(folder) || !path.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) return false;
+            return path.Length == folder.Length || path[folder.Length] == '\\' || path[folder.Length] == '/' || folder.EndsWith("\\", StringComparison.Ordinal);
         }
 
         // A path's drive as "C:", or "" (a network path, or none).
@@ -83,20 +90,6 @@ namespace LarpSlop
             }
             catch (Exception) { }
             return null;
-        }
-
-        // The bytes of every file under a folder (0 when it is not there).
-        public static long Size(string dir)
-        {
-            long all = 0;
-            try
-            {
-                if (!Directory.Exists(dir)) return 0;
-                foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-                    try { all += new FileInfo(f).Length; } catch (Exception) { }
-            }
-            catch (Exception) { }
-            return all;
         }
 
         // Whether a folder exists and holds anything.
@@ -159,20 +152,67 @@ namespace LarpSlop
             {
                 if (File.Exists(Places.SettingsFile))
                 {
-                    string json = File.ReadAllText(Places.SettingsFile, Encoding.UTF8);
+                    // (shared for writing and deleting, so a save on another thread is never refused because this read overlaps it)
+                    string json;
+                    using (FileStream f = new FileStream(Places.SettingsFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamReader r = new StreamReader(f, Encoding.UTF8, true))
+                        json = r.ReadToEnd();
                     s.values = Json.Read(json);
                     if (s.values.Count == 0 && !Regex.IsMatch(json, @"^\s*\{\s*\}\s*$"))
-                        throw new IOException("The settings file could not be read.");
+                    {
+                        if (!CutOff(json)) throw new IOException("The settings file could not be read.");
+                        // What a write cut off by a power cut leaves: kept under another name, never deleted, and the
+                        // launcher starts from its defaults (a file that fails to move leaves the launcher as below).
+                        string aside = SetAside();
+                        s.values = new Dictionary<string, object>();
+                        LauncherLog.Write("settings read: settings.json was empty or cut off, kept as " + Path.GetFileName(aside) + "; the launcher starts from its defaults");
+                    }
                 }
             }
             catch (Exception e)
             {
                 s.unreadable = true;
-                s.LastError = "Can’t read settings.json. Check the file and restart the launcher.";
+                s.LastError = "Can’t read settings.json in " + Places.Short(Places.Home) + ". Check the file, then open LARPSLOP again.";
                 LauncherLog.Write("settings read: " + e.Message);
             }
             s.committed = new Dictionary<string, object>(s.values);
             return s;
+        }
+
+        // A settings file that is nothing, NULs, or the start of an object that never closes (its first "{" has no "}"
+        // outside strings). A whole object that does not read, with anything after it or in it (a hand edit), is left
+        // where it is.
+        static bool CutOff(string text)
+        {
+            if (text.IndexOf('\0') >= 0) return true;
+            string t = text.Trim();
+            if (t.Length == 0) return true;
+            if (t[0] != '{') return false;
+            int depth = 0;
+            bool quoted = false, escaped = false;
+            foreach (char c in t)
+            {
+                if (quoted)
+                {
+                    if (escaped) escaped = false;
+                    else if (c == '\\') escaped = true;
+                    else if (c == '"') quoted = false;
+                }
+                else if (c == '"') quoted = true;
+                else if (c == '{' || c == '[') depth++;
+                else if ((c == '}' || c == ']') && --depth == 0) return false;
+            }
+            return true;
+        }
+
+        // settings.json renamed to settings.json.<UTC time>.bad (-2, -3 ... when that is taken); the new name.
+        static string SetAside()
+        {
+            string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            string aside = Places.SettingsFile + "." + stamp + ".bad";
+            for (int i = 2; File.Exists(aside); i++) aside = Places.SettingsFile + "." + stamp + "-" + i.ToString(CultureInfo.InvariantCulture) + ".bad";
+            File.Move(Places.SettingsFile, aside);
+            return aside;
         }
 
         public Store Copy()
@@ -190,11 +230,19 @@ namespace LarpSlop
         public bool Save()
         {
             string tmp = Places.SettingsFile + ".tmp";
+            bool written = false;
             try
             {
                 if (unreadable) { values = new Dictionary<string, object>(committed); return false; }
                 Directory.CreateDirectory(Places.Home);
-                File.WriteAllText(tmp, Json.Write(values), new UTF8Encoding(false));
+                // on the disk before it takes the old file's place, so a power cut leaves the old settings or the new
+                byte[] bytes = new UTF8Encoding(false).GetBytes(Json.Write(values));
+                using (FileStream f = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    f.Write(bytes, 0, bytes.Length);
+                    f.Flush(true);
+                }
+                written = true;
                 if (File.Exists(Places.SettingsFile)) File.Replace(tmp, Places.SettingsFile, null);
                 else File.Move(tmp, Places.SettingsFile);
                 LastError = null;
@@ -203,6 +251,20 @@ namespace LarpSlop
             }
             catch (Exception e)
             {
+                // A replace that failed half-way can leave no settings.json and the new one, whole, under its temporary
+                // name (ReplaceFile's ERROR_UNABLE_TO_MOVE_REPLACEMENT): it is put in place.
+                if (written && !File.Exists(Places.SettingsFile) && File.Exists(tmp))
+                {
+                    try
+                    {
+                        File.Move(tmp, Places.SettingsFile);
+                        LauncherLog.Write("settings write: " + e.Message + "; the new file was put in place");
+                        LastError = null;
+                        committed = new Dictionary<string, object>(values);
+                        return true;
+                    }
+                    catch (Exception) { }
+                }
                 values = new Dictionary<string, object>(committed);
                 LastError = "Couldn’t save the change. Check free space and write access to settings.json.";
                 LauncherLog.Write("settings write: " + e.Message);
@@ -282,11 +344,16 @@ namespace LarpSlop
             return missing;
         }
 
+        // The last Knows could not read larp.exe (an antivirus holding it, a read denied): its answer, every switch
+        // unknown, is not this build's, so it is worth asking again.
+        public volatile bool KnowsUnread;
+
         // Switches this build of larp.exe knows (an older build may lack one): their names are in the program.
         public Dictionary<string, bool> Knows(params string[] names)
         {
             Dictionary<string, bool> found = new Dictionary<string, bool>();
             foreach (string n in names) found[n] = false;
+            KnowsUnread = false;
             try
             {
                 byte[][] needles = new byte[names.Length][];
@@ -306,7 +373,12 @@ namespace LarpSlop
                     }
                 }
             }
-            catch (IOException) { }
+            catch (Exception e)
+            {
+                // (called on a pool thread at the start, where an exception would end the launcher)
+                KnowsUnread = true;
+                LauncherLog.Write("larp.exe could not be read for the switches it knows: " + e.Message);
+            }
             return found;
         }
 
@@ -334,22 +406,27 @@ namespace LarpSlop
             if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return null;
             string here = Path.Combine(folder, "game_scarlett_master.exe");
             if (File.Exists(here)) return here;
-            try
+            string[] subs = Folders(folder);
+            foreach (string sub in subs)
             {
-                foreach (string sub in Directory.GetDirectories(folder))
-                {
-                    string one = Path.Combine(sub, "game_scarlett_master.exe");
-                    if (File.Exists(one)) return one;
-                }
-                foreach (string sub in Directory.GetDirectories(folder))
-                    foreach (string sub2 in Directory.GetDirectories(sub))
-                    {
-                        string two = Path.Combine(sub2, "game_scarlett_master.exe");
-                        if (File.Exists(two)) return two;
-                    }
+                string one = Path.Combine(sub, "game_scarlett_master.exe");
+                if (File.Exists(one)) return one;
             }
-            catch (Exception) { }
+            foreach (string sub in subs)
+                foreach (string sub2 in Folders(sub))
+                {
+                    string two = Path.Combine(sub2, "game_scarlett_master.exe");
+                    if (File.Exists(two)) return two;
+                }
             return null;
+        }
+
+        // The folders in `dir`; none when it cannot be listed (access denied, a path too long), so the search goes on
+        // with the next.
+        static string[] Folders(string dir)
+        {
+            try { return Directory.GetDirectories(dir); }
+            catch (Exception) { return new string[0]; }
         }
 
         public static GameInfo Read(string exe)
@@ -433,19 +510,20 @@ namespace LarpSlop
             if (asked == "1") asked = "dlss";
             if (asked == "2") asked = "fsr";
             if (asked == "3") asked = "xess";
-            string noFsr = fsrAt != null ? "no " + FsrLoader + " in the folder LARP_FSR_PATH names (" + fsrAt + ")"
-                         : "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
-            string noDlss = rtx ? "no DLSS model (" + DlssModel + ") was found" : "DLSS needs an NVIDIA RTX card";
-            if (asked == "off") return "the Extra switches turn the upscaler off (LARP_UPSCALER=off)";
-            if (asked == "dlss") return dlss ? null : "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and " + noDlss;
-            if (asked == "fsr") return fsr ? null : "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and " + noFsr;
-            if (asked == "xess") return Xess(extra, environment, exists, larpDir) ? null
-                : "the Extra switches ask for XeSS (LARP_UPSCALER=xess), and the xess folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)";
+            // (whole sentences: the page shows them as they are, after "Series S needs FSR, DLSS or XeSS.")
+            string noFsr = fsrAt != null ? "The folder LARP_FSR_PATH names (" + fsrAt + ") has no " + FsrLoader + "."
+                         : "The fsr folder that comes with LARPSLOP isn’t next to larp.exe. Download LARPSLOP again.";
+            string noDlss = rtx ? "No DLSS model (" + DlssModel + ") was found." : "DLSS needs an NVIDIA RTX card.";
+            string noXess = "The xess folder that comes with LARPSLOP isn’t next to larp.exe. Download LARPSLOP again.";
+            if (asked == "off") return "The Extra switches turn the upscaler off (LARP_UPSCALER=off).";
+            if (asked == "dlss") return dlss ? null : "The Extra switches ask for DLSS (LARP_UPSCALER=dlss). " + noDlss;
+            if (asked == "fsr") return fsr ? null : "The Extra switches ask for FSR (LARP_UPSCALER=fsr). " + noFsr;
+            if (asked == "xess") return Xess(extra, environment, exists, larpDir) ? null : "The Extra switches ask for XeSS (LARP_UPSCALER=xess). " + noXess;
             // An absent or invalid override leaves the saved picture setting in charge.
-            if (saved == "off") return "Upscaler is Off in Display";
+            if (saved == "off") return "The upscaler is set to Off in Display.";
             if (saved == "dlss") return dlss ? null : noDlss;
             if (saved == "fsr") return fsr ? null : noFsr;
-            if (saved == "xess") return Xess(extra, environment, exists, larpDir) ? null : "the selected XeSS runtime is missing";
+            if (saved == "xess") return Xess(extra, environment, exists, larpDir) ? null : noXess;
             return fsr || dlss ? null : noFsr;
         }
 
@@ -460,8 +538,16 @@ namespace LarpSlop
             foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_XESS_PATH") at = p.Value;
             if (at == null) at = environment("LARP_XESS_PATH");
             at = (at ?? "").Trim().TrimEnd('\\', '/');
-            if (at.Length > 0) return exists(Path.Combine(at, XessLibrary));
-            return larpDir != null && (exists(Path.Combine(larpDir, "xess", XessLibrary)) || exists(Path.Combine(larpDir, XessLibrary)));
+            if (at.Length > 0) return In(exists, at, XessLibrary);
+            return larpDir != null && (In(exists, Path.Combine(larpDir, "xess"), XessLibrary) || In(exists, larpDir, XessLibrary));
+        }
+
+        // Whether `file` is in the folder `dir` (null: none). A folder no path can name, as an Extra switch or the
+        // environment may give one (a quote, <, > or |: Path.Combine throws for them), holds nothing.
+        static bool In(Func<string, bool> exists, string dir, string file)
+        {
+            try { return dir != null && exists(Path.Combine(dir, file)); }
+            catch (ArgumentException) { return false; }
         }
 
         // Whether larp finds Intel's XeSS frame generation here (crates\larp-gpu\src\xefg.rs, folder): libxess_fg.dll and
@@ -476,7 +562,7 @@ namespace LarpSlop
             foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_XESS_PATH") at = p.Value;
             if (at == null) at = environment("LARP_XESS_PATH");
             at = (at ?? "").Trim().TrimEnd('\\', '/');
-            Func<string, bool> both = delegate (string dir) { return exists(Path.Combine(dir, XessFgLibrary)) && exists(Path.Combine(dir, XellLibrary)); };
+            Func<string, bool> both = delegate (string dir) { return In(exists, dir, XessFgLibrary) && In(exists, dir, XellLibrary); };
             if (at.Length > 0) return both(at);
             return larpDir != null && (both(Path.Combine(larpDir, "xess")) || both(larpDir));
         }
@@ -516,14 +602,14 @@ namespace LarpSlop
             };
             Func<string, string[], bool> holds = delegate (string file, string[] folders)
             {
-                foreach (string f in folders) if (f != null && exists(Path.Combine(f, file))) return true;
+                foreach (string f in folders) if (In(exists, f, file)) return true;
                 return false;
             };
             fsrAt = named("LARP_FSR_PATH");
             string dlssAt = named("LARP_DLSS_PATH");
-            fsr = fsrAt != null ? exists(Path.Combine(fsrAt, FsrLoader))
+            fsr = fsrAt != null ? In(exists, fsrAt, FsrLoader)
                 : holds(FsrLoader, new string[] { larpDir != null ? Path.Combine(larpDir, "fsr") : null, larpDir, gameDir });
-            dlss = rtx && (holds(DlssModel, new string[] { larpDir }) || (dlssAt != null ? exists(Path.Combine(dlssAt, DlssModel))
+            dlss = rtx && (holds(DlssModel, new string[] { larpDir }) || (dlssAt != null ? In(exists, dlssAt, DlssModel)
                  : holds(DlssModel, new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })));
             return sw;
         }
@@ -539,7 +625,7 @@ namespace LarpSlop
                                                string larpDir, string gameDir, bool rtx)
         {
             if (!rtx) return false;
-            if (larpDir != null && exists(Path.Combine(larpDir, DlssFrameGenModel))) return true;
+            if (In(exists, larpDir, DlssFrameGenModel)) return true;
             string at = null;
             foreach (KeyValuePair<string, string> p in Further(extra, null, null)) if (p.Key == "LARP_DLSS_PATH") at = p.Value;
             if (at == null) at = environment("LARP_DLSS_PATH");
@@ -548,9 +634,9 @@ namespace LarpSlop
             {
                 at = null;
                 foreach (string f in new string[] { larpDir != null ? Path.Combine(larpDir, "dlss") : null, gameDir })
-                    if (f != null && exists(Path.Combine(f, DlssModel))) { at = f; break; }
+                    if (In(exists, f, DlssModel)) { at = f; break; }
             }
-            return at != null && exists(Path.Combine(at, DlssFrameGenModel));
+            return In(exists, at, DlssFrameGenModel);
         }
 
         // An NVIDIA RTX card (DLSS runs on RTX cards only): the PC check's first card, by its vendor and name.
@@ -1188,19 +1274,19 @@ namespace LarpSlop
                 return SeriesSBlocked(extra, envOf, has, @"C:\ls", @"D:\game", rtx);
             };
             string b = blocked("", false);
-            check("series s: nothing found", b == "the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
+            check("series s: nothing found", b == "The fsr folder that comes with LARPSLOP isn’t next to larp.exe. Download LARPSLOP again.", b);
             files.Add(@"c:\ls\fsr\amd_fidelityfx_loader_dx12.dll");
             check("series s: fsr\\ beside larp.exe", blocked("", false) == null, blocked("", false));
             check("series s: saved off", SeriesSBlocked("", envOf, has, @"C:\ls", @"D:\game", false, "off") != null, null);
             check("series s: numeric overrides", blocked("LARP_UPSCALER=0", false) != null &&
                 SeriesSBlocked("LARP_UPSCALER=2", envOf, has, @"C:\ls", @"D:\game", false, "off") == null, null);
             check("series s: selected unavailable upscaler", SeriesSBlocked("", envOf, has, @"C:\ls", @"D:\game", false, "dlss") != null, null);
-            check("series s: upscaler off", blocked("LARP_UPSCALER=off", false) == "the Extra switches turn the upscaler off (LARP_UPSCALER=off)", blocked("LARP_UPSCALER=off", false));
+            check("series s: upscaler off", blocked("LARP_UPSCALER=off", false) == "The Extra switches turn the upscaler off (LARP_UPSCALER=off).", blocked("LARP_UPSCALER=off", false));
             b = blocked("LARP_UPSCALER=dlss", false);
-            check("series s: DLSS asked, no RTX", b == "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and DLSS needs an NVIDIA RTX card", b);
+            check("series s: DLSS asked, no RTX", b == "The Extra switches ask for DLSS (LARP_UPSCALER=dlss). DLSS needs an NVIDIA RTX card.", b);
             check("series s: FSR asked", blocked("larp_upscaler = FSR", false) == null, blocked("larp_upscaler = FSR", false));
             b = blocked("LARP_FSR_PATH=E:\\ffx\\", false);
-            check("series s: LARP_FSR_PATH elsewhere", b == @"no amd_fidelityfx_loader_dx12.dll in the folder LARP_FSR_PATH names (E:\ffx)", b);
+            check("series s: LARP_FSR_PATH elsewhere", b == @"The folder LARP_FSR_PATH names (E:\ffx) has no amd_fidelityfx_loader_dx12.dll.", b);
             envs["LARP_FSR_PATH"] = @"E:\ffx";
             check("series s: LARP_FSR_PATH from the environment", blocked("", false) != null, blocked("", false));
             files.Add(@"e:\ffx\amd_fidelityfx_loader_dx12.dll");
@@ -1215,17 +1301,26 @@ namespace LarpSlop
             check("series s: DLSS model, RTX", blocked("", true) == null, blocked("", true));
             check("series s: DLSS asked, RTX", blocked("LARP_UPSCALER=dlss", true) == null, blocked("LARP_UPSCALER=dlss", true));
             b = blocked("LARP_UPSCALER=fsr", true);
-            check("series s: FSR asked, only DLSS", b == "the Extra switches ask for FSR (LARP_UPSCALER=fsr), and the fsr folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
+            check("series s: FSR asked, only DLSS", b == "The Extra switches ask for FSR (LARP_UPSCALER=fsr). The fsr folder that comes with LARPSLOP isn’t next to larp.exe. Download LARPSLOP again.", b);
             files.Clear();
             b = blocked("LARP_UPSCALER=dlss", true);
-            check("series s: DLSS asked, no model", b == "the Extra switches ask for DLSS (LARP_UPSCALER=dlss), and no DLSS model (nvngx_dlss.dll) was found", b);
+            check("series s: DLSS asked, no model", b == "The Extra switches ask for DLSS (LARP_UPSCALER=dlss). No DLSS model (nvngx_dlss.dll) was found.", b);
+            // (the page shows each reason as it is: a whole sentence, capital first, full stop last)
+            string notWhole = "";
+            foreach (string[] sCase in new[] { new[] { "", "off" }, new[] { "", "dlss" }, new[] { "", "xess" }, new[] { "LARP_UPSCALER=off", "default" },
+                                               new[] { "LARP_UPSCALER=xess", "default" }, new[] { "LARP_FSR_PATH=E:\\ffx", "fsr" } })
+            {
+                string sWhy = SeriesSBlocked(sCase[0], envOf, has, @"C:\ls", @"D:\game", false, sCase[1]);
+                if (sWhy == null || !char.IsUpper(sWhy[0]) || !sWhy.EndsWith(".", StringComparison.Ordinal)) notWhole += "[" + sCase[0] + "/" + sCase[1] + ": " + sWhy + "] ";
+            }
+            check("series s: every reason a whole sentence", notWhole.Length == 0, notWhole);
             files.Add(@"d:\game\nvngx_dlss.dll");
             check("series s: DLSS model in the game's folder", blocked("", true) == null, blocked("", true));
             check("series s: no larp folder", SeriesSBlocked("", envOf, has, null, null, true) != null, null);
             // XeSS: xess\ beside larp.exe, larp.exe's folder, or LARP_XESS_PATH (Extra first, then the environment)
             files.Clear();
             b = blocked("LARP_UPSCALER=xess", false);
-            check("series s: XeSS asked, none", b == "the Extra switches ask for XeSS (LARP_UPSCALER=xess), and the xess folder that comes with LARPSLOP is not beside larp.exe (download LARPSLOP again)", b);
+            check("series s: XeSS asked, none", b == "The Extra switches ask for XeSS (LARP_UPSCALER=xess). The xess folder that comes with LARPSLOP isn’t next to larp.exe. Download LARPSLOP again.", b);
             files.Add(@"c:\ls\xess\libxess.dll");
             check("series s: XeSS asked, xess\\ beside larp.exe", blocked("LARP_UPSCALER=xess", false) == null && Xess("", envOf, has, @"C:\ls"), blocked("LARP_UPSCALER=xess", false));
             check("xess: LARP_XESS_PATH elsewhere", !Xess("LARP_XESS_PATH=E:\\x\\", envOf, has, @"C:\ls") && !Xess("", envOf, has, null), null);
@@ -1251,7 +1346,7 @@ namespace LarpSlop
             check("xess fg: beside larp.exe", XessFrameGeneration("", envOf, has, @"C:\ls"), null);
             files.Clear();
             // DLSS frame generation's model: beside larp.exe, or in the DLSS model's folder (LARP_DLSS_PATH, else the first of
-            // dlss\ and the game's folder that holds nvngx_dlss.dll); only on an RTX card. Without it 3x and 4x are not offered.
+            // dlss\ and the game's folder that holds nvngx_dlss.dll); only on an RTX card. FSR Hybrid and XeSS negotiate their counts separately.
             Func<string, bool, bool> dlssFg = delegate (string extra, bool rtx) { return DlssFrameGeneration(extra, envOf, has, @"C:\ls", @"D:\game", rtx); };
             check("dlss fg: nothing found", !dlssFg("", true), null);
             files.Add(@"c:\ls\dlss\nvngx_dlss.dll");
@@ -1277,6 +1372,38 @@ namespace LarpSlop
             envs["LARP_DLSS_PATH"] = @"E:\n";
             check("dlss fg: LARP_DLSS_PATH from the environment", !dlssFg("", true) && dlssFg("LARP_DLSS_PATH=E:\\m", true), null);
             envs.Clear(); files.Clear();
+            // a folder no path can name (a quote, <, >, |), from the Extra switches or the environment: found nowhere, and
+            // nothing throws (each look runs for every state the page gets)
+            files.Add(@"c:\ls\fsr\amd_fidelityfx_loader_dx12.dll"); files.Add(@"c:\ls\xess\libxess.dll");
+            files.Add(@"c:\ls\dlss\nvngx_dlss.dll"); files.Add(@"c:\ls\dlss\nvngx_dlssg.dll");
+            foreach (string bad in new string[] { "\"D:\\my fsr\"", "D:\\a<b>", "D:\\a|b" })
+            {
+                string seen = "";
+                try
+                {
+                    bool fsr, dlss; string at;
+                    Upscalers("LARP_FSR_PATH=" + bad + "\nLARP_DLSS_PATH=" + bad, envOf, has, @"C:\ls", @"D:\game", true, out fsr, out dlss, out at);
+                    if (fsr) seen += "fsr ";
+                    if (dlss) seen += "dlss ";
+                    if (Xess("LARP_XESS_PATH=" + bad, envOf, has, @"C:\ls")) seen += "xess ";
+                    if (XessFrameGeneration("LARP_XESS_PATH=" + bad, envOf, has, @"C:\ls")) seen += "xessFg ";
+                    if (DlssFrameGeneration("LARP_DLSS_PATH=" + bad, envOf, has, @"C:\ls", @"D:\game", true)) seen += "dlssFg ";
+                    if (SeriesSBlocked("LARP_FSR_PATH=" + bad, envOf, has, @"C:\ls", @"D:\game", false) == null) seen += "seriesS ";
+                    envs["LARP_FSR_PATH"] = bad; envs["LARP_XESS_PATH"] = bad;
+                    if (SeriesSBlocked("", envOf, has, @"C:\ls", @"D:\game", false) == null || Xess("", envOf, has, @"C:\ls")) seen += "environment ";
+                }
+                catch (Exception e) { seen = e.GetType().Name; }
+                finally { envs.Clear(); }
+                check("a folder no path can name is found nowhere: " + bad, seen == "", seen);
+            }
+            files.Clear();
+            // the window's paths: %LOCALAPPDATA% and %USERPROFILE% only for whole folder names
+            string profileDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            check("short paths: a whole folder", Places.Short(Places.LocalAppData + @"\larpslop") == @"%LOCALAPPDATA%\larpslop" &&
+                  Places.Short(Places.LocalAppData) == "%LOCALAPPDATA%", Places.Short(Places.LocalAppData + @"\larpslop"));
+            check("short paths: a longer folder's name is not the folder", !Places.Short(Places.LocalAppData + @"Low\x").StartsWith("%LOCALAPPDATA%L", StringComparison.Ordinal) &&
+                  (profileDir.Length == 0 || !Places.Short(profileDir + @"antha\Games").StartsWith("%USERPROFILE%a", StringComparison.Ordinal)),
+                  Places.Short(Places.LocalAppData + @"Low\x"));
             // FSR upscaler version. The override in Advanced has final say.
             Store fs = new Store();
             check("fsr version: none by default", !ForRun(fs, null, null, null, null).ContainsKey(FsrVersion) && FsrVersionOf(fs) == "auto", null);
@@ -1351,11 +1478,53 @@ namespace LarpSlop
                 r = Release.Find(launcher);
                 check("release: development", r != null && r.Larp == Path.Combine(target, @"release\larp.exe") && r.Saves == Path.Combine(launcher, "saves"),
                       r == null ? "none" : r.Larp);
+                // a larp.exe that cannot be read (here a folder in its place, which opening refuses): every switch
+                // unknown and said so, nothing thrown (the start-up's look runs on a pool thread)
+                Release unread = new Release();
+                unread.Larp = target;
+                Dictionary<string, bool> k = null;
+                try { k = unread.Knows(Progress); } catch (Exception) { }
+                check("release: larp.exe unreadable", k != null && k.Count == 1 && !k[Progress] && unread.KnowsUnread, k == null ? "threw" : Json.Write(k));
             }
             catch (Exception e) { check("release", false, e.Message); }
             finally
             {
                 Environment.SetEnvironmentVariable("LARP_SHADER_REPLACE", shaders);
+                try { Directory.Delete(root, true); } catch (Exception) { }
+            }
+
+            // the game's search goes on past a folder it may not list (a made-up game two levels down, after one denied)
+            root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+            DirectoryInfo locked = null;
+            System.Security.AccessControl.FileSystemAccessRule deny = null;
+            try
+            {
+                locked = Directory.CreateDirectory(Path.Combine(root, "a"));
+                Directory.CreateDirectory(Path.Combine(root, @"b\game"));
+                File.WriteAllText(Path.Combine(root, @"b\game\game_scarlett_master.exe"), "");
+                deny = new System.Security.AccessControl.FileSystemAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,
+                    System.Security.AccessControl.FileSystemRights.ListDirectory, System.Security.AccessControl.AccessControlType.Deny);
+                System.Security.AccessControl.DirectorySecurity acl = locked.GetAccessControl();
+                acl.AddAccessRule(deny);
+                locked.SetAccessControl(acl);
+                bool denied;
+                try { Directory.GetDirectories(locked.FullName); denied = false; } catch (UnauthorizedAccessException) { denied = true; }
+                string exe = GameInfo.FindExe(root);
+                check("game search: past a folder it may not list", !denied || exe == Path.Combine(root, @"b\game\game_scarlett_master.exe"), exe ?? "none");
+            }
+            catch (Exception e) { check("game search", false, e.Message); }
+            finally
+            {
+                try
+                {
+                    if (deny != null)
+                    {
+                        System.Security.AccessControl.DirectorySecurity acl = locked.GetAccessControl();
+                        acl.RemoveAccessRule(deny);
+                        locked.SetAccessControl(acl);
+                    }
+                }
+                catch (Exception) { }
                 try { Directory.Delete(root, true); } catch (Exception) { }
             }
 
@@ -1411,15 +1580,16 @@ namespace LarpSlop
                 if (s.IndexOf(InputText, at, StringComparison.Ordinal) >= 0) return Kind.Input;
                 if (s.IndexOf(NotHeldText, at, StringComparison.Ordinal) >= 0) return Kind.NotHeld;
                 Match m = CountRx.Match(s);
-                if (!m.Success) return Kind.None;
-                made = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
-                of = long.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                // (\d takes any script's digits, and a number may be too long for a long: such a line is none of these)
+                if (!m.Success || !long.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out made) ||
+                    !long.TryParse(m.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out of)) { made = of = -1; return Kind.None; }
                 if (m.Groups[3].Value == ", the batch is done") return Kind.BatchDone;
                 held = m.Groups[3].Value.Length > 0;
                 return Kind.Count;
             }
             Match r = s.IndexOf("relaunch: started", StringComparison.Ordinal) >= 0 ? RelaunchRx.Match(s) : Match.Empty;
-            if (r.Success) { made = long.Parse(r.Groups[1].Value, CultureInfo.InvariantCulture); return Kind.Relaunch; }
+            if (r.Success && long.TryParse(r.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out made)) return Kind.Relaunch;
+            made = -1;
             return Kind.None;
         }
 
@@ -1451,12 +1621,18 @@ namespace LarpSlop
                 new object[] { "pipelines: 5 of 9 made in a sentence of other words", Kind.None, -1L, -1L, false },
                 new object[] { "2026-12-07T14:10:05.1Z  WARN larp_gpu::pipeline::make: pipeline: still being made (a driver's compile that may not end) s=62.0 compute=false key=0123abcd shaders=vs_1,ps_2 still_queued=3", Kind.Slow, -1L, -1L, false },
                 new object[] { "2026-12-07T14:12:05.1Z  WARN larp_gpu::pipeline::make: pipeline: let go (LARP_PIPELINE_LET_GO_S): the title is not held for it, and its draws or dispatches are dropped while it is not made (LARP_SKIP_PIPELINES with one of its shaders' hashes leaves it out) s=180.0 compute=true key=0123abcd shaders=cs_9", Kind.LetGo, -1L, -1L, false },
+                // numbers no long holds, and another script's digits: none of these (read on the pipe's thread, where a throw ends the launcher)
+                new object[] { "2026-12-05T14:10:05.1Z  INFO larp_gpu::pipeline::make: pipelines: 99999999999999999999 of 58003 made", Kind.None, -1L, -1L, false },
+                new object[] { "2026-12-05T15:00:00.5Z  INFO larp_hle::modules::lifecycle: relaunch: started pid=99999999999999999999 args=[]", Kind.None, -1L, -1L, false },
+                new object[] { "2026-12-05T14:10:05.1Z  INFO larp_gpu::pipeline::make: pipelines: ١٢ of 58003 made", Kind.None, -1L, -1L, false },
             };
             int passed = 0;
             foreach (object[] c in cases)
             {
                 long made, of; bool held;
-                Kind k = Read((string)c[0], out made, out of, out held);
+                Kind k;
+                try { k = Read((string)c[0], out made, out of, out held); }
+                catch (Exception e) { failures.Add("engine line \"" + c[0] + "\" threw " + e.GetType().Name); continue; }
                 bool ok = k == (Kind)c[1] && made == (long)c[2] && (k == Kind.Relaunch || of == (long)c[3]) && held == (bool)c[4];
                 if (ok) passed++; else failures.Add("engine line \"" + c[0] + "\" gave " + k + " " + made + " " + of + " " + held);
             }
@@ -1524,17 +1700,41 @@ namespace LarpSlop
         {
             object writing = new object();
             Directory.CreateDirectory(Path.GetDirectoryName(logFile));
-            using (StreamWriter w = new StreamWriter(logFile, append, new UTF8Encoding(false)))
+            StreamWriter w = new StreamWriter(logFile, append, new UTF8Encoding(false));
+            bool logging = true;                     // (under writing) the session's log still takes lines
+            int lineFailed = 0;
+            // A line to the session's log. One that cannot be written (the drive full) ends the log, never the game: the
+            // pipes are still read to their end.
+            Action<string> log = delegate (string text)
+            {
+                lock (writing)
+                {
+                    if (!logging) return;
+                    try { w.WriteLine(text); }
+                    catch (ObjectDisposedException) { logging = false; }
+                    catch (IOException x) { logging = false; LauncherLog.Write("the session's log stopped, the game goes on: " + x.Message); }
+                }
+            };
+            try
             {
                 w.AutoFlush = true;
-                lock (writing) { w.WriteLine("> larp.exe " + info.Arguments + "   (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + ")"); }
+                log("> larp.exe " + info.Arguments + "   (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + ")");
+                // (Process calls this on a pool thread of its own: an exception out of it would end the launcher, and the
+                // game at its next line to the broken pipe)
                 DataReceivedEventHandler on = delegate (object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) { if (Interlocked.Increment(ref ends) == 2) piped.Set(); return; }
-                    lock (writing) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
-                    int relaunched = EngineLines.RelaunchPid(e.Data);
-                    if (relaunched > 0) Named(relaunched);
-                    if (line != null) line(e.Data);
+                    log(e.Data);
+                    try
+                    {
+                        int relaunched = EngineLines.RelaunchPid(e.Data);
+                        if (relaunched > 0) Named(relaunched);
+                        if (line != null) line(e.Data);
+                    }
+                    catch (Exception x)
+                    {
+                        if (Interlocked.Exchange(ref lineFailed, 1) == 0) LauncherLog.Write("a line of the game's could not be followed (later ones are not said): " + x);
+                    }
                 };
                 try
                 {
@@ -1570,7 +1770,7 @@ namespace LarpSlop
                             if (child == IntPtr.Zero) break;
                             lock (gate) { current = child; followed.Add(childPid); }
                             if (stopped) TerminateProcess(child, 1);
-                            lock (writing) { try { w.WriteLine("# LARPSLOP: larp.exe started itself again as process " + childPid + "; the session goes on with it"); } catch (ObjectDisposedException) { } }
+                            log("# LARPSLOP: larp.exe started itself again as process " + childPid + "; the session goes on with it");
                             if (Followed != null) Followed(childPid);
                             WaitForSingleObject(child, 0xFFFFFFFF);
                             uint c;
@@ -1588,8 +1788,17 @@ namespace LarpSlop
                 }
                 catch (Exception e)
                 {
-                    lock (writing) { w.WriteLine("The launcher could not start it: " + e.Message); }
+                    log("The launcher could not start it: " + e.Message);
                     return -1;
+                }
+            }
+            finally
+            {
+                lock (writing)
+                {
+                    logging = false;
+                    // (a full drive: the last bytes the writer held are lost, not the session)
+                    try { w.Dispose(); } catch (Exception) { }
                 }
             }
         }
@@ -1699,7 +1908,7 @@ namespace LarpSlop
         // a child of this launcher started after it, and no larp.exe.
         public static int SelfTest(List<string> failures, out int total)
         {
-            total = 2;
+            total = 3;
             int passed = 0;
             using (Process me = Process.GetCurrentProcess())
             {
@@ -1711,6 +1920,21 @@ namespace LarpSlop
                 IntPtr larp = Child(me.Id, born, "larp.exe", out pid);
                 if (larp == IntPtr.Zero) passed++; else { CloseHandle(larp); failures.Add("run: a larp.exe child was found where there is none"); }
             }
+            // lines the launcher fails to follow (every one throws here, and a relaunch line names a process id no long
+            // holds) end neither the launcher nor the run, and the log keeps them: cmd.exe echoes two, in a hidden window
+            string dir = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string logFile = Path.Combine(dir, "session.log");
+                ProcessStartInfo echo = Info(Path.Combine(Environment.SystemDirectory, "cmd.exe"), dir,
+                    "/c echo pipelines: 1 of 2 made& echo relaunch: started pid=99999999999999999999", new Dictionary<string, string>());
+                int code = new Run().Wait(echo, logFile, false, delegate (string l) { throw new InvalidOperationException("self-test"); });
+                List<string> lines = new List<string>(File.ReadAllLines(logFile)).ConvertAll(delegate (string l) { return l.Trim(); });
+                if (code == 0 && lines.Contains("pipelines: 1 of 2 made") && lines.Contains("relaunch: started pid=99999999999999999999")) passed++;
+                else failures.Add("run: lines it could not follow, code " + code + ": " + string.Join(" | ", lines.ToArray()));
+            }
+            catch (Exception e) { failures.Add("run: lines it could not follow: " + e.Message); }
+            finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
             return passed;
         }
     }

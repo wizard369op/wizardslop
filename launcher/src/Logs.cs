@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace LarpSlop
 {
-    // The game sessions' logs (larpslop-<yyyyMMdd-HHmmss>.log, the last 8 kept).
+    // The game sessions' logs (larpslop-<yyyyMMdd-HHmmss>.log, the last Kept of them kept).
     static class Sessions
     {
         public const string Prefix = "larpslop-";
@@ -45,9 +45,10 @@ namespace LarpSlop
         // same moment, how many of them were over it, and by how much at most; left out by the launchers before them)
         // (one line in the log). The launchers before the frame-rate cap was a setting wrote "at30 <%>" in place of
         // "cap <fps>; at-cap <%>": read as the 30 fps cap.
-        public static string Footer(double seconds, string code, string how, SessionFigures figures, SessionCause cause, string fsr = null)
+        public static string Footer(double seconds, string code, string how, SessionFigures figures, SessionCause cause, string fsr = null, string generator = null, string rates = null)
         {
-            return Footer(seconds, code, how) + (fsr == null ? "" : "; fsr " + fsr) + Tail(figures, cause);
+            return Footer(seconds, code, how) + (fsr == null ? "" : "; fsr " + Field(fsr)) +
+                (generator == null ? "" : "; generator " + Field(generator)) + (rates == null ? "" : "; rates " + Field(rates)) + Tail(figures, cause);
         }
 
         static string Tail(SessionFigures f, SessionCause c)
@@ -81,6 +82,7 @@ namespace LarpSlop
                 if (c.Reason != null) s.Append("; reason ").Append(Field(c.Reason));
                 if (c.Module != null) s.Append("; module ").Append(Field(c.Module));
                 if (c.Where != null) s.Append("; where ").Append(Field(c.Where));
+                if (c.MeshRetry) s.Append("; mesh-retry 1");
                 if (c.GenerationChange != null) s.Append("; generation ").Append(Field(c.GenerationChange));
                 if (c.Line != null) s.Append("; line ").Append(OneLine(c.Line));
             }
@@ -100,7 +102,7 @@ namespace LarpSlop
         // A session's end line, read.
         public class End
         {
-            public string At, Code, How, Fsr;
+            public string At, Code, How, Fsr, Generator, Rates;
             public double Seconds;
             public bool Measured;                // this launcher's line: Figures and Cause are what it wrote
             public SessionFigures Figures;
@@ -117,12 +119,12 @@ namespace LarpSlop
             e.Seconds = double.Parse(m.Groups[2].Value, Inv);
             e.Code = m.Groups[3].Value;
             e.How = m.Groups[4].Value;
-            e.Measured = ReadTail(m.Groups[5].Value, out e.Figures, out e.Cause, out e.Fsr);
+            e.Measured = ReadTail(m.Groups[5].Value, out e.Figures, out e.Cause, out e.Fsr, out e.Generator, out e.Rates);
             return e;
         }
 
         // What Tail wrote, read back; false for an end line without it (no "; cause ").
-        static bool ReadTail(string tail, out SessionFigures f, out SessionCause c, out string fsr)
+        static bool ReadTail(string tail, out SessionFigures f, out SessionCause c, out string fsr, out string generator, out string rates)
         {
             f = null; c = null;
             tail = (tail ?? "").TrimEnd();
@@ -136,6 +138,8 @@ namespace LarpSlop
             }
             string cause;
             fsr = Text(v, "fsr");
+            generator = Text(v, "generator");
+            rates = Text(v, "rates");
             if (!v.TryGetValue("cause", out cause)) return false;
             if (cause != "none")
             {
@@ -145,6 +149,7 @@ namespace LarpSlop
                 c.Module = Text(v, "module");
                 c.Where = Text(v, "where");
                 c.GenerationChange = Text(v, "generation");
+                c.MeshRetry = cause == "gpu-removed" && Text(v, "mesh-retry") == "1";
                 c.Line = at >= 0 ? tail.Substring(at + 7) : null;
             }
             if (v.ContainsKey("play"))
@@ -195,7 +200,8 @@ namespace LarpSlop
         }
 
         // A session whose end line is missing (the launcher was closed while the game ran) or has no figures: its
-        // figures and cause from the log itself, read once per launcher run (a log that grows is read again).
+        // figures and cause from the log itself, read once per launcher run (a log that grows is read again; one that
+        // could not be read to its end, another program holding it, is read again next time).
         static readonly Dictionary<string, object[]> measured = new Dictionary<string, object[]>();
 
         static void Measure(string path, FileInfo fi, int? code, string how, out SessionFigures f, out SessionCause c)
@@ -204,15 +210,29 @@ namespace LarpSlop
             string key = path + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + how + "|" + code;
             object[] got;
             lock (measured) if (measured.TryGetValue(key, out got)) { f = (SessionFigures)got[0]; c = (SessionCause)got[1]; return; }
+            bool whole = false;
             try
             {
                 string exe = Store.Load().GameExe();
-                SessionStats s = SessionStats.OfLog(path, Redact.Who.Here(exe != null ? Path.GetDirectoryName(exe) : null));
+                SessionStats s = SessionStats.OfLog(path, Redact.Who.Here(exe != null ? Path.GetDirectoryName(exe) : null), out whole);
                 f = s.Figures();
                 c = s.CauseOf(code, how);
             }
+            catch (Exception) { f = null; c = null; whole = false; }
+            if (whole) lock (measured) measured[key] = new object[] { f, c };
+        }
+
+        // The figures and cause of a session whose end line has none (or that has no end line: `code` null, `how`
+        // "unknown"), from its log, as the list shows them.
+        public static void Measured(string path, int? code, string how, out SessionFigures f, out SessionCause c)
+        {
+            f = null; c = null;
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                if (fi.Exists) Measure(path, fi, code, how, out f, out c);
+            }
             catch (Exception) { f = null; c = null; }
-            lock (measured) measured[key] = new object[] { f, c };
         }
 
         // A log the page may ask for: a session's, by its file name in the logs folder only.
@@ -243,51 +263,68 @@ namespace LarpSlop
                 Redact.Who who = null;
                 try { string exe = Store.Load().GameExe(); who = Redact.Who.Here(exe != null ? Path.GetDirectoryName(exe) : null); }
                 catch (Exception) { who = Redact.Who.Here(null); }
-                Func<string, string> clean = delegate (string t) { return Redact.Text(t, who); };
-                string[] files = Directory.GetFiles(Places.Logs, Prefix + "*.log");
-                Array.Sort(files, StringComparer.Ordinal);
-                Array.Reverse(files);
-                for (int i = 0; i < files.Length && list.Count < Kept; i++)
+                // (a switch is one value: a folder named in it runs to its end)
+                Func<string, string> clean = delegate (string t) { return Redact.Value(t, who); };
+                List<FileInfo> newest = Newest(Directory.GetFiles(Places.Logs, Prefix + "*.log"));
+                for (int i = 0; i < newest.Count && list.Count < Kept; i++)
                 {
-                    string id = Path.GetFileName(files[i]);
+                    FileInfo fi = newest[i];
+                    string id = fi.Name, path = fi.FullName;
                     DateTime? start = StartOf(id);
                     if (start == null) continue;
                     Dictionary<string, object> d = new Dictionary<string, object>();
                     d["id"] = id;
                     d["kind"] = "game";
                     d["start"] = start.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
-                    FileInfo fi = new FileInfo(files[i]);
                     d["bytes"] = fi.Length;
-                    d["dred"] = HeadDred(files[i]);
+                    // (the switches the run was given, not its header's refused Extra lines, which may name the same)
+                    RunInfo run = ReadRun(path);
+                    d["dred"] = run.Dred;
                     // stats: SessionFigures.ToJson() or null; cause: SessionCause.ToJson() or null
                     SessionFigures figures = null;
                     SessionCause cause = null;
                     if (id == running) { d["how"] = "running"; }
                     else
                     {
-                        End end = ReadEnd(TailText(files[i], 4096));
+                        End end = ReadEnd(TailText(path, 4096));
                         if (end != null)
                         {
                             d["seconds"] = end.Seconds;
                             d["code"] = end.Code;
                             d["how"] = end.How;
                             d["fsr"] = end.Fsr;
+                            d["generator"] = end.Generator;
+                            d["rates"] = end.Rates;
                             if (end.Measured) { figures = end.Figures; cause = end.Cause; }
-                            else Measure(files[i], fi, CodeOf(end.Code), end.How, out figures, out cause);
+                            else Measure(path, fi, CodeOf(end.Code), end.How, out figures, out cause);
                         }
                         else
                         {
-                            // no end line: the launcher was closed while the game ran
+                            // no end line: the launcher was closed while the game ran (both times in UTC, so a change
+                            // of the clocks in between does not count)
                             d["how"] = "unknown";
-                            d["seconds"] = Math.Max(0, (fi.LastWriteTime - start.Value).TotalSeconds);
-                            Measure(files[i], fi, null, "unknown", out figures, out cause);
+                            d["seconds"] = Math.Max(0, (fi.LastWriteTimeUtc - start.Value.ToUniversalTime()).TotalSeconds);
+                            Measure(path, fi, null, "unknown", out figures, out cause);
                         }
                     }
-                    if (id != running) FillMemory(files[i], figures);
+                    // Older footers clipped the fault before the stopped list. Read a bounded
+                    // tail for GPU failures only and never treat a footer as an engine line.
+                    if (cause != null && cause.Id == "gpu-removed" && !cause.MeshRetry && run.Launcher != null &&
+                        !run.Switches.Exists(delegate (string entry) { return entry.StartsWith("LARP_SKIP_MESH=", StringComparison.OrdinalIgnoreCase); }))
+                    {
+                        foreach (string raw in TailText(path, 128 * 1024).Split('\n'))
+                        {
+                            string line = SessionStats.Plain(raw).TrimEnd('\r');
+                            if (!line.StartsWith("larp: host GPU failure:", StringComparison.Ordinal)) continue;
+                            cause.MeshRetry = SessionStats.RetryCandidate(line);
+                            break;
+                        }
+                    }
+                    if (id != running) FillMemory(path, figures);
                     d["stats"] = figures != null ? figures.ToJson() : null;
                     d["cause"] = cause != null ? cause.ToJson() : null;
                     // what it ran with (RunInfo.ToJson: the game's version and settings null where not recorded)
-                    try { d["run"] = ReadRun(files[i]).ToJson(clean); } catch (Exception) { d["run"] = null; }
+                    try { d["run"] = run.ToJson(clean); } catch (Exception) { d["run"] = null; }
                     list.Add(d);
                 }
             }
@@ -295,25 +332,24 @@ namespace LarpSlop
             return list;
         }
 
+        // The session logs, newest first by when each was last written (the name says the PC's clock at Play, which
+        // may have been behind); by name where two were written at the same time.
+        public static List<FileInfo> Newest(string[] files)
+        {
+            List<FileInfo> all = new List<FileInfo>();
+            foreach (string f in files) all.Add(new FileInfo(f));
+            all.Sort(delegate (FileInfo x, FileInfo y)
+            {
+                int by = y.LastWriteTimeUtc.CompareTo(x.LastWriteTimeUtc);
+                return by != 0 ? by : string.CompareOrdinal(y.Name, x.Name);
+            });
+            return all;
+        }
+
         // The sessions the list shows, and the logs the launcher keeps (StartGame deletes the older ones).
         public const int Kept = 16;
         // The launcher's own log, as the page asks for it.
         public const string LauncherLogId = "launcher.log";
-
-        // Whether a session ran with the crash data on (its first line lists the switches it ran with).
-        static bool HeadDred(string path)
-        {
-            try
-            {
-                using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader r = new StreamReader(f, Encoding.UTF8))
-                {
-                    string head = r.ReadLine() ?? "";
-                    return head.StartsWith("# LARPSLOP", StringComparison.Ordinal) && head.Contains(" LARP_D3D12_DRED=");
-                }
-            }
-            catch (Exception) { return false; }
-        }
 
         // ---------------------------------------------------------------- what a session ran with
 
@@ -415,13 +451,23 @@ namespace LarpSlop
             }
 
             // The game's settings at the start, in one line ("" for none not at their default).
-            public string IniText()
+            public string IniText() { return string.Join("; ", IniParts().ToArray()); }
+
+            // ...one item each ("texture_detail = 1 level down", then "2 keys changed").
+            public List<string> IniParts()
             {
                 List<string> said = new List<string>();
                 foreach (KeyValuePair<string, string> p in Picture) said.Add(p.Key + " = " + p.Value);
                 foreach (KeyValuePair<string, string> p in Controls) said.Add(p.Key + " = " + p.Value);
                 if (Keys > 0) said.Add(Keys == 1 ? "1 key changed" : Keys + " keys changed");
-                return string.Join("; ", said.ToArray());
+                return said;
+            }
+
+            // The run had the card's crash data on: LARP_D3D12_DRED among the switches it was given (larp takes any
+            // value as on). An Extra line refused at the start is not among them, though the header names it.
+            public bool Dred
+            {
+                get { return Switches.Exists(delegate (string s) { return s.StartsWith("LARP_D3D12_DRED=", StringComparison.OrdinalIgnoreCase); }); }
             }
         }
 
@@ -506,10 +552,11 @@ namespace LarpSlop
                 if (got == null)
                 {
                     long n, over, mb;
+                    bool whole;
                     // (no cause is made, so no line is kept: the redaction's player does not matter here)
-                    SessionStats s = SessionStats.OfLog(path, Redact.Who.Here(null));
+                    SessionStats s = SessionStats.OfLog(path, Redact.Who.Here(null), out whole);
                     got = s.MemorySamples(out n, out over, out mb) ? new long[] { n, over, mb } : new long[0];
-                    lock (memorySeen) memorySeen[key] = got;
+                    if (whole) lock (memorySeen) memorySeen[key] = got;
                 }
             }
             catch (Exception) { return; }
@@ -530,6 +577,44 @@ namespace LarpSlop
                 }
             }
             catch (Exception) { return ""; }
+        }
+
+        // The end of a log, at most `bytes` of it, whole lines only: a line the cut falls in is left out (a path cut
+        // there would have lost its drive, and the redaction would not know it).
+        public static string TailLines(string path, int bytes)
+        {
+            try
+            {
+                using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    long from = Math.Max(0, f.Length - bytes);
+                    bool cut = from > 0;
+                    if (cut) from--;                        // (the byte before: a line break there cuts nothing)
+                    f.Seek(from, SeekOrigin.Begin);
+                    byte[] buf = new byte[f.Length - from];
+                    int got = 0, n;
+                    while (got < buf.Length && (n = f.Read(buf, got, buf.Length - got)) > 0) got += n;
+                    int start = 0;
+                    if (cut)
+                    {
+                        int nl = Array.IndexOf(buf, (byte)'\n', 0, got);
+                        start = nl < 0 ? got : nl + 1;
+                    }
+                    return Encoding.UTF8.GetString(buf, start, got - start);
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        // The launcher's own log for a report: its newest `bytes`, whole lines. It moves to launcher.old.log at 1 MB
+        // (LauncherLog.Write); while it is shorter than `bytes`, the end of the old one comes first.
+        public static string LauncherLogText(string path, string oldPath, int bytes)
+        {
+            string now = TailLines(path, bytes);
+            long length = 0;
+            try { FileInfo fi = new FileInfo(path); if (fi.Exists) length = fi.Length; } catch (Exception) { }
+            if (length >= bytes || string.IsNullOrEmpty(oldPath)) return now;
+            return TailLines(oldPath, (int)(bytes - length)) + now;
         }
     }
 
@@ -624,7 +709,8 @@ namespace LarpSlop
                     partial.Length = 0;
                 }
                 else if (partial.Length < LongestLine) partial.Append(c);
-                else if (partial.Length == LongestLine) partial.Append('\u2026');
+                // (a line of LongestLine exactly is whole: its CRLF's \r is no cut)
+                else if (partial.Length == LongestLine && c != '\r') partial.Append('\u2026');
             }
         }
 
@@ -674,6 +760,12 @@ namespace LarpSlop
                 File.WriteAllText(b, new string('x', 5000) + "\nshort\n", utf8);
                 List<string> lb = new Tail("b", b).Read(5000, true, null, out more);
                 total++; check("a long line cut", lb.Count == 2 && lb[0].Length == LongestLine + 1 && lb[0][LongestLine] == '\u2026' && lb[1] == "short");
+                // a line of LongestLine exactly, CRLF (as the session logs end theirs): whole, no "\u2026"; one more: cut
+                string b2 = Path.Combine(dir, "b2.log");
+                File.WriteAllText(b2, new string('y', LongestLine) + "\r\n" + new string('z', LongestLine + 1) + "\r\nend\r\n", utf8);
+                List<string> lb2 = new Tail("b2", b2).Read(5000, true, null, out more);
+                total++; check("a line of the longest length exactly, not cut", lb2.Count == 3 && lb2[0] == new string('y', LongestLine) &&
+                               lb2[1] == new string('z', LongestLine) + "\u2026" && lb2[2] == "end");
 
                 // a character of 3 bytes across the 64 KiB buffers' edge (655 lines of 100 bytes, 34 more, then "€")
                 string c = Path.Combine(dir, "c.log");
@@ -711,10 +803,18 @@ namespace LarpSlop
     }
 
     // Takes the player's name and folders out of a text, for a log that leaves the PC.
-    //   the Windows user name and the computer name  ->  <user>, <pc>   (whole words, any case)
-    //   %LOCALAPPDATA%\larpslop\..., \larp\...        ->  kept below it (the launcher's folders, larp's cache)
-    //   a path in the game's folder                   ->  kept (with %USERPROFILE% for the profile part)
-    //   any other drive or network path               ->  <folder> (its file name goes too)
+    //   the Windows user name and the computer name  ->  <user>, <pc>   (any case, not inside a longer word: next to
+    //                                                    a digit or _ it goes too; a name that is also a word the
+    //                                                    logs use, such as PC or Max, inside a path only)
+    //   %LOCALAPPDATA%\larpslop\..., \larp\...        ->  kept below it (the launcher's folders, larp's cache), but
+    //                                                    save-import\zip\<folder>: a save ZIP's own names go
+    //   a path in the game's folder                   ->  kept (with %USERPROFILE% for the profile part), unless
+    //                                                    that folder is a root, the profile or Desktop, Documents...
+    //   a drive alone (D:\)                           ->  kept
+    //   any other path, or one with a ..              ->  <folder> (its file name goes too)
+    // A path may be written with \, / or \\ (JSON and Rust's {:?} double it), start with \\?\ (C:, UNC\, Volume{...}),
+    // //server, \Device, a drive without its \ (C:x\y), or %USERPROFILE% or %LOCALAPPDATA% as the launcher writes
+    // it, and hold any character Windows allows in a name.
     static class Redact
     {
         public class Who
@@ -733,24 +833,162 @@ namespace LarpSlop
             }
         }
 
-        // A drive path (C:\ or C:/), or a network path (\\server\share); folder names may hold spaces, the last part not.
+        // A path's start: its root (\\?\ or \\.\ and C:, UNC\server or any other name such as Volume{...}; a drive;
+        // \\server or \\\\server as JSON writes it; //server; \Device; or %NAME%) and its first separator (`sep`: \, /
+        // or \\), or a drive without one (C:x\y, only with a \ after its first name); its folders (any character Windows
+        // allows in a name, an apostrophe, a comma or a bracket too, but no line break, no space at the end and no
+        // " %NAME%\" that starts the next path: "...\cache, then %TEMP%\x" is two), and the first word of its last part,
+        // which ends at a space or at a character text puts after a path (, ; ( ) [ ] or a closing quote). How far the
+        // last part runs past that space is OnePath's to say.
         static readonly Regex PathRx = new Regex(
-            @"(?:(?<![A-Za-z0-9])[A-Za-z]:|\\\\[^\\/\s""'<>|*?:]+)[\\/](?:[^\\/\r\n""'<>|*?:]+[\\/])*[^\\/\s""'<>|*?:,;()\[\]]*",
+            @"(?:(?:\\\\[?.]\\(?:UNC\\[^\\/\s""'<>|*?:]+|[A-Za-z]:|[^\\/\s""'<>|*?:]+)|(?<![A-Za-z0-9])[A-Za-z]:|(?<![\w.\-])\\\\(?:\\\\)?[^\\/\s""'<>|*?:]+|" +
+            @"(?<![\w.\-:/])//[^\\/\s""'<>|*?:]+|(?<![\w.\-\\])\\Device|%[A-Za-z_][A-Za-z0-9_()]*%)(?<sep>\\\\|[\\/])|" +
+            @"(?<![A-Za-z0-9])[A-Za-z]:(?=[^\\/\s""<>|*?:,;()\[\]']+\\))" +
+            @"(?:(?:(?!(?<=\s)%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))[^\\/\x00-\x1F""<>|*?:]|<(?:user|pc)>)+(?<!\s)(?:\\\\|[\\/]))*" +
+            @"(?:[^\\/\s""<>|*?:,;()\[\]']|<(?:user|pc)>|'(?=[^\\/\s""<>|*?:,;()\[\]']))*",
             RegexOptions.CultureInvariant);
 
         public static string Text(string text, Who w)
         {
             if (string.IsNullOrEmpty(text)) return text;
-            string s = PathRx.Replace(text, delegate (Match m) { return OnePath(m.Value, w); });
-            s = Word(s, w.User, "<user>");
-            s = Word(s, w.Machine, "<pc>");
-            return s;
+            StringBuilder b = new StringBuilder(text.Length);
+            int at = 0;
+            for (Match m = PathRx.Match(text); m.Success; m = PathRx.Match(text, at))
+            {
+                int end;
+                string one = OnePath(text, m, w, -1, out end);
+                b.Append(Names(text.Substring(at, m.Index - at), w, false)).Append(one);
+                at = end;
+            }
+            return b.Append(Names(text.Substring(at), w, false)).ToString();
         }
 
-        static string Word(string s, string name, string placeholder)
+        // A value that is one thing (a setting, one switch, a line of Extra): where a line is a path, NAME=path or
+        // $env:NAME = 'path', the path runs to the line's end, less a closing quote ("D:\my in sr" is one folder).
+        // Any other line as Text.
+        public static string Value(string value, Who w)
         {
-            if (string.IsNullOrEmpty(name) || name.Length < 2) return s;
-            return Regex.Replace(s, @"(?<![A-Za-z0-9_])" + Regex.Escape(name) + @"(?![A-Za-z0-9_])", placeholder, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (string.IsNullOrEmpty(value)) return value;
+            string[] lines = value.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                Match m = PathRx.Match(line);
+                if (!m.Success || !ValueHead.IsMatch(line.Substring(0, m.Index))) { lines[i] = Text(line, w); continue; }
+                int to = line.Length, end;
+                while (to > m.Index + m.Length && "\r\"' ;".IndexOf(line[to - 1]) >= 0) to--;
+                string one = OnePath(line, m, w, to, out end);
+                lines[i] = Names(line.Substring(0, m.Index), w, false) + one + Text(line.Substring(end), w);
+            }
+            return string.Join("\n", lines);
+        }
+
+        static readonly Regex ValueHead = new Regex(@"^\s*(?:set\s+|\$env:)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?[""']?$",
+                                                    RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        // The user's and the computer's names in a text. Outside a path, a name that is also a word the logs use is
+        // left: "the PC's memory" stays readable (and CardLineRx still reads it), "max" stays "max".
+        static string Names(string s, Who w, bool inPath)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            s = Word(s, w.User, "<user>", inPath);
+            return Word(s, w.Machine, "<pc>", inPath);
+        }
+
+        // (Not inside a longer word, "averything"; next to a digit or _ it goes: "avery_copy", "DESKTOP-K7Q2_old".)
+        static string Word(string s, string name, string placeholder, bool inPath)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length < 2 || (!inPath && Common.Contains(name))) return s;
+            return Regex.Replace(s, @"(?<![A-Za-z])" + Regex.Escape(name) + @"(?![A-Za-z])", placeholder, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+
+        // Words larp's and the launcher's lines use (and the placeholders), any case: as a user or computer name,
+        // replaced inside a path only.
+        static readonly HashSet<string> Common = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "pc", "user", "users", "folder", "admin", "administrator", "owner", "player", "gamer", "guest", "test", "home", "default",
+            "game", "games", "larp", "larpslop", "launcher", "max", "min", "data", "cache", "card", "host", "title", "device", "system",
+            "windows", "local", "info", "warn", "error", "debug", "trace", "frame", "frames", "memory", "storage", "shader", "shaders",
+            "pipeline", "pipelines",
+        };
+
+        // How far a path's last part may run past its first word (a name with spaces: "E:\Jan Novak", "notes for X.txt").
+        // Words: each after one space (any space but a line break: a name may hold U+00A0 or U+3000), until two spaces,
+        // the end of the line, a character a path stops at, another path, a NAME= (the next switch or field), an option
+        // (-x; a "-" alone is a name's: "OneDrive - Contoso") or a hex number (0x7ff).
+        static readonly Regex Assignment = new Regex(@"^[A-Za-z_][A-Za-z0-9_]*=", RegexOptions.CultureInvariant);
+        static readonly Regex HexNumber = new Regex(@"^0[xX][0-9A-Fa-f]+", RegexOptions.CultureInvariant);
+        static readonly Regex Option = new Regex(@"^--?[A-Za-z]", RegexOptions.CultureInvariant);
+        static readonly Regex Number = new Regex(@"^[0-9]+(?:\.[0-9]+)?$", RegexOptions.CultureInvariant);
+        // Words that join a folder to the rest of a sentence ("D:\my sr cannot be read", "C:\a to D:\b"), lower case only
+        // (In, The in a name are none).
+        static readonly HashSet<string> Joins = new HashSet<string>(StringComparer.Ordinal) {
+            "a", "an", "the", "at", "to", "from", "into", "in", "on", "of", "for", "with", "by", "as", "via", "and", "or", "but",
+            "not", "no", "is", "was", "are", "were", "be", "been", "has", "had", "have", "does", "did", "do", "can", "cannot", "can't",
+            "could", "couldn't", "will", "won't", "would", "failed", "exists", "already", "because", "now", "then", "while", "when",
+            "after", "before", "instead", "using",
+        };
+        // Other words larp's and the launcher's lines put after a path ("could not be read", "was stopped after 3
+        // folders", "in 12 s", "is in use by another program", "x.zip copied").
+        static readonly HashSet<string> Said = new HashSet<string>(StringComparer.Ordinal) {
+            "read", "written", "checked", "copied", "moved", "deleted", "found", "made", "opened", "loaded", "load", "used", "use",
+            "kept", "left", "stopped", "started", "run", "missing", "denied", "invalid", "free", "full", "empty", "ready", "here",
+            "there", "place", "back", "put", "another", "program", "done", "ok", "s", "ms", "bytes", "files", "folders", "saves",
+            "MB", "GB",
+        };
+
+        // A character of a path's last part (an apostrophe only inside a word: O'Brien, not a closing quote).
+        static bool NameChar(string s, int i)
+        {
+            char c = s[i];
+            if (c == '\'') return i + 1 < s.Length && s[i + 1] != '\'' && NameChar(s, i + 1);
+            return c > ' ' && !char.IsWhiteSpace(c) && "\\/\"<>|*?:,;()[]".IndexOf(c) < 0;
+        }
+
+        // A space between a name's words: ' ', or any other but a tab or a line break (no name holds those).
+        static bool Space(char c)
+        {
+            return c == ' ' || (c > '\x7f' && char.IsWhiteSpace(c) && c != '\u0085' && c != '\u2028' && c != '\u2029');
+        }
+
+        static List<int> Words(string s, int at)
+        {
+            List<int> ends = new List<int>();
+            while (at + 1 < s.Length && Space(s[at]) && NameChar(s, at + 1))
+            {
+                int end = at + 1;
+                while (end < s.Length && NameChar(s, end)) end++;
+                string word = s.Substring(at + 1, end - at - 1);
+                // (another path: a %NAME%\, \\server, a drive, C:x without its \)
+                bool path = end < s.Length && (s[end] == '\\' || s[end] == '/' ||
+                                                (s[end] == ':' && end + 1 < s.Length && (s[end + 1] == '\\' || s[end + 1] == '/' ||
+                                                                                         (word.Length == 1 && NameChar(s, end + 1)))));
+                if (path || Option.IsMatch(word) || Assignment.IsMatch(word) || HexNumber.IsMatch(word)) break;
+                ends.Add(end);
+                at = end;
+            }
+            return ends;
+        }
+
+        // Where a path not kept whole ends past its first word (`words`: Words' ends after `end`). After NAME=, at its
+        // last word (the next switch starts the next). Else at the clause's end ("D:\Backup of Jan Novak (12 ms)",
+        // "OneDrive - Contoso"), less the words at its end that are the log's own: a word of Joins or Said, then only
+        // those and numbers ("D:\my sr cannot be read: ...", "C:\a to D:\b", "E:\x in 12 s"). A name may lose its own
+        // last words of that kind to the text; nothing else of it shows.
+        static int NameEnd(string s, int end, List<int> words, bool assigned)
+        {
+            if (words.Count == 0) return end;
+            if (assigned) return words[words.Count - 1];
+            for (int i = 0; i < words.Count; i++)
+            {
+                bool own = true;
+                for (int j = i; j < words.Count && own; j++)
+                {
+                    string word = WordAt(s, end, words, j).TrimEnd('.');
+                    own = Joins.Contains(word) || Said.Contains(word) || (j > i && Number.IsMatch(word));
+                }
+                if (own) return i == 0 ? end : words[i - 1];
+            }
+            return words[words.Count - 1];
         }
 
         static string Clean(string p) { return (p ?? "").Replace('/', '\\').TrimEnd('\\'); }
@@ -767,23 +1005,130 @@ namespace LarpSlop
 
         // The folders in %LOCALAPPDATA% whose paths are kept: the launcher's (Places.Home) and larp's default cache.
         static readonly string[] Own = { "larpslop", "larp" };
+        // The launcher's folder whose names below its first part are the player's (SaveImport.Staging).
+        const string Import = @"\save-import\";
 
-        static string OnePath(string raw, Who w)
+        // The path PathRx found at `m` in `s`: what takes its place, and where the text after it starts (`end`).
+        // `upTo` past the match: the path runs to there (Value); -1: to its closing quote when it is in quotes on its
+        // line ('D:\Jan, Novak'), else as far as NameEnd says.
+        static string OnePath(string s, Match m, Who w, int upTo, out int end)
         {
-            string p = raw.Replace('/', '\\');
-            string prefix = "";
-            if (p.StartsWith(@"\\?\")) { prefix = @"\\?\"; p = p.Substring(4); }
-            string rest;
-            if ((rest = Under(p, w.GameDir)) != null)
+            end = m.Index + m.Length;
+            bool doubled = m.Groups["sep"].Length == 2;
+            string prefix = m.Value.StartsWith(@"\\?\", StringComparison.Ordinal) ? @"\\?\" : "";
+            string last = m.Value.Substring(Math.Max(m.Value.LastIndexOf('\\'), m.Value.LastIndexOf('/')) + 1);
+            char before = m.Index > 0 ? s[m.Index - 1] : ' ';
+            bool closed = false;
+            if (upTo < 0 && (before == '"' || before == '\''))
             {
-                string game = Clean(w.GameDir), profile = Clean(w.Profile);
-                string inProfile = profile.Length > 0 ? Under(game, profile) : null;
-                return prefix + (inProfile != null ? "%USERPROFILE%" + inProfile : game) + rest;
+                // (the closing quote: an apostrophe only where no letter follows it, O'Brien's is a name's; in the last
+                // part when PathRx took it with what follows, as in '...\v3'.)
+                int line = s.IndexOfAny(new[] { '\r', '\n' }, end), to = line < 0 ? s.Length : line, close = -1;
+                for (int i = end - last.Length; i < to && close < 0; i++)
+                    if (s[i] == before && (before == '"' || i + 1 >= s.Length || !char.IsLetter(s[i + 1]))) close = i;
+                if (close >= 0 && close < end) { end = close; closed = true; }
+                else if (close > end) upTo = close;
             }
-            foreach (string own in Own)
-                if ((rest = Under(p, Path.Combine(Clean(w.LocalAppData), own))) != null) return prefix + @"%LOCALAPPDATA%\" + own + rest;
+            List<int> words = upTo < 0 && !closed && last.Length > 0 ? Words(s, end) : new List<int>();
+            int far = upTo > end ? upTo : NameEnd(s, end, words, before == '=');
+            // kept as it is: the shortest of its possible ends that is in a kept folder (the game's "Copy One", then
+            // " started" as text); kept up to a folder whose names are the player's: to where it ends as any other
+            List<int> ends = new List<int>();
+            if (upTo > end) ends.Add(upTo);
+            ends.Add(end);
+            ends.AddRange(words);
+            foreach (int e in ends)
+            {
+                bool part;
+                string kept = Kept(s.Substring(m.Index, e - m.Index), w, doubled, out part);
+                if (kept != null) { end = part ? Math.Max(e, far) : e; return kept; }
+            }
+            end = far;
             // (No file names either: a name like "notes for X.txt" can say who they are.)
             return prefix + "<folder>";
+        }
+
+        static string WordAt(string s, int from, List<int> ends, int i)
+        {
+            int start = (i == 0 ? from : ends[i - 1]) + 1;
+            return s.Substring(start, ends[i] - start);
+        }
+
+        // A path as kept (in the game's folder, in the launcher's or larp's folder in %LOCALAPPDATA%, or a drive alone),
+        // with the separators it was written with; null for any other, and for one with a ".." (it may lead out).
+        // `part`: kept up to a folder whose names are the player's, the rest of it <folder>.
+        static string Kept(string raw, Who w, bool doubled, out bool part)
+        {
+            part = false;
+            string prefix, p = Normal(raw, w, out prefix), rest, kept = null;
+            if (Array.IndexOf(p.Split('\\'), "..") >= 0) return null;
+            string local = Clean(w.LocalAppData), game = GameFolder(w);
+            if (BareDrive.IsMatch(p)) kept = p;
+            // (the game's folder as it is, or as it reads once its names are taken out: redacted again, the same)
+            else if ((rest = Under(p, game)) != null || (rest = Under(p, Names(game, w, true))) != null)
+            {
+                string profile = Clean(w.Profile);
+                string inProfile = profile.Length > 0 ? Under(game, profile) : null;
+                kept = inProfile != null ? "%USERPROFILE%" + Names(inProfile + rest, w, true) : Names(game + rest, w, true);
+            }
+            else if (local.Length > 0)
+                foreach (string own in Own)
+                    if ((rest = Under(p, local + "\\" + own)) != null)
+                    {
+                        // (a save ZIP unpacks into save-import\zip with its own folder names: those go)
+                        int cut = own == "larpslop" && rest.StartsWith(Import, StringComparison.OrdinalIgnoreCase) ? rest.IndexOf('\\', Import.Length) : -1;
+                        part = cut > 0 && cut + 1 < rest.Length;
+                        kept = @"%LOCALAPPDATA%\" + own + (part ? Names(rest.Substring(0, cut + 1), w, true) + "<folder>" : Names(rest, w, true));
+                        break;
+                    }
+            if (kept == null) return null;
+            kept = prefix + kept;
+            return doubled ? kept.Replace(@"\", @"\\") : kept;
+        }
+
+        // The game's folder, when the paths in it can be kept: not a drive's or a share's root, not the profile, a
+        // folder above it or %LOCALAPPDATA%, and not a folder that holds a player's everything (Desktop, Documents,
+        // Downloads, OneDrive...). A game there keeps no path: the whole drive or profile would count as the game's.
+        static string GameFolder(Who w)
+        {
+            string game = Clean(w.GameDir);
+            if (game.Length == 0 || Root.IsMatch(game) || Array.IndexOf(game.Split('\\'), "..") >= 0) return "";
+            string name = game.Substring(game.LastIndexOf('\\') + 1);
+            if (Everything.Contains(name) || name.StartsWith("OneDrive", StringComparison.OrdinalIgnoreCase)) return "";
+            foreach (string all in new[] { w.Profile, w.LocalAppData })
+                if (Clean(all).Length > 0 && Under(Clean(all), game) != null) return "";
+            return game;
+        }
+
+        static readonly Regex Root = new Regex(@"^(?:[A-Za-z]:|\\\\[^\\]+(?:\\[^\\]+)?)$", RegexOptions.CultureInvariant);
+        static readonly HashSet<string> Everything = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "Desktop", "Documents", "My Documents", "Downloads", "Pictures", "Videos", "Music", "Saved Games", "Public", "AppData", "Temp",
+        };
+
+        static readonly Regex BareDrive = new Regex(@"^[A-Za-z]:\\?$", RegexOptions.CultureInvariant);
+        static readonly Regex Backslashes = new Regex(@"\\{2,}", RegexOptions.CultureInvariant);
+        static readonly Regex EnvRoot = new Regex(@"^%([A-Za-z_][A-Za-z0-9_()]*)%(?=\\|$)", RegexOptions.CultureInvariant);
+
+        // A path as Windows writes it: \ for / and for \\ (a network path keeps its leading \\), without its \\?\
+        // (`prefix`), %USERPROFILE% and %LOCALAPPDATA% said in full.
+        static string Normal(string raw, Who w, out string prefix)
+        {
+            string p = raw.Replace('/', '\\');
+            prefix = "";
+            if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { prefix = @"\\?\"; p = @"\\" + p.Substring(8); }
+            else if (p.StartsWith(@"\\?\", StringComparison.Ordinal)) { prefix = @"\\?\"; p = p.Substring(4); }
+            bool unc = p.StartsWith(@"\\", StringComparison.Ordinal);
+            p = Backslashes.Replace(p, @"\");
+            if (unc) p = @"\" + p;
+            Match v = EnvRoot.Match(p);
+            if (v.Success)
+            {
+                string name = v.Groups[1].Value, dir = null;
+                if (name.Equals("USERPROFILE", StringComparison.OrdinalIgnoreCase)) dir = w.Profile;
+                else if (name.Equals("LOCALAPPDATA", StringComparison.OrdinalIgnoreCase)) dir = w.LocalAppData;
+                if (!string.IsNullOrEmpty(dir)) p = Clean(dir) + p.Substring(v.Length);
+            }
+            return p;
         }
 
         // The self-tests (larpslop.exe --selftest runs them): a made-up player, never this PC's.
@@ -791,6 +1136,17 @@ namespace LarpSlop
         {
             Who a = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"D:\Games\Copy One" };
             Who b = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"C:\Users\avery\Games\Copy" };
+            Who o = new Who { User = "O'Brien", Machine = "OBRIEN-LAPTOP", Profile = @"C:\Users\O'Brien", LocalAppData = @"C:\Users\O'Brien\AppData\Local", GameDir = @"D:\Games\Copy One" };
+            Who z = new Who { User = "Zoë Ñúñez", Machine = "ZOË-PC", Profile = @"C:\Users\Zoë Ñúñez", LocalAppData = @"C:\Users\Zoë Ñúñez\AppData\Local", GameDir = @"D:\Games\Copy One" };
+            Who l = new Who { User = "larp", Machine = "PC", Profile = @"C:\Users\larp", LocalAppData = @"C:\Users\larp\AppData\Local", GameDir = @"D:\Games\Copy One" };
+            Who mx = new Who { User = "Max", Machine = "PC", Profile = @"C:\Users\Max", LocalAppData = @"C:\Users\Max\AppData\Local", GameDir = @"D:\Max\Copy" };
+            // (the game's folder at a drive's root, a share's, on the Desktop, the profile itself; joined to the user's name)
+            Who er = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"E:\" };
+            Who sr = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"\\nas\share" };
+            Who dk = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"C:\Users\avery\Desktop" };
+            Who pf = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"C:\Users\avery" };
+            Who us = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"D:\Games\avery_copy" };
+            Who dg = new Who { User = "avery", Machine = "DESKTOP-K7Q2", Profile = @"C:\Users\avery", LocalAppData = @"C:\Users\avery\AppData\Local", GameDir = @"D:\Games\avery2" };
             object[][] cases = {
                 new object[] { a, @"log at C:\Users\avery\AppData\Local\larpslop\logs\a.log", @"log at %LOCALAPPDATA%\larpslop\logs\a.log" },
                 new object[] { a, @"cache C:\Users\avery\AppData\Local\larp\cache\pipelines", @"cache %LOCALAPPDATA%\larp\cache\pipelines" },
@@ -813,6 +1169,105 @@ namespace LarpSlop
                 new object[] { a, @"loaded C:\Windows\System32\amdxc64.dll at 0x7ff", @"loaded <folder> at 0x7ff" },
                 new object[] { a, "LARP_CACHE_DIR=F:\\caches\\one LARP_LOG=info", "LARP_CACHE_DIR=<folder> LARP_LOG=info" },
                 new object[] { a, "at 12:30:01 the 0x1c: ok", "at 12:30:01 the 0x1c: ok" },
+                // an apostrophe in a user or folder name (the profile's own folders, larp's storage line)
+                new object[] { o, @"title          7952987A, storage C:\Users\O'Brien\AppData\Local\larpslop\data\7952987A\storage (2048 MB)",
+                                  @"title          7952987A, storage %LOCALAPPDATA%\larpslop\data\7952987A\storage (2048 MB)" },
+                new object[] { o, @"D:\Tom's SSD\cache\x", "<folder>" },
+                new object[] { o, @"open 'C:\Users\O'Brien\Documents\a.txt' for O'Brien's PC", "open '<folder>' for <user>'s PC" },
+                // paths the launcher wrote as %USERPROFILE%, %LOCALAPPDATA% or another %NAME%
+                new object[] { a, @"larp.exe: %USERPROFILE%\OneDrive - Contoso\Desktop\LARPSLOP\larp.exe", "larp.exe: <folder>" },
+                new object[] { a, @"caches: moving %USERPROFILE%\Documents\Jan Novak\cache, then %TEMP%\x y.txt", "caches: moving <folder>, then <folder>" },
+                new object[] { a, @"copied C:\x and \\nas\Jan Novak\f.txt", "copied <folder> and <folder>" },
+                new object[] { a, @"log %LOCALAPPDATA%\larpslop\logs\a.log", @"log %LOCALAPPDATA%\larpslop\logs\a.log" },
+                new object[] { b, @"%userprofile%\Games\Copy\x.exe", @"%USERPROFILE%\Games\Copy\x.exe" },
+                // a name with spaces as the path's last part
+                new object[] { a, @"caches: not moved to E:\Jan Novak: no room", "caches: not moved to <folder>: no room" },
+                new object[] { a, @"Error: the replacement shaders' folder D:\my sr cannot be read: Access is denied.",
+                                  "Error: the replacement shaders' folder <folder> cannot be read: Access is denied." },
+                new object[] { a, @"open C:\Users\avery\Documents\notes for X.txt now", "open <folder> now" },
+                new object[] { a, @"caches: moving C:\a\cache to D:\Tax 2026, done", "caches: moving <folder> to <folder>, done" },
+                new object[] { a, @"switches: LARP_SHADER_REPLACE=D:\my in sr LARP_FRAME_RATE=30", "switches: LARP_SHADER_REPLACE=<folder> LARP_FRAME_RATE=30" },
+                new object[] { a, "opened \"E:\\Jan Novak\\in the end\" ok", "opened \"<folder>\" ok" },
+                new object[] { a, @"D:\Games\Copy One started", @"D:\Games\Copy One started" },
+                // JSON's and Rust's doubled backslashes: still JSON afterwards, the game's folder kept as it was written
+                new object[] { a, "\"cache_dir\":\"D:\\\\Private\\\\Tax 2026\\\\cache\",\"exe\":\"D:\\\\Games\\\\Copy One\\\\game.exe\"",
+                                  "\"cache_dir\":\"<folder>\",\"exe\":\"D:\\\\Games\\\\Copy One\\\\game.exe\"" },
+                new object[] { a, "relaunch: started pid=4 args=[\"run\", \"C:\\\\Users\\\\avery\\\\Copy Two\\\\game.exe\"]", "relaunch: started pid=4 args=[\"run\", \"<folder>\"]" },
+                // network paths: \\server, \\?\UNC\, as JSON writes them; a drive alone stays
+                new object[] { a, @"\\NAS-01\backup\Tom's saves\x.zip copied", "<folder> copied" },
+                new object[] { a, @"\\?\UNC\nas\share\dir\f.txt", @"\\?\<folder>" },
+                new object[] { a, "\"\\\\\\\\nas\\\\share\\\\f\"", "\"<folder>\"" },
+                new object[] { a, @"free space on D:\ is low", @"free space on D:\ is low" },
+                // names in other scripts
+                new object[] { z, @"C:\Users\Zoë Ñúñez", "<folder>" },
+                new object[] { z, @"cache C:\Users\Zoë Ñúñez\AppData\Local\larp\cache", @"cache %LOCALAPPDATA%\larp\cache" },
+                new object[] { z, "made by Zoë Ñúñez on ZOË-PC", "made by <user> on <pc>" },
+                new object[] { z, @"C:\Users\张伟\Desktop\x.log", "<folder>" },
+                // a name that is a word the logs use: left in the text, replaced inside a kept path
+                new object[] { l, "2026-12-08T20:01:00.0Z  INFO larp_gpu::hostmem: card memory, MB: in use 9000 of a budget of 10000; the PC's memory shared with the card in use 900",
+                                  "2026-12-08T20:01:00.0Z  INFO larp_gpu::hostmem: card memory, MB: in use 9000 of a budget of 10000; the PC's memory shared with the card in use 900" },
+                new object[] { l, @"larp: cache C:\Users\larp\AppData\Local\larp\cache\x", @"larp: cache %LOCALAPPDATA%\larp\cache\x" },
+                new object[] { mx, @"D:\Max\Copy\game.exe at max 30 fps, Max", @"D:\<user>\Copy\game.exe at max 30 fps, Max" },
+                new object[] { a, @"D:\Games\avery\x.dll and D:\Games\Copy One\avery\y.dll", @"<folder> and D:\Games\Copy One\<user>\y.dll" },
+                // what a bug report needs stays: versions, times, card names, codes
+                new object[] { a, "LARPSLOP 0.7.2, AMD Radeon RX 7900 XTX, driver 32.0.21025.1, 0x887A0006 at 21:16:59 (2048 MB)",
+                                  "LARPSLOP 0.7.2, AMD Radeon RX 7900 XTX, driver 32.0.21025.1, 0x887A0006 at 21:16:59 (2048 MB)" },
+                // a last folder with a joining word, " - " or a word like a file's: to the clause's end, the log's own last
+                // words left
+                new object[] { a, @"pipeline_cache_dir = D:\Pipelines for Jan Novak", "pipeline_cache_dir = <folder>" },
+                new object[] { a, @"- Game settings at the start: pipeline_cache_dir = D:\Pipelines for Jan Novak; texture_detail = 1 level down",
+                                  "- Game settings at the start: pipeline_cache_dir = <folder>; texture_detail = 1 level down" },
+                new object[] { a, @"2026-12-15 10:00:00 saves: looked through 3 folders in D:\Backup of Jan Novak (12 ms): 2 saves",
+                                  "2026-12-15 10:00:00 saves: looked through 3 folders in <folder> (12 ms): 2 saves" },
+                new object[] { a, @"2026-12-15 10:00:00 old caches: 1000 bytes left in E:\Cache from Jan Novak; offered to delete them",
+                                  "2026-12-15 10:00:00 old caches: 1000 bytes left in <folder>; offered to delete them" },
+                new object[] { a, @"2026-12-15 10:00:00 caches: moving E:\Cache for Jan to F:\LARP, 5 bytes in 1 files",
+                                  "2026-12-15 10:00:00 caches: moving <folder> to <folder>, 5 bytes in 1 files" },
+                new object[] { a, @"2026-12-15 10:00:00 saves: looked through 3 folders in %USERPROFILE%\OneDrive - Contoso (12 ms): none",
+                                  "2026-12-15 10:00:00 saves: looked through 3 folders in <folder> (12 ms): none" },
+                new object[] { a, @"saves: imported 2 from D:\Tax 2026 - Jan Novak", "saves: imported 2 from <folder>" },
+                new object[] { a, @"[ERROR] failed to open D:\Backup of Jan Novak: Access is denied. (os error 5)", "[ERROR] failed to open <folder>: Access is denied. (os error 5)" },
+                new object[] { a, @"Access to the path 'D:\Backup of Jan Novak' is denied.", "Access to the path '<folder>' is denied." },
+                new object[] { a, @"Access to the path 'D:\Novak, Jan (2)' is denied.", "Access to the path '<folder>' is denied." },
+                new object[] { a, @"saves: looked through 3 folders in D:\Jan Novak (12 ms)", "saves: looked through 3 folders in <folder> (12 ms)" },
+                new object[] { a, @"saves: imported 2 from D:\Tax.2026 Jan Novak (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { a, @"switches: LARP_LOG=info LARP_SHADER_REPLACE=E:\Mods - Jan Novak LARP_D3D12_DRED=1",
+                                  "switches: LARP_LOG=info LARP_SHADER_REPLACE=<folder> LARP_D3D12_DRED=1" },
+                new object[] { a, @"saves: the look in D:\Jan Novak was stopped after 3 folders (12 ms)", "saves: the look in <folder> was stopped after 3 folders (12 ms)" },
+                new object[] { a, @"caches: moved to E:\Jan Novak in 12 s", "caches: moved to <folder> in 12 s" },
+                new object[] { a, @"> larp.exe run D:\Jan Novak --console series-x", "> larp.exe run <folder> --console series-x" },
+                // a space other than ' ' in the last folder
+                new object[] { a, "saves: imported 2 from D:\\Jan\u00A0Novak (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { a, "saves: imported 2 from D:\\\u5C71\u7530\u3000\u592A\u90CE (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { a, "saves: imported 2 from D:\\Jan\u202FNovak", "saves: imported 2 from <folder>" },
+                new object[] { a, "D:\\Jan\u00A0Novak\\saves.zip", "<folder>" },
+                // the game's folder at a root, on the Desktop or the profile itself: no path kept as the game's
+                new object[] { er, @"saves: imported 2 from E:\Private\Tax 2026\Jan Novak (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { sr, @"saves: imported 2 from \\nas\share\Private\Jan Novak (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { dk, @"saves: imported 2 from C:\Users\avery\Desktop\Private\Jan Novak CV (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { pf, @"saves: imported 2 from C:\Users\avery\Documents\Private\Tax 2026 (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { a, @"saves: imported 2 from E:\Private\Tax 2026\Jan Novak (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                // a save ZIP's own folder names in the launcher's save-import
+                new object[] { a, @"2026-12-15 10:00:00.000  saves: looking in %USERPROFILE%\Documents\Saves of Jan Novak.zip failed: Could not find a part of the path 'C:\Users\avery\AppData\Local\larpslop\save-import\zip\Saves of Jan Novak\SARC0020\v3'.",
+                                  @"2026-12-15 10:00:00.000  saves: looking in <folder> failed: Could not find a part of the path '%LOCALAPPDATA%\larpslop\save-import\zip\<folder>'." },
+                new object[] { a, @"saves: importing SARC0020 failed copying: Could not find file '%LOCALAPPDATA%\larpslop\save-import\zip\Backup Jan Novak\SARC0020\v3\1'.",
+                                  @"saves: importing SARC0020 failed copying: Could not find file '%LOCALAPPDATA%\larpslop\save-import\zip\<folder>'." },
+                new object[] { a, @"%LOCALAPPDATA%\larpslop\save-import\zip\Jan Novak failed", @"%LOCALAPPDATA%\larpslop\save-import\zip\<folder> failed" },
+                // a .. out of a kept folder
+                new object[] { a, @"opened %LOCALAPPDATA%\larpslop\..\..\..\Documents\Private\Tax 2026.pdf", "opened <folder>" },
+                new object[] { a, @"opened D:\Games\Copy One\..\..\Private\Tax-2026.pdf", "opened <folder>" },
+                // other ways to write a path
+                new object[] { a, @"saves: imported 2 from //nas/share/Jan/Private (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { a, @"saves: imported 2 from C:Private\Jan\Tax (12 ms)", "saves: imported 2 from <folder> (12 ms)" },
+                new object[] { a, @"saves: imported 2 from \\?\Volume{0a1b2c3d-0000-0000-0000-000000000000}\Private\Jan (12 ms)", @"saves: imported 2 from \\?\<folder> (12 ms)" },
+                new object[] { a, @"error at \Device\HarddiskVolume3\Private\Jan\Tax (os error 5)", "error at <folder> (os error 5)" },
+                new object[] { a, @"navigated to file:///D:/Private/Jan/Tax.html", "navigated to file:///<folder>" },
+                new object[] { a, @"saves: imported 2 from \\?\UNC\nas\share\Jan\Private (12 ms)", @"saves: imported 2 from \\?\<folder> (12 ms)" },
+                new object[] { a, "see https://example.com/a/b and x // y", "see https://example.com/a/b and x // y" },
+                // the user's or the computer's name next to _ or a digit
+                new object[] { us, @"larp.exe: D:\Games\avery_copy\larp.exe", @"larp.exe: D:\Games\<user>_copy\larp.exe" },
+                new object[] { dg, @"larp.exe: D:\Games\avery2\larp.exe", @"larp.exe: D:\Games\<user>2\larp.exe" },
+                new object[] { a, "pc DESKTOP-K7Q2_backup", "pc <pc>_backup" },
             };
             int passed = 0;
             foreach (object[] c in cases)
@@ -822,6 +1277,37 @@ namespace LarpSlop
                 else failures.Add("redact \"" + c[1] + "\" gave \"" + got + "\", wanted \"" + c[2] + "\"");
             }
             total = cases.Length;
+            // redacted twice: the same (the summary redacts its cause line, already redacted, again)
+            string moved = null;
+            foreach (object[] c in cases)
+            {
+                string again = Text((string)c[2], (Who)c[0]);
+                if (again != (string)c[2] && moved == null) moved = "\"" + c[2] + "\" to \"" + again + "\"";
+            }
+            total++;
+            if (moved == null) passed++; else failures.Add("redact twice changed " + moved);
+
+            // a value that is one path (a setting, a switch, a line of Extra): to its end, joining words and all
+            object[][] values = {
+                new object[] { a, @"D:\my in sr", "<folder>" },
+                new object[] { a, @"LARP_SHADER_REPLACE=D:\Tax (2026), old", "LARP_SHADER_REPLACE=<folder>" },
+                new object[] { a, "LARP_CACHE_DIR=E:\\Jan in Novak\nLARP_LOG=info\r\n$env:LARP_SHADER_REPLACE = 'F:\\my sr';",
+                                  "LARP_CACHE_DIR=<folder>\nLARP_LOG=info\r\n$env:LARP_SHADER_REPLACE = '<folder>';" },
+                new object[] { a, @"D:\Games\Copy One\game.exe", @"D:\Games\Copy One\game.exe" },
+                new object[] { o, @"C:\Users\O'Brien\AppData\Local\larp\cache", @"%LOCALAPPDATA%\larp\cache" },
+                new object[] { a, "1 level down", "1 level down" },
+                new object[] { a, @"pipeline_cache_dir = D:\my sr cannot be read", "pipeline_cache_dir = <folder>" },
+                new object[] { a, "LARP_SHADER_REPLACE=E:\\Mods - Jan Novak\nLARP_LOG=info", "LARP_SHADER_REPLACE=<folder>\nLARP_LOG=info" },
+                new object[] { er, @"E:\Private\Tax 2026\Jan Novak", "<folder>" },
+                new object[] { a, @"LARP_SHADER_REPLACE=D:\Games\Copy One\..\..\Private\Tax-2026", "LARP_SHADER_REPLACE=<folder>" },
+            };
+            foreach (object[] c in values)
+            {
+                string got = Value((string)c[1], (Who)c[0]);
+                total++;
+                if (got == (string)c[2]) passed++;
+                else failures.Add("redact value \"" + c[1] + "\" gave \"" + got + "\", wanted \"" + c[2] + "\"");
+            }
             return passed;
         }
     }
@@ -864,9 +1350,9 @@ namespace LarpSlop
         {
             Redact.Who who = Redact.Who.Here(game != null ? game.Dir : null);
             Func<string, string> clean = delegate (string t) { return hide ? Redact.Text(t, who) : t; };
-            string tmp = target + ".tmp";
-            using (FileStream f = new FileStream(tmp, FileMode.Create, FileAccess.Write))
-            using (ZipArchive zip = new ZipArchive(f, ZipArchiveMode.Create))
+            // (a setting's value is one thing: a folder named in it runs to its end)
+            Func<string, string> value = delegate (string t) { return hide ? Redact.Value(t, who) : t; };
+            Write(target, delegate (ZipArchive zip)
             {
                 // the log, line by line (it may be large); the game's title id from its "title  <id>, storage" line
                 string titleId = null;
@@ -889,13 +1375,15 @@ namespace LarpSlop
                 // (a session that ended before larp said the title's id: the one LARPSLOP runs)
                 bool crashes = CopyLines(zip, "crashes.log", Path.Combine(Places.Data, titleId ?? Places.TitleId, "crashes.log"), clean);
                 bool stalls = CopyLines(zip, "stalls.log", Path.Combine(Places.Data, "stalls.log"), clean);
-                Text(zip, "settings.json", clean(Settings()));
-                bool ini = CopyLines(zip, "settings.ini", GameControls.FilePath, clean);
+                // (the JSON files: their values redacted before they are written, so they stay JSON)
+                Text(zip, "settings.json", Settings(value));
+                // (a line of it is key = value: a folder in it runs to the line's end)
+                bool ini = CopyLines(zip, "settings.ini", GameControls.FilePath, value);
                 // (the launcher's log exported: it is the log above, whole)
                 bool session = logName != "launcher.log";
-                string launcherLog = session ? Sessions.TailText(LauncherLog.PathOf, LauncherLogBytes) : "";
+                string launcherLog = session ? Sessions.LauncherLogText(LauncherLog.PathOf, Path.Combine(Path.GetDirectoryName(LauncherLog.PathOf), "launcher.old.log"), LauncherLogBytes) : "";
                 if (launcherLog.Length > 0) Text(zip, "launcher.log", clean(launcherLog));
-                if (pcCheck != null) Text(zip, "pc-check.json", clean(Compat.Indent(Json.Write(pcCheck)) + "\n"));
+                if (pcCheck != null) Text(zip, "pc-check.json", PcCheckText(pcCheck, clean));
                 string pc = PcSummary(game);
                 string madeAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
                 Text(zip, "pc.txt", clean("This PC and the versions installed at the export (" + madeAt + "), not necessarily as they were in the session.\r\n" + pc));
@@ -916,9 +1404,37 @@ namespace LarpSlop
                     (pcCheck != null ? "pc-check.json contains local system information and startup checks.\r\n" : "") +
                     (hide ? "The Windows user name, the computer name and folders outside the game's folder are replaced with <user>, <pc> and <folder>.\r\n"
                           : "Nothing was hidden: user name, computer name and folders are as they were.\r\n"));
+            });
+        }
+
+        // A .zip made whole beside `target` (<target>.tmp), then put in its place in one step, so the file that was
+        // there stays until the new one is complete. When anything fails, the .tmp is deleted and the error passed on.
+        static void Write(string target, Action<ZipArchive> fill)
+        {
+            string tmp = target + ".tmp";
+            try
+            {
+                using (FileStream f = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                using (ZipArchive zip = new ZipArchive(f, ZipArchiveMode.Create)) fill(zip);
+                if (!File.Exists(target)) File.Move(tmp, target);
+                else
+                {
+                    try { File.Replace(tmp, target, null); }
+                    catch (IOException)
+                    {
+                        // (a drive whose file system cannot replace in one step: as before, delete then move; a file
+                        // another program holds stops this at the delete, and the old one stays)
+                        if (!File.Exists(tmp)) throw;
+                        File.Delete(target);
+                        File.Move(tmp, target);
+                    }
+                }
             }
-            if (File.Exists(target)) File.Delete(target);
-            File.Move(tmp, target);
+            catch (Exception)
+            {
+                try { File.Delete(tmp); } catch (Exception) { }
+                throw;
+            }
         }
 
         // A file that may still be open for writing, line by line into the zip; false when it is not there.
@@ -950,20 +1466,75 @@ namespace LarpSlop
             using (StreamWriter w = new StreamWriter(zip.CreateEntry(name, CompressionLevel.Optimal).Open(), new UTF8Encoding(false))) w.Write(text);
         }
 
-        static string Settings()
+        static string Settings(Func<string, string> value)
         {
-            try { return PublicSettings(File.ReadAllText(Places.SettingsFile, Encoding.UTF8)); }
+            try { return PublicSettings(File.ReadAllText(Places.SettingsFile, Encoding.UTF8), value); }
             catch (Exception) { return "null\n"; }
         }
 
-        static string PublicSettings(string json)
+        // The launcher's settings for a report, every string value through `value` (the redaction, when it is on)
+        // before it is written: redacting the written JSON would meet its doubled backslashes and leave folder names,
+        // and could leave it no longer JSON.
+        static string PublicSettings(string json, Func<string, string> value)
         {
             // Profile names and the overrides of unrelated runs aren't part of a report.
             var values = Json.Read(json);
             values.Remove("profiles");
             values.Remove("last_working");
             values.Remove("last_working_at");
-            return Json.Write(values) + "\n";
+            return Readable(Json.Write(Cleaned(values, value))) + "\n";
+        }
+
+        // The PC check for a report, its strings through `clean` before it is written (the check itself is left as it
+        // is: the window still shows it).
+        static string PcCheckText(Dictionary<string, object> pcCheck, Func<string, string> clean)
+        {
+            return Compat.Indent(Readable(Json.Write(Cleaned(pcCheck, clean)))) + "\n";
+        }
+
+        // A copy of a tree of dictionaries, lists and values, each string through `clean`.
+        static object Cleaned(object v, Func<string, string> clean)
+        {
+            if (v == null) return null;
+            string s = v as string;
+            if (s != null) return clean(s);
+            System.Collections.IDictionary map = v as System.Collections.IDictionary;
+            if (map != null)
+            {
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                foreach (System.Collections.DictionaryEntry e in map) d[Convert.ToString(e.Key, Inv)] = Cleaned(e.Value, clean);
+                return d;
+            }
+            System.Collections.IEnumerable list = v as System.Collections.IEnumerable;
+            if (list != null)
+            {
+                List<object> l = new List<object>();
+                foreach (object o in list) l.Add(Cleaned(o, clean));
+                return l;
+            }
+            if (v is ValueType) return v;                                   // numbers, true and false
+            return Cleaned(Json.Read(Json.Write(v)), clean);                // any other object, as the serializer writes it
+        }
+
+        // JavaScriptSerializer writes < > & ' as < > & ': put back as they are (still JSON), so
+        // <folder> and O'Brien read as they do in the other files.
+        static string Readable(string json)
+        {
+            StringBuilder b = new StringBuilder(json.Length);
+            for (int i = 0; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (c != '\\' || i + 1 >= json.Length) { b.Append(c); continue; }
+                if (json[i + 1] == 'u' && i + 5 < json.Length)
+                {
+                    string hex = json.Substring(i + 2, 4).ToLowerInvariant();
+                    string put = hex == "003c" ? "<" : hex == "003e" ? ">" : hex == "0026" ? "&" : hex == "0027" ? "'" : null;
+                    if (put != null) { b.Append(put); i += 5; continue; }
+                }
+                b.Append(c).Append(json[i + 1]);                            // any other escape, as it was
+                i++;
+            }
+            return b.ToString();
         }
 
         // Card, driver, memory, Windows build, the game's and the launcher's versions.
@@ -995,11 +1566,11 @@ namespace LarpSlop
         static readonly Dictionary<string, string> CauseWords = new Dictionary<string, string> {
             { "cpu", "processor lacks instructions" }, { "vcrt", "Visual C++ runtime missing" }, { "os", "Windows too old" },
             { "gpu-removed", "graphics card stopped" }, { "commit", "Windows ran out of memory" }, { "version", "a different game version" },
-            { "files", "shader-replace unreadable" }, { "driver", "graphics driver crashed" }, { "title", "the game's code crashed" },
+            { "files", "shader files missing or unreadable" }, { "driver", "graphics driver crashed" }, { "title", "the game's code crashed" },
             { "self", "a bug in larp.exe" }, { "panic", "a bug in larp.exe" }, { "abort", "an internal error" }, { "error", "stopped on an error" },
-            { "oldgpu", "no enhanced barriers" }, { "nodevice", "no DirectX 12 device" }, { "nomesh", "no mesh shaders" },
+            { "oldgpu", "card lacks a DirectX 12 feature" }, { "nodevice", "DirectX 12 didn't start" }, { "nomesh", "card lacks mesh shaders" },
         };
-        static readonly Regex Stamp = new Regex(@"^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)(?:\.\d+)?Z\s+", RegexOptions.CultureInvariant);
+        static readonly Regex Stamp = new Regex(@"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z\s+", RegexOptions.CultureInvariant);
         static readonly Regex Telling = new Regex(@"\b(WARN|ERROR|FATAL)\b|panicked at|\blarp: (?:unhandled exception|host GPU failure|Windows commit limit)|^\s*Error: |device removed|0x887A00",
                                                   RegexOptions.CultureInvariant);
 
@@ -1015,7 +1586,13 @@ namespace LarpSlop
             Sessions.End end = Sessions.ReadEnd(Sessions.TailText(logPath, 4096));
             Sessions.RunInfo run = Sessions.ReadRun(logPath);
             List<string> switches = run.Switches;
-            bool dred = switches.Exists(delegate (string s) { return s.StartsWith("LARP_D3D12_DRED=", StringComparison.OrdinalIgnoreCase); });
+            bool dred = run.Dred;
+            // the figures and the cause: the end line's; else (no end line, or an older launcher's) from the log, as the
+            // list shows them
+            SessionFigures f = null;
+            SessionCause c = null;
+            if (end != null && end.Measured) { f = end.Figures; c = end.Cause; }
+            else Sessions.Measured(logPath, end != null ? Sessions.CodeOf(end.Code) : null, end != null ? end.How : "unknown", out f, out c);
 
             StringBuilder b = new StringBuilder();
             // The session's own version, not this launcher's: it may have updated between the crash and the export.
@@ -1031,43 +1608,42 @@ namespace LarpSlop
             b.Append('\n');
             DateTime? start = Sessions.StartOf(id);
             string when = start.HasValue ? start.Value.ToString("d MMM HH:mm", CultureInfo.InvariantCulture) : id;
-            if (end == null) b.Append("- Session: ").Append(when).Append(", running or its end not recorded\n");
+            b.Append("- Session: ").Append(when);
+            if (end == null) b.Append(", running or its end not recorded");
             else
             {
-                b.Append("- Session: ").Append(when).Append(", ").Append(Minutes(end.Seconds)).Append(", ").Append(end.How);
+                b.Append(", ").Append(Minutes(end.Seconds)).Append(", ").Append(end.How);
                 if (end.How != "closed" && end.How != "stopped") b.Append(" (code ").Append(end.Code).Append(')');
-                SessionCause c = end.Cause;
-                if (c != null)
+            }
+            if (c != null)
+            {
+                string w;
+                b.Append(": ").Append(CauseWords.TryGetValue(c.Id, out w) ? w : c.Id);
+                if (c.Reason != null) b.Append(", ").Append(c.Reason);
+                if (c.Module != null && c.Id != "title") b.Append(", in ").Append(c.Module);
+            }
+            b.Append('\n');
+            if (c != null && c.Where != null) b.Append("- Card was in: ").Append(c.Where).Append('\n');
+            if (c != null && c.GenerationChange != null) b.Append("- Last frame generation change: ").Append(c.GenerationChange).Append('\n');
+            if (f != null)
+            {
+                Sessions.FillMemory(logPath, f);
+                b.Append("- Figures: ").Append(f.FpsAvg.ToString("0.#", Inv)).Append(" fps average, ").Append(f.AtCapPct.ToString("0", Inv))
+                 .Append("% at the ").Append(f.Cap.ToString(Inv)).Append(" fps cap");
+                // (larp measures the frame times in 5 s windows: these are the windows' typical values, not the
+                // session's pooled percentiles; the longest is the session's)
+                if (f.Median.HasValue || f.P99.HasValue)
                 {
-                    string w;
-                    b.Append(": ").Append(CauseWords.TryGetValue(c.Id, out w) ? w : c.Id);
-                    if (c.Reason != null) b.Append(", ").Append(c.Reason);
-                    if (c.Module != null && c.Id != "title") b.Append(", in ").Append(c.Module);
+                    b.Append(", frame times (median of the 5 s windows)");
+                    if (f.Median.HasValue) b.Append(" median ").Append(f.Median.Value.ToString("0.#", Inv)).Append(" ms");
+                    if (f.P99.HasValue) b.Append(f.Median.HasValue ? "," : "").Append(" p99 ").Append(f.P99.Value.ToString("0.#", Inv)).Append(" ms");
                 }
+                if (f.Longest.HasValue) b.Append(", longest ").Append(f.Longest.Value.ToString("0", Inv)).Append(" ms");
+                string mem = MemoryWords(f);
+                if (mem.Length > 0) b.Append(", ").Append(mem);
                 b.Append('\n');
-                if (c != null && c.Where != null) b.Append("- Card was in: ").Append(c.Where).Append('\n');
-                if (c != null && c.GenerationChange != null) b.Append("- Last frame generation change: ").Append(c.GenerationChange).Append('\n');
-                SessionFigures f = end.Figures;
-                if (f != null)
-                {
-                    Sessions.FillMemory(logPath, f);
-                    b.Append("- Figures: ").Append(f.FpsAvg.ToString("0.#", Inv)).Append(" fps average, ").Append(f.AtCapPct.ToString("0", Inv))
-                     .Append(" % at the ").Append(f.Cap.ToString(Inv)).Append(" fps cap");
-                    // (larp measures the frame times in 5 s windows: these are the windows' typical values, not the
-                    // session's pooled percentiles; the longest is the session's)
-                    if (f.Median.HasValue || f.P99.HasValue)
-                    {
-                        b.Append(", frame times (median of the 5 s windows)");
-                        if (f.Median.HasValue) b.Append(" median ").Append(f.Median.Value.ToString("0.#", Inv)).Append(" ms");
-                        if (f.P99.HasValue) b.Append(f.Median.HasValue ? "," : "").Append(" p99 ").Append(f.P99.Value.ToString("0.#", Inv)).Append(" ms");
-                    }
-                    if (f.Longest.HasValue) b.Append(", longest ").Append(f.Longest.Value.ToString("0", Inv)).Append(" ms");
-                    string mem = MemoryWords(f);
-                    if (mem.Length > 0) b.Append(", ").Append(mem);
-                    b.Append('\n');
-                    if (!string.IsNullOrEmpty(f.Card) && (pc ?? "").IndexOf(f.Card, StringComparison.OrdinalIgnoreCase) < 0)
-                        b.Append("- Card in the session: ").Append(f.Card).Append('\n');
-                }
+                if (!string.IsNullOrEmpty(f.Card) && (pc ?? "").IndexOf(f.Card, StringComparison.OrdinalIgnoreCase) < 0)
+                    b.Append("- Card in the session: ").Append(f.Card).Append('\n');
             }
             // (the PC as the summary finds it now: not necessarily as it was in the session)
             bool pcHead = false;
@@ -1080,30 +1656,33 @@ namespace LarpSlop
                 b.Append("  - ").Append(t.Substring(0, colon + 1)).Append(' ').Append(t.Substring(colon + 1).Trim()).Append('\n');
             }
             b.Append("- Crash data (DRED): ").Append(dred ? "on" : "off").Append('\n');
+            if (end != null && end.Generator != null) b.Append("- Frame generator: ").Append(end.Generator).Append('\n');
+            if (end != null && end.Rates != null) b.Append("- Last frame sample: ").Append(end.Rates).Append('\n');
             if (end != null && end.Fsr != null) b.Append("- FSR upscaler: ").Append(end.Fsr).Append('\n');
-            if (switches.Count > 0) b.Append("- Switches: ").Append(string.Join(" ", switches.ToArray())).Append('\n');
+            // (the switches and the game's settings: as many as fit in SummaryListMost each, so the log's lines keep
+            // their room)
+            if (switches.Count > 0) b.Append("- Switches: ").Append(Fit(switches, " ", SummaryListMost)).Append('\n');
             // the game's settings the session started with (the run line); a session before it: not known, and the file
             // as it is now said as now's
             if (run.Recorded)
             {
-                string at = run.IniText();
+                List<string> at = run.IniParts();
                 b.Append("- Game settings at the start: ")
-                 .Append(run.Ini == "unreadable" ? "the settings file could not be read" : at.Length > 0 ? at : run.Ini == "missing" ? "no settings file (all at their defaults)" : "all at their defaults")
+                 .Append(run.Ini == "unreadable" ? "the settings file could not be read" : at.Count > 0 ? Fit(at, "; ", SummaryListMost) : run.Ini == "missing" ? "no settings file (all at their defaults)" : "all at their defaults")
                  .Append('\n');
             }
             else
             {
-                string ini = IniChanges(iniPath);
+                List<string> ini = IniChangeParts(iniPath);
                 b.Append("- Game settings: not recorded for this session");
-                if (ini.Length > 0) b.Append(" (settings.ini now: ").Append(ini).Append(')');
+                if (ini.Count > 0) b.Append(" (settings.ini now: ").Append(Fit(ini, "; ", SummaryListMost)).Append(')');
                 b.Append('\n');
             }
             string top = clean(b.ToString());
 
-            // the log's telling lines, newest kept first, each once (a run of the same line counted)
-            string tail = Sessions.TailText(logPath, SummaryTailBytes);
+            // the log's telling lines, newest kept first, each once (a run of the same line counted); whole lines only
+            string tail = Sessions.TailLines(logPath, SummaryTailBytes);
             List<string> all = new List<string>(tail.Split('\n'));
-            if (tail.Length >= SummaryTailBytes && all.Count > 0) all.RemoveAt(0);        // (cut mid-line)
             List<string> picked = new List<string>();
             int last = all.Count;
             for (int i = all.Count - 1; i >= 0; i--)
@@ -1138,6 +1717,27 @@ namespace LarpSlop
 
         static readonly Regex TimeOfDay = new Regex(@"^\d\d:\d\d:\d\d ", RegexOptions.CultureInvariant);
 
+        // The most characters of the summary's switches and of its game settings, each (a longer list ends in "(and N
+        // more)"): with the cause, the figures and the PC they leave room for the log's last lines.
+        const int SummaryListMost = 300;
+
+        // Items joined with `sep`, as many as fit in `most` characters (the first cut to fit), then "(and N more)".
+        static string Fit(List<string> items, string sep, int most)
+        {
+            StringBuilder b = new StringBuilder();
+            int i = 0;
+            for (; i < items.Count; i++)
+            {
+                string one = items[i];
+                if (i == 0 && one.Length > most) one = one.Substring(0, most - 1) + "\u2026";
+                if (i > 0 && b.Length + sep.Length + one.Length > most) break;
+                if (i > 0) b.Append(sep);
+                b.Append(one);
+            }
+            if (i < items.Count) b.Append(" (and ").Append((items.Count - i).ToString(Inv)).Append(" more)");
+            return b.ToString();
+        }
+
         // The card's memory in a few words: its peak, and the budget only as the lines said it at the same moment as
         // the use (the peak and the least budget come from different moments: their difference is no overage).
         public static string MemoryWords(SessionFigures f)
@@ -1147,21 +1747,25 @@ namespace LarpSlop
             if (f.CardSamples.HasValue && f.CardSamples.Value > 0)
             {
                 long n = f.CardSamples.Value, over = f.CardOverSamples ?? 0;
+                // (the overage is the largest of any sample's, not the peak's: the peak may have been within its budget)
                 if (over > 0)
-                    b.Append(" (over its budget at that moment by up to ").Append((f.CardOverMb ?? 0).ToString(Inv)).Append(" MB, in ")
-                     .Append(over.ToString(Inv)).Append(" of ").Append(n.ToString(Inv)).Append(n == 1 ? " sample)" : " samples)");
+                    b.Append(" (over its budget in ").Append(over.ToString(Inv)).Append(" of ").Append(n.ToString(Inv)).Append(n == 1 ? " sample" : " samples")
+                     .Append(", by up to ").Append((f.CardOverMb ?? 0).ToString(Inv)).Append(" MB)");
                 else b.Append(n == 1 ? " (within its budget in the 1 sample)" : " (within its budget in all " + n.ToString(Inv) + " samples)");
             }
             else if (f.CardBudgetMb.HasValue) b.Append(" (lowest budget said ").Append(f.CardBudgetMb.Value.ToString(Inv)).Append(" MB; whether it went over was not recorded)");
             return b.ToString();
         }
 
-        // A log line made short: the time of day only, one space for a run of them, at most 200 characters.
+        // A log line made short: the time of day only (larp's UTC as this PC's time, as the session's start is said), one
+        // space for a run of them, at most 200 characters.
         static string Short(string line)
         {
             string t = SessionStats.Plain(line);
             Match m = Stamp.Match(t);
-            if (m.Success) t = m.Groups[1].Value + " " + t.Substring(m.Length);
+            DateTime at;
+            if (m.Success && DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd'T'HH:mm:ss", Inv, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out at))
+                t = at.ToLocalTime().ToString("HH:mm:ss", Inv) + " " + t.Substring(m.Length);
             t = Regex.Replace(t, @"\s{2,}", " ").Trim();
             return t.Length > 200 ? t.Substring(0, 199) + "…" : t;
         }
@@ -1175,11 +1779,14 @@ namespace LarpSlop
 
         // What the game's settings file sets, in one line: its values that are not `default` (the keys counted, not
         // listed); "" when it sets nothing or is not there.
-        public static string IniChanges(string path)
+        public static string IniChanges(string path) { return string.Join("; ", IniChangeParts(path).ToArray()); }
+
+        // ...one item each.
+        static List<string> IniChangeParts(string path)
         {
             try
             {
-                if (path == null || !File.Exists(path)) return "";
+                if (path == null || !File.Exists(path)) return new List<string>();
                 bool crlf;
                 Dictionary<string, string> set = new Dictionary<string, string>(StringComparer.Ordinal);
                 List<string> order = new List<string>();
@@ -1200,9 +1807,9 @@ namespace LarpSlop
                     said.Add(k + " = " + v);
                 }
                 if (keys > 0) said.Add(keys == 1 ? "1 key changed" : keys + " keys changed");
-                return string.Join("; ", said.ToArray());
+                return said;
             }
-            catch (Exception) { return ""; }
+            catch (Exception) { return new List<string>(); }
         }
 
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
@@ -1234,7 +1841,7 @@ namespace LarpSlop
                 check("launcher log has its own name", own == "larpslop-launcher-20261210-162001.zip", own);
                 check("no folder, no clash looked for", SuggestedName(null, Path.GetFileName(log), now) == "larpslop-log-20261207-210400.zip", null);
                 check("a missing session version stays unknown", Sessions.ParseRun(new List<string> { "# LARPSLOP launcher invalid; console series-x;" }).Launcher == null, null);
-                string pub = PublicSettings("{\"profiles\":{\"p:Private\":{}},\"last_working\":{\"extra\":\"previous\"},\"frame_rate\":\"60\"}");
+                string pub = PublicSettings("{\"profiles\":{\"p:Private\":{}},\"last_working\":{\"extra\":\"previous\"},\"frame_rate\":\"60\"}", delegate (string t) { return t; });
                 check("export omits other profiles", !pub.Contains("Private") && !pub.Contains("previous") && pub.Contains("frame_rate"), pub);
                 var spaced = Sessions.ParseRun(new List<string> { "# LARPSLOP launcher " + Build.Version + "; console series-x; switches: LARP_TEXTURE_DETAIL=1 level down LARP_FRAME_RATE=40" });
                 check("switches with spaces stay together", spaced.Switches.Count == 2 && spaced.Switches[0] == "LARP_TEXTURE_DETAIL=1 level down", null);
@@ -1261,14 +1868,16 @@ namespace LarpSlop
                 check("where the card was", s.Contains("- Card was in: phase 12: the world > layer: the present's copy (graphics queue, command 5 of 9: CopyTextureRegion, last done Barrier)\n"), s);
                 check("last generation change", s.Contains("- Last frame generation change: FSR 2x about 41 s into play\n"), s);
                 // (the 5 s windows' p99 said as such; the peak and the least budget, from different moments, no overage)
-                check("the figures", s.Contains("- Figures: 29.5 fps average, 71 % at the 30 fps cap, frame times (median of the 5 s windows) median 33.3 ms, p99 49.5 ms, longest 120 ms, " +
+                check("the figures", s.Contains("- Figures: 29.5 fps average, 71% at the 30 fps cap, frame times (median of the 5 s windows) median 33.3 ms, p99 49.5 ms, longest 120 ms, " +
                                                 "card memory up to 8836 MB (lowest budget said 7096 MB; whether it went over was not recorded)\n") && !s.Contains("over it by"), s);
                 check("the PC, now, not the versions again", s.Contains("- This PC now:\n  - Card: AMD Radeon RX 6600, 8 GB\n") && !s.Contains("- Launcher:") && !s.Contains("- Game:"), s);
                 check("crash data and the switches, not the launcher's own", s.Contains("- Crash data (DRED): on\n") &&
                       s.Contains("- Switches: LARP_D3D12_DRED=1 LARP_FRAME_RATE=30\n"), s);
                 check("the game settings not recorded, now's said as now's", s.Contains("- Game settings: not recorded for this session (settings.ini now: texture_detail = 1 level down; 1 key changed)\n") &&
                       !s.Contains("at the start"), s);
-                check("the telling lines, a run counted, the fps lines left out", s.Contains("```text\n") && s.Contains("21:16:59 WARN larp_gpu::host: card memory over budget, <folder> (x2)\n") &&
+                // (larp's UTC times said in this PC's time, as the session's start is)
+                string at1659 = new DateTime(2026, 12, 7, 21, 16, 59, DateTimeKind.Utc).ToLocalTime().ToString("HH:mm:ss", Inv);
+                check("the telling lines, a run counted, the fps lines left out", s.Contains("```text\n") && s.Contains(at1659 + " WARN larp_gpu::host: card memory over budget, <folder> (x2)\n") &&
                       s.Contains("larp: host GPU failure: device removed 0x887A0006 on <pc>\n") && s.EndsWith("```\n", StringComparison.Ordinal), s);
                 check("no name or folder of the player's", !s.Contains("avery") && !s.Contains("DESKTOP-K7Q2"), s);
                 check("settings.ini changes, none", IniChanges(Path.Combine(root, "none.ini")) == "", null);
@@ -1310,9 +1919,136 @@ namespace LarpSlop
                       s2.Contains("- Game settings at the start: rt_dynamic_shadows = off; texture_detail = 2 levels down; upscaler = FSR; mouse_look = off; 2 keys changed\n") &&
                       !s2.Contains("1 level down"), s2);
                 // (an older end line over a log with the card-memory lines: the overage from those, at the same moments)
-                check("the overage from the log's same-moment lines", s2.Contains("card memory up to 9000 MB (over its budget at that moment by up to 280 MB, in 1 of 2 samples)"), s2);
+                // (the peak, 9000 of 10000, was within; a later sample was 280 over: not "at that moment")
+                check("the overage from the log's same-moment lines", s2.Contains("card memory up to 9000 MB (over its budget in 1 of 2 samples, by up to 280 MB)"), s2);
                 SessionFigures within = new SessionFigures { CardMbPeak = 9000, CardBudgetMb = 7000, CardSamples = 4, CardOverSamples = 0, CardOverMb = 0 };
                 check("memory within its budget", MemoryWords(within) == "card memory up to 9000 MB (within its budget in all 4 samples)", MemoryWords(within));
+
+                // the export's JSON files: values redacted before they are written, so each stays JSON and keeps no
+                // name or folder of a made-up player with an apostrophe in his name
+                Redact.Who obrien = new Redact.Who { User = "O'Brien", Machine = "OBRIEN-LAPTOP", Profile = @"C:\Users\O'Brien", LocalAppData = @"C:\Users\O'Brien\AppData\Local", GameDir = @"D:\Games\Copy One" };
+                Dictionary<string, object> stored = new Dictionary<string, object> {
+                    { "exe", @"D:\Games\Copy One\game.exe" }, { "cache_dir", @"D:\Private\Tax 2026\cache" },
+                    { "export_dir", @"C:\Users\O'Brien\OneDrive - Contoso\Desktop" }, { "import_dir", @"\\NAS-01\backup\Tom's saves" },
+                    { "save_zip_dir", @"%USERPROFILE%\Documents\Jan Novak" }, { "extra", "LARP_SHADER_REPLACE=E:\\my in sr\nLARP_LOG=info" },
+                    { "pipelines_partial", @"C:\Users\O'Brien\AppData\Local\larp\cache" }, { "frame_rate", "60" }, { "window", "10,20,1280,800,0" },
+                    { "auto_update", true }, { "profiles", new Dictionary<string, object> { { "p:Jan's", new Dictionary<string, object>() } } },
+                };
+                string sj = PublicSettings(Json.Write(stored), delegate (string t) { return Redact.Value(t, obrien); });
+                Dictionary<string, object> sb = Json.Read(sj);
+                Func<string, object> sv = delegate (string k) { object o; return sb.TryGetValue(k, out o) ? o : null; };
+                check("settings.json redacted and still JSON", sb.Count == 10 && (string)sv("exe") == @"D:\Games\Copy One\game.exe" && (string)sv("cache_dir") == "<folder>" &&
+                      (string)sv("export_dir") == "<folder>" && (string)sv("import_dir") == "<folder>" && (string)sv("save_zip_dir") == "<folder>" &&
+                      (string)sv("extra") == "LARP_SHADER_REPLACE=<folder>\nLARP_LOG=info" && (string)sv("pipelines_partial") == @"%LOCALAPPDATA%\larp\cache" &&
+                      (string)sv("window") == "10,20,1280,800,0" && true.Equals(sv("auto_update")) && sj.Contains("\"<folder>\""), sj);
+                check("settings.json keeps no name or folder", !Regex.IsMatch(sj, "Brien|Contoso|Private|Tax|Novak|NAS-01|Tom|my in sr|Jan"), sj);
+                Dictionary<string, object> row = new Dictionary<string, object> {
+                    { "id", "disk" }, { "status", "warn" }, { "reason", @"The cache folder D:\Private\Tax 2026\cache has 3 GB free." },
+                    { "reasons", new List<string> { @"moved from C:\Users\O'Brien\AppData\Local\larp\cache" } }, { "freeGb", 3.5 },
+                };
+                Dictionary<string, object> pcIn = new Dictionary<string, object> {
+                    { "verdict", "ok" }, { "untested", new List<string> { "gpu" } }, { "rows", new List<object> { row } },
+                    { "facts", new Dictionary<string, object> { { "gpu", new Dictionary<string, object> { { "error", @"\\?\UNC\nas\share\x.dll missing" } } }, { "ram", 32 } } },
+                };
+                string pj2 = PcCheckText(pcIn, delegate (string t) { return Redact.Text(t, obrien); });
+                Dictionary<string, object> pb = Json.Read(pj2);
+                object rowsBack, factsBack;
+                System.Collections.IList rl = pb.TryGetValue("rows", out rowsBack) ? rowsBack as System.Collections.IList : null;
+                Dictionary<string, object> r0 = rl != null && rl.Count == 1 ? rl[0] as Dictionary<string, object> : null;
+                Dictionary<string, object> fb = pb.TryGetValue("facts", out factsBack) ? factsBack as Dictionary<string, object> : null;
+                check("pc-check.json redacted and still JSON", r0 != null && fb != null && (string)r0["reason"] == "The cache folder <folder> has 3 GB free." &&
+                      (string)((System.Collections.IList)r0["reasons"])[0] == @"moved from %LOCALAPPDATA%\larp\cache" && Convert.ToDouble(r0["freeGb"], Inv) == 3.5 &&
+                      (string)((Dictionary<string, object>)fb["gpu"])["error"] == @"\\?\<folder> missing" && Convert.ToInt32(fb["ram"], Inv) == 32 &&
+                      !pj2.Contains("Brien") && !pj2.Contains("Tax"), pj2);
+                check("the PC check itself left as it was", (string)row["reason"] == @"The cache folder D:\Private\Tax 2026\cache has 3 GB free.", null);
+
+                // a failed export: the old file stays, no .tmp is left; a good one replaces the old file
+                string zipAt = Path.Combine(root, "report.zip");
+                File.WriteAllText(zipAt, "old");
+                bool threw = false;
+                try { Write(zipAt, delegate (ZipArchive z) { Text(z, "a.txt", "x"); throw new IOException("the disk is full"); }); }
+                catch (IOException) { threw = true; }
+                check("a failed export leaves the old file and no .tmp", threw && File.ReadAllText(zipAt) == "old" && !File.Exists(zipAt + ".tmp"), null);
+                Write(zipAt, delegate (ZipArchive z) { Text(z, "a.txt", "new"); });
+                string inside = null;
+                using (FileStream zs = File.OpenRead(zipAt))
+                using (ZipArchive za = new ZipArchive(zs, ZipArchiveMode.Read))
+                using (StreamReader zr = new StreamReader(za.GetEntry("a.txt").Open())) inside = zr.ReadToEnd();
+                check("an export over an old file replaces it", inside == "new" && !File.Exists(zipAt + ".tmp"), inside);
+
+                // the launcher's log: whole lines; just after it moved to launcher.old.log, the old one's end first
+                UTF8Encoding utf8 = new UTF8Encoding(false);
+                string nowLog = Path.Combine(root, "launcher.log"), oldLog = Path.Combine(root, "launcher.old.log"), three = Path.Combine(root, "three.log");
+                StringBuilder ol = new StringBuilder();
+                for (int i = 0; i < 100; i++) ol.Append("2026-12-09 10:00:00.000  old line ").Append(i.ToString(Inv)).Append("\r\n");
+                File.WriteAllText(oldLog, ol.ToString(), utf8);
+                File.WriteAllText(nowLog, "2026-12-09 11:00:00.000  new line 1\r\n2026-12-09 11:00:01.000  new line 2\r\n", utf8);
+                string ll = Sessions.LauncherLogText(nowLog, oldLog, 1000);
+                check("the launcher log after a move: the old one's end first, whole lines", ll.StartsWith("2026-12-09 10:00:00.000  old line ", StringComparison.Ordinal) &&
+                      ll.Contains("old line 99\r\n2026-12-09 11:00:00.000  new line 1\r\n") && ll.EndsWith("new line 2\r\n", StringComparison.Ordinal) && utf8.GetByteCount(ll) <= 1000,
+                      ll.Substring(0, Math.Min(60, ll.Length)));
+                File.WriteAllText(three, "aaa\nbbb\nccc\n", utf8);
+                check("a log's end cut at a line", Sessions.TailLines(three, 8) == "bbb\nccc\n" && Sessions.TailLines(three, 7) == "ccc\n" && Sessions.TailLines(three, 99) == "aaa\nbbb\nccc\n", null);
+
+                // the summary's lists capped, so the log's lines keep their room
+                StringBuilder manySw = new StringBuilder("# LARPSLOP launcher 0.7.2; console series-x; switches:");
+                for (int i = 0; i < 40; i++) manySw.Append(" LARP_TEST_SWITCH_").Append(i.ToString("00", Inv)).Append("=a long value for a test");
+                StringBuilder manyIni = new StringBuilder("[picture]\n");
+                for (int i = 0; i < 40; i++) manyIni.Append("setting_").Append(i.ToString("00", Inv)).Append(" = a fairly long value for this setting\n");
+                string manyIniPath = Path.Combine(root, "many.ini");
+                File.WriteAllText(manyIniPath, manyIni.ToString(), utf8);
+                string log3 = Path.Combine(root, "larpslop-20261209-120000.log");
+                File.WriteAllText(log3, manySw + "\n" + Sessions.RunLine("1.0.2.0", manyIniPath) + "\n" +
+                                        "larp: unhandled exception 0xc0000005 at larp-image-0123456789abcdef.dll+0x23cf683 (write 0x0)\n" +
+                                        "# LARPSLOP: ended 2026-12-09T12:10:00.0000000Z after 600 s, code 0xC0000005, crashed; stats none; cause title; reason 0xc0000005; line x\n", utf8);
+                string s3 = Summary(log3, "1.0.2.0", "Card:      AMD Radeon RX 6600, 8 GB\r\n", ini, delegate (string t) { return Redact.Text(t, who); });
+                check("a long list of switches and settings: capped, the log's lines kept", s3.Length <= SummaryMost && s3.Contains("- Switches: LARP_TEST_SWITCH_00=") &&
+                      Regex.IsMatch(s3, @"- Switches: [^\n]{1,300} \(and \d+ more\)\n") && Regex.IsMatch(s3, @"- Game settings at the start: [^\n]{1,300} \(and \d+ more\)\n") &&
+                      s3.Contains("```text\n") && s3.Contains("larp: unhandled exception 0xc0000005"), s3.Length + " " + s3);
+
+                // a session without its end line (the PC froze): its figures and cause from the log, as the list has them
+                string log4 = Path.Combine(root, "larpslop-20261209-130000.log");
+                StringBuilder l4 = new StringBuilder("# LARPSLOP launcher 0.7.2; console series-x; switches: LARP_FRAME_RATE=30 LARP_LOG=info\n");
+                for (int i = 0; i <= 12; i++)
+                {
+                    string at = new DateTime(2026, 12, 9, 12, 1, 0, DateTimeKind.Utc).AddSeconds(5 * i).ToString("yyyy-MM-dd'T'HH:mm:ss", Inv);
+                    l4.Append(at).Append(".0Z  INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame, 4000 draws/frame\n");
+                    l4.Append(at).Append(".1Z  INFO larp_gpu::host: times between presents over 150 frames: shortest 30.1 ms, median 33.0, 95th percentile 40.2, 99th 45.0, longest 50.0\n");
+                }
+                l4.Append("larp: unhandled exception 0xc0000005 at larp-image-0123456789abcdef.dll+0x23cf683 (write 0x0)\n");
+                File.WriteAllText(log4, l4.ToString(), utf8);
+                string s4 = Summary(log4, "1.0.2.0", "Card:      AMD Radeon RX 6600, 8 GB\r\n", ini, delegate (string t) { return Redact.Text(t, who); });
+                check("no end line: the figures and the cause from the log", s4.Contains("- Session: 9 Dec 13:00, running or its end not recorded: the game's code crashed, 0xc0000005\n") &&
+                      s4.Contains("- Figures: 30 fps average, 100% at the 30 fps cap"), s4);
+
+                // folders named with a joining word or " - " in the switches, the game's settings and the last lines:
+                // none of their names in the summary
+                string log5 = Path.Combine(root, "larpslop-20261215-100000.log");
+                File.WriteAllText(log5, "# LARPSLOP launcher 0.7.2; console series-x; switches: LARP_LOG=info LARP_SHADER_REPLACE=E:\\Mods - Jan Novak LARP_D3D12_DRED=1\n" +
+                                        Sessions.RunPrefix + "{\"v\":1,\"game\":\"1.0.2.0\",\"ini\":\"read\",\"picture\":{\"texture_detail\":\"1 level down\"}," +
+                                        "\"controls\":{\"pipeline_cache_dir\":\"D:\\\\Pipelines for Jan Novak\"},\"keys\":0}\n" +
+                                        "2026-12-15T10:00:01Z  INFO larp: started\n" +
+                                        "2026-12-15T10:00:02Z ERROR larp: failed to open D:\\Backup of Jan Novak: Access is denied. (os error 5)\n", utf8);
+                string s5 = Summary(log5, "1.0.2.0", "Card:      AMD Radeon RX 6600, 8 GB\r\n", ini, delegate (string t) { return Redact.Text(t, who); });
+                check("folders with joining words and dashes hidden in the summary", !Regex.IsMatch(s5, "Jan|Novak|Mods|Pipelines|Backup") &&
+                      s5.Contains("- Switches: LARP_SHADER_REPLACE=<folder> LARP_D3D12_DRED=1\n") && s5.Contains("pipeline_cache_dir = <folder>") &&
+                      s5.Contains("failed to open <folder>: Access is denied. (os error 5)"), s5);
+
+                // crash data: the switches given, not a refused Extra line in the header that names it
+                check("crash data from the switches given", !Sessions.ParseRun(new List<string> { "# LARPSLOP launcher 0.7.2; console series-x; switches: LARP_LOG=info; not passed on: " +
+                      "$env:LARP_D3D12_DRED = '1': PowerShell's form; write LARP_D3D12_DRED=1 here" }).Dred &&
+                      Sessions.ParseRun(new List<string> { "# LARPSLOP launcher 0.7.2; console series-x; switches: LARP_D3D12_DRED=1 LARP_LOG=info" }).Dred, null);
+
+                // the list's order: when each log was last written, not the clock its name says
+                string[] named = { Path.Combine(root, "larpslop-20261201-100000.log"), Path.Combine(root, "larpslop-20261205-100000.log"), Path.Combine(root, "larpslop-20261203-100000.log") };
+                foreach (string n in named) File.WriteAllText(n, "x", utf8);
+                File.SetLastWriteTimeUtc(named[0], new DateTime(2026, 12, 9, 10, 0, 0, DateTimeKind.Utc));     // (its clock was behind at Play)
+                File.SetLastWriteTimeUtc(named[1], new DateTime(2026, 12, 5, 11, 0, 0, DateTimeKind.Utc));
+                File.SetLastWriteTimeUtc(named[2], new DateTime(2026, 12, 5, 11, 0, 0, DateTimeKind.Utc));
+                List<FileInfo> order = Sessions.Newest(named);
+                check("sessions newest first by their last write", order.Count == 3 && order[0].Name == "larpslop-20261201-100000.log" &&
+                      order[1].Name == "larpslop-20261205-100000.log" && order[2].Name == "larpslop-20261203-100000.log",
+                      string.Join(" ", order.ConvertAll<string>(delegate (FileInfo one) { return one.Name; }).ToArray()));
             }
             catch (Exception e) { check("made", false, e.Message); }
             finally { try { Directory.Delete(root, true); } catch (Exception) { } }

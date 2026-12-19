@@ -18,7 +18,8 @@ namespace LarpSlop
     // How a session went (null when the world was on for less than SessionStats.ShortestPlay).
     class SessionFigures
     {
-        public long PlaySeconds;                 // from the first fps line with 1,000 draws or more to the last line
+        public long PlaySeconds;                 // the time between the lines of play, from the first fps line with 1,000
+                                                 // draws or more (a gap over SessionStats.Gap and a relaunch's loading left out)
         public long Frames;                      // frames counted (the frame-times lines after the first one)
         public double FpsAvg;                    // Frames over the seconds those lines cover
         public int Cap = 30;                     // the session's frame-rate cap (30 when its log does not say: the one
@@ -28,8 +29,11 @@ namespace LarpSlop
         public double? P99;                      // ms: the median of the lines' 99th percentiles (each line covers about
                                                  // 5 s: a typical window's 99th, not the whole session's pooled one)
         public double? Longest;                  // ms: the longest time between two presents
-        public long? DroppedMax;                 // the most draws a frame dropped for a missing pipeline, in one fps line
-        public double? DroppedPct;               // % of the fps lines that dropped any
+        // larp counts the draws dropped for a missing pipeline over one second and prints, every 5 s, that second's
+        // average per frame, rounded (crates\larp-gpu\src\host.rs): one second sampled in five.
+        public long? DroppedMax;                 // the most draws a frame dropped, as one fps line said it
+        public double? DroppedPct;               // % of the fps lines that said 1 or more (draws dropped in the
+                                                 // other four seconds, or under 0.5 a frame, are not seen)
         public long? CardMbPeak, SharedMbPeak;   // MB in use at the most: the card's own, the PC's shared with it
         public long? CardBudgetMb;               // MB: the system's budget of the card's memory for the game, the least
                                                  // larp's card-memory lines said (crates\larp-gpu\src\hostmem.rs short_line)
@@ -75,6 +79,7 @@ namespace LarpSlop
         // GenerationChange: for a removed card only, the last frame generation change larp's renderer reported before
         // it ("FSR 2x about 41 s into play", "off ..."); what was running, not a finding that it was the cause.
         public string Id, Line, Reason, Module, Where, GenerationChange;
+        public bool MeshRetry;
 
         public Dictionary<string, object> ToJson()
         {
@@ -84,6 +89,7 @@ namespace LarpSlop
             d["reason"] = Reason;
             d["module"] = Module;
             d["where"] = Where;
+            d["meshRetry"] = MeshRetry;
             return d;
         }
     }
@@ -97,6 +103,10 @@ namespace LarpSlop
         public const int LongestLine = 300;      // a cause's line is cut to this (after the redaction)
         public const int LongestWhere = 200;     // a cause's "card was in" to this
         const int KeptLine = 2000;               // a candidate line is kept this long until then
+        // Lines of play further apart than this (larp prints them every 5 s), or out of order: the PC slept or its clock
+        // was set, and the time between is no play. Longer than any freeze a player sits through (larp's stall report
+        // comes at 20 s), so such a freeze still counts, and is the longest frame.
+        public const long Gap = 120 * TimeSpan.TicksPerSecond;
 
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         // ESC [ parameters, intermediates, a final letter (tracing's colours: ESC[2m, ESC[0m, ESC[32m ...)
@@ -106,6 +116,31 @@ namespace LarpSlop
         static readonly Regex FsrRuns = new Regex(@"\bruns=""?([0-9]+(?:\.[0-9]+){1,3})""?(?:\s|$)", RegexOptions.CultureInvariant);
         bool fsrFallback;
         public string FsrResult { get; private set; }
+        public string GeneratorResult { get; private set; }
+        public string RateResult { get; private set; }
+        static readonly Regex FgVersion = new Regex(@"\bversion=""?([0-9]{1,4}(?:\.[0-9]{1,4}){1,3})""?(?:\s|$)", RegexOptions.CultureInvariant);
+        static readonly Regex FgRates = new Regex(@"frame generation rates: game ([0-9]{1,6}\.[0-9]) fps, present calls ([0-9]{1,6}\.[0-9])/s(?:\s|$)", RegexOptions.CultureInvariant);
+        bool meshOverride, meshRetry;
+        internal const string RetryMesh = "4cc64e0e379e2541";
+        static readonly Regex StoppedMesh = new Regex(@"; a list stopped at command ([0-9]{1,8}) of [0-9]{1,8} \(op 42\), commands [0-9]{1,8}\.\.[0-9]{1,8} between its barriers:", RegexOptions.CultureInvariant);
+
+        // Only the exact command on this stopped list counts. A nearby draw, even
+        // with the same hash on another queued list, does not identify the fault.
+        internal static bool RetryCandidate(string s)
+        {
+            if (!s.Contains("; page fault at 0x")) return false;
+            Match stopped = StoppedMesh.Match(s);
+            if (!stopped.Success) return false;
+            string target = "; command " + stopped.Groups[1].Value + " (op 42): mesh [mesh " + RetryMesh + ", pixel 35dff73759428365]";
+            int at = stopped.Index + stopped.Length;
+            while (at >= 0 && string.CompareOrdinal(s, at, "; command ", 0, 10) == 0)
+            {
+                int next = s.IndexOf(';', at + 1);
+                if ((next < 0 ? s.Length : next) - at == target.Length && string.CompareOrdinal(s, at, target, 0, target.Length) == 0) return true;
+                at = next;
+            }
+            return false;
+        }
         // tracing's time at the start of a line: 2026-12-05T14:10:05.123456Z
         static readonly Regex StampRx = new Regex(@"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:Z|[+-]\d{2}:?\d{2})", RegexOptions.CultureInvariant);
         // the frame rate, the draws and the draws dropped (host.rs, every 5 s)
@@ -152,9 +187,9 @@ namespace LarpSlop
         // the clock: tracing's lines carry the time; println's do not, and take the last one seen
         bool stamped;
         long lastStamp;
-        // the figures
-        bool playing, anchored;
-        long playFrom, lastPlay, anchorAt, lastCounted;
+        // the figures: in play now, ever; the play time added up line by line (Played); the frame-times lines' clock
+        bool playing, played, anchored;
+        long playFrom, lastPlay, playTicks, lastTimes, spanTicks;
         long fpsLines, droppedLines, droppedMax = -1;
         readonly List<double> rates = new List<double>();      // each fps line's (at the cap or not, once the cap is known)
         int capSaid, capTaken;                                  // the cap: the launcher's first line's, larp's (0: not said)
@@ -165,6 +200,8 @@ namespace LarpSlop
         long memSamples, memOver, memOverMax;                   // the use against the budget at one moment (Sample)
         // the causes, raw (cut to KeptLine; redacted when the cause is made)
         string fatalId, fatalLine, fatalReason, fatalModule;
+        string illegalLine, illegalModule;                      // the first unhandled 0xc000001d (an instruction the
+                                                                // processor lacks), in any module
         string panicLine, abortLine, errorLine, oldGpuLine, noDeviceLine, noMeshLine;
         string wasIn;                                           // the first "card was in" (null: none said)
         string generationChange;                                // the last frame generation change said (null: none)
@@ -184,10 +221,12 @@ namespace LarpSlop
             }
         }
 
-        // A finished session's log, read while it may still be open for writing.
-        public static SessionStats OfLog(string path, Redact.Who who)
+        // A finished session's log, read while it may still be open for writing. `whole`: read to its end (false: it
+        // could not be opened or read through, another program holding it, so what it says may be short).
+        public static SessionStats OfLog(string path, Redact.Who who, out bool whole)
         {
             SessionStats s = new SessionStats(who);
+            whole = false;
             try
             {
                 using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -196,6 +235,7 @@ namespace LarpSlop
                     string line;
                     while ((line = r.ReadLine()) != null) s.Line(line);
                 }
+                whole = true;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -219,7 +259,12 @@ namespace LarpSlop
         void Take(string s)
         {
             // (the launcher's own line: the run's switches, and the Extra lines not passed on, which are nobody's cause)
-            if (s.StartsWith(Header, StringComparison.Ordinal)) { if (capSaid == 0) capSaid = Cap(HeaderCapRx.Match(s)); return; }
+            if (s.StartsWith(Header, StringComparison.Ordinal))
+            {
+                if (capSaid == 0) capSaid = Cap(HeaderCapRx.Match(s));
+                meshOverride |= s.Contains("LARP_SKIP_MESH=");
+                return;
+            }
             // (the launcher's other lines: the run's settings, the saves placed, the end line: nobody's cause or figure)
             if (s.StartsWith("# LARPSLOP", StringComparison.Ordinal)) return;
             if (s.IndexOf("FSR: ", StringComparison.Ordinal) >= 0)
@@ -241,12 +286,26 @@ namespace LarpSlop
             long at;
             if (Stamp(s, out at)) { lastStamp = at; stamped = true; }
             else at = lastStamp;
+            // (larp started itself again: the new process loads first, and play goes on from its first fps line of play)
+            if (s.IndexOf("relaunch: started", StringComparison.Ordinal) >= 0) { playing = false; anchored = false; }
+            // (an instruction the processor lacks: what exit 0xC000001D says, with where)
+            if (illegalLine == null && s.IndexOf("larp: unhandled exception 0xc000001d", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Match u = UnhandledRx.Match(s);
+                illegalLine = Keep(s);
+                illegalModule = u.Success ? u.Groups[2].Value : null;
+            }
             if (s.IndexOf(" ms/frame", StringComparison.Ordinal) > 0) { if (stamped) FpsLine(s, at); }
             else if (s.IndexOf("times between presents over ", StringComparison.Ordinal) >= 0) { if (stamped) FrameTimes(s, at); }
             else if (s.IndexOf(" MB of the card's and ", StringComparison.Ordinal) > 0) Memory(BudgetRx.Match(s));
             else if (s.IndexOf("video memory as the system counts it", StringComparison.Ordinal) >= 0) VideoMemory(VideoMemoryRx.Match(s));
             else if (s.IndexOf("card memory, MB: in use ", StringComparison.Ordinal) >= 0) CardLine(CardLineRx.Match(s));
             if (s.IndexOf("frame generation: ", StringComparison.Ordinal) >= 0) Generation(s, at);
+            else if (s.Contains("frame generation rates: game "))
+            {
+                Match sample = FgRates.Match(s);
+                if (sample.Success) RateResult = sample.Groups[1].Value + " game fps, " + sample.Groups[2].Value + " present calls/s";
+            }
             if (wasIn == null && s.IndexOf("card was in: ", StringComparison.Ordinal) >= 0)
             {
                 Match w = WasInRx.Match(s);
@@ -260,14 +319,41 @@ namespace LarpSlop
         void Generation(string s, long at)
         {
             string state = null;
-            if (s.Contains(GenerationOff)) state = "off";
+            if (s.Contains("FSR frame generation: hybrid unavailable"))
+            {
+                GeneratorResult = "FSR Hybrid unavailable (2x fallback)";
+                RateResult = null;
+                return;
+            }
+            bool hybrid = s.Contains("FSR frame generation: submitted hybrid 4x");
+            bool submitted = s.Contains("FSR frame generation: submitted 2x");
+            if (hybrid || submitted || s.Contains("FSR frame generation: context made"))
+            {
+                if (!hybrid && !submitted && GeneratorResult == "FSR Hybrid 4x requested") return;
+                Match loaded = FgVersion.Match(s);
+                string version = loaded.Success ? " " + loaded.Groups[1].Value : "";
+                GeneratorResult = hybrid ? "FSR Hybrid 4x (FSR" + (loaded.Success ? version : " midpoint") + ")" :
+                    loaded.Success ? "FSR" + version + " (2x)" : "FSR 2x";
+                return;
+            }
+            if (s.Contains("DLSS frame generation: feature made"))
+            {
+                if (GeneratorResult != null && GeneratorResult.StartsWith("DLSS ", StringComparison.Ordinal))
+                    GeneratorResult = GeneratorResult.Replace(" requested", "");
+                return;
+            }
+            if (s.Contains("XeSS frame generation: generating") && !s.Contains("generating failed")) state = "XeSS";
+            else if (s.Contains(GenerationOff) || s.Contains("XeSS frame generation: off (none asked)")) state = "off";
             else
             {
                 Match change = GenerationRx.Match(s);
                 if (change.Success) state = change.Groups[1].Value + " " + change.Groups[2].Value;
             }
             if (state == null) return;
-            if (playing && stamped && at >= playFrom)
+            if (state == "FSR 4x") state = "FSR Hybrid 4x";
+            GeneratorResult = state == "off" || state == "XeSS" ? state : state + " requested";
+            RateResult = null;
+            if (played && stamped && at >= playFrom)
                 state += " about " + ((at - playFrom) / TimeSpan.TicksPerSecond).ToString(Inv) + " s into play";
             generationChange = state;
         }
@@ -282,7 +368,8 @@ namespace LarpSlop
             {
                 if (draws < PlayDraws) return;
                 playing = true;
-                playFrom = at;
+                if (!played) { played = true; playFrom = at; }
+                lastPlay = at;                      // (play counts from here: the loading before it is none)
             }
             fpsLines++;
             rates.Add(fps);
@@ -293,20 +380,36 @@ namespace LarpSlop
                 if (dropped > droppedMax) droppedMax = dropped;
                 if (dropped > 0) droppedLines++;
             }
-            if (at > lastPlay) lastPlay = at;
+            Played(at);
+        }
+
+        // The play time, line by line: what passed since the last line of play, unless that was backwards or longer
+        // than Gap (the clock then goes on from this line).
+        void Played(long at)
+        {
+            long since = at - lastPlay;
+            if (since > 0 && since <= Gap) playTicks += since;
+            lastPlay = at;
         }
 
         // Each frame-times line counts the frames since the one before. The first after playing starts counts
-        // frames from before it, so it only starts the clock; the frames of the ones after it are the session's.
+        // frames from before it, so it only starts the clock; the frames of the ones after it are the session's, and
+        // the seconds since the one before. A line after a gap (Gap, or the clock set back) only starts the clock
+        // again: its window holds the gap, and its longest frame would be the sleep.
         void FrameTimes(string s, long at)
         {
             if (!playing) return;
             Match m = FrameTimesRx.Match(s);
             if (!m.Success) return;
-            if (at > lastPlay) lastPlay = at;
-            if (!anchored) { anchored = true; anchorAt = at; return; }
+            Played(at);
+            long since = at - lastTimes;
+            bool first = !anchored;
+            anchored = true;
+            lastTimes = at;
+            if (first || since <= 0 || since > Gap) return;
             long n = long.Parse(m.Groups[1].Value, Inv);
             frames += n;
+            spanTicks += since;
             if (n > 0)
             {
                 medians.Add(double.Parse(m.Groups[3].Value, Inv));
@@ -314,7 +417,6 @@ namespace LarpSlop
                 longest = Math.Max(longest, double.Parse(m.Groups[6].Value, Inv));
             }
             counted++;
-            lastCounted = at;
         }
 
         // A cap said in a line: a whole number from 1 to 1000 (what larp takes), else 0.
@@ -387,6 +489,7 @@ namespace LarpSlop
             if (s.StartsWith("  missing", StringComparison.Ordinal) && (m = MissingRx.Match(s)).Success && VcRuntime(m.Groups[1].Value)) { Fatal("vcrt", s, null, null); return; }
             if (s.IndexOf("larp: host GPU failure:", StringComparison.Ordinal) >= 0)
             {
+                meshRetry = !meshOverride && RetryCandidate(s);
                 Match r = RemovedRx.Match(s);
                 if (!r.Success) r = AnyDxgiRx.Match(s);
                 Fatal("gpu-removed", s, r.Success ? "0x" + r.Groups[1].Value.Substring(2).ToUpperInvariant() : null, null);
@@ -454,7 +557,9 @@ namespace LarpSlop
         // Why the session ended, from its exit code (null: not known, the launcher was gone) and how it ended
         // (closed, stopped, crashed, failed, unknown). Exit 0 and a stop by the player have no cause.
         //   1. Exit codes the Windows loader or the first instruction gives (0xC000001D, 0xC0000135, 0xC0000139):
-        //      the process never ran, so no line can say more (the table's first three rows).
+        //      the process may never have run (the table's first three rows). 0xC000001D can also come later, in a
+        //      running game (an instruction larp's crash handler cannot stand in for): larp's line for it then, with
+        //      its module.
         //   2. The first fatal line (an import of the VC++ runtime missing, a host GPU failure, the commit limit, another
         //      version, a release folder missing, an unhandled exception in the driver, the game's code or larp's).
         //   3. Exit 0x887A0005 (larp ended itself after a host GPU failure); a panic (its line, or exit 101); exit
@@ -471,7 +576,7 @@ namespace LarpSlop
                 if (exit.HasValue && exit.Value == 0) return null;
                 bool known = exit.HasValue;
                 uint code = known ? unchecked((uint)exit.Value) : 0;
-                if (known && code == 0xC000001D) return Make("cpu", null, null, null);
+                if (known && code == 0xC000001D) return Make("cpu", illegalLine, illegalLine != null ? "0xc000001d" : null, illegalModule);
                 if (known && code == 0xC0000135) return Make("vcrt", fatalId == "vcrt" ? fatalLine : null, null, null);
                 if (known && code == 0xC0000139) return Make("os", null, null, null);
                 if (fatalId != null) return Make(fatalId, fatalLine, fatalReason, fatalModule);
@@ -497,7 +602,7 @@ namespace LarpSlop
             c.Reason = reason;
             c.Module = module;
             c.Where = wasIn == null ? null : Clip(OneLine(Redact.Text(wasIn, who)), LongestWhere);
-            if (id == "gpu-removed") c.GenerationChange = generationChange;
+            if (id == "gpu-removed") { c.GenerationChange = generationChange; c.MeshRetry = meshRetry; }
             return c;
         }
 
@@ -517,9 +622,9 @@ namespace LarpSlop
         {
             lock (gate)
             {
-                if (!playing || counted == 0 || frames <= 0) return null;
-                double play = (lastPlay - playFrom) / (double)TimeSpan.TicksPerSecond;
-                double span = (lastCounted - anchorAt) / (double)TimeSpan.TicksPerSecond;
+                if (!played || counted == 0 || frames <= 0) return null;
+                double play = playTicks / (double)TimeSpan.TicksPerSecond;
+                double span = spanTicks / (double)TimeSpan.TicksPerSecond;
                 if (play < ShortestPlay || span <= 0) return null;
                 SessionFigures f = new SessionFigures();
                 f.PlaySeconds = (long)Math.Round(play);
@@ -588,6 +693,38 @@ namespace LarpSlop
                 count++;
                 if (ok) passed++; else failures.Add("session " + name + (seen != null ? ": got " + seen : ""));
             };
+
+            var observed = new SessionStats(avery);
+            observed.Line("frame generation rates: game 30.0 fps, present calls 30.0/s");
+            check("direct sample without a generator", observed.RateResult == "30.0 game fps, 30.0 present calls/s" && observed.GeneratorResult == null, observed.RateResult);
+            observed.Line("FSR: FidelityFX loader; upscaler versions 4.1.2; frame generation versions 3.1.6");
+            check("offered frame generator ignored", observed.GeneratorResult == null, observed.GeneratorResult);
+            observed.Line("FSR frame generation: on, 1 generated to each frame of the title (2x)");
+            check("waiting for context", observed.GeneratorResult == "FSR 2x requested", observed.GeneratorResult);
+            observed.Line("FSR frame generation: context made flags=0x2 version=3.1.6 card_memory_mb=100");
+            observed.Line("frame generation rates: game 30.0 fps, present calls 58.9/s");
+            var saved = Sessions.ReadEnd(Sessions.Footer(7, "0", "closed", null, null, "FSR 4.1.2", observed.GeneratorResult, observed.RateResult));
+            check("frame generation separate from upscaler", saved.Generator == "FSR 3.1.6 (2x)" && saved.Fsr == "FSR 4.1.2", saved.Generator);
+            check("measured rates in a short run", saved.Rates == "30.0 game fps, 58.9 present calls/s", saved.Rates);
+            observed.Line("FSR frame generation: context made version=?");
+            check("unknown generator version", observed.GeneratorResult == "FSR 2x", observed.GeneratorResult);
+            observed.Line("FSR frame generation: on, 3 generated to each frame of the title (4x)");
+            observed.Line("FSR frame generation: context made version=3.1.6");
+            check("hybrid waits for both quarter frames", observed.GeneratorResult == "FSR Hybrid 4x requested", observed.GeneratorResult);
+            observed.Line("FSR frame generation: submitted hybrid 4x version=3.1.6");
+            check("hybrid submission", observed.GeneratorResult == "FSR Hybrid 4x (FSR 3.1.6)", observed.GeneratorResult);
+            observed.Line("FSR frame generation: hybrid unavailable, returning to 2x");
+            check("hybrid failure", observed.GeneratorResult.Contains("unavailable"), observed.GeneratorResult);
+            observed.Line("FSR frame generation: submitted 2x version=3.1.6");
+            check("native submission after fallback", observed.GeneratorResult == "FSR 3.1.6 (2x)", observed.GeneratorResult);
+            observed.Line("DLSS frame generation: on, 3 generated to each frame of the title (4x)");
+            check("change clears rates", observed.GeneratorResult == "DLSS 4x requested" && observed.RateResult == null, observed.GeneratorResult);
+            observed.Line("DLSS frame generation: feature made");
+            check("loaded DLSS", observed.GeneratorResult == "DLSS 4x", observed.GeneratorResult);
+            observed.Line(GenerationOff);
+            check("off clears generator", observed.GeneratorResult == "off", observed.GeneratorResult);
+            observed.Line("XeSS frame generation: generating failed");
+            check("no false XeSS", observed.GeneratorResult == "off", observed.GeneratorResult);
 
             var fsr = new SessionStats(avery);
             fsr.Line("FSR: FidelityFX loader; upscaler versions 4.1.2, 3.1.6; frame generation versions 3.1.6");
@@ -729,6 +866,7 @@ namespace LarpSlop
             object[][] rows = {
                 // lines, exit code (null: not known), how, the id wanted (null: none), the reason wanted
                 new object[] { new string[0], unchecked((int)0xC000001D), "crashed", "cpu", null },
+                new object[] { new[] { "larp: unhandled exception 0xc000001d at larp-image-0123456789abcdef.dll+0x23cf683 (code 62 f1 7d 48 58)" }, unchecked((int)0xC000001D), "crashed", "cpu", "0xc000001d" },
                 new object[] { new string[0], unchecked((int)0xC0000135), "crashed", "vcrt", null },
                 new object[] { new[] { "bound          game.exe: 1200 hle, 340 host, 12 title, 2 missing", "  missing      msvcp140.dll!f" }, unchecked((int)0xC0000409), "crashed", "vcrt", null },
                 new object[] { new[] { "bound          game.exe: 1200 hle, 340 host, 12 title, 0 missing" }, unchecked((int)0xC0000005), "crashed", null, null },
@@ -797,6 +935,13 @@ namespace LarpSlop
             module.Line("larp: unhandled exception 0xc0000005 at amdxc64.dll+0x1a2b3c (read 0x10: nothing mapped there)");
             SessionCause mc = module.CauseOf(unchecked((int)0xC0000005), "crashed");
             check("cause module", mc != null && mc.Module == "amdxc64.dll", mc == null ? null : mc.Module);
+            // an instruction the processor lacks, an hour into play: the line and the module that said so
+            SessionStats illegal = new SessionStats(avery);
+            illegal.Line("2026-12-05T11:00:00.0Z  INFO larp_gpu::host: " + FpsText(30, 33.3, 4000, 0));
+            illegal.Line("larp: unhandled exception 0xc000001d at ntdll.dll+0x1234 (code 62 f1 7d 48 58)");
+            SessionCause ill = illegal.CauseOf(unchecked((int)0xC000001D), "crashed");
+            check("cpu cause with its line", ill != null && ill.Id == "cpu" && ill.Module == "ntdll.dll" && ill.Line != null && ill.Line.StartsWith("larp: unhandled exception 0xc000001d", StringComparison.Ordinal),
+                  ill == null ? null : ill.Id + " " + ill.Module + " " + ill.Line);
             SessionStats longOne = new SessionStats(avery);
             longOne.Line(commitLine + new string('x', 600));
             SessionCause lc = longOne.CauseOf(unchecked((int)0xC0000005), "crashed");
@@ -804,6 +949,20 @@ namespace LarpSlop
             // where the card was (markers on): the graphics queue's line, the first; not in a session without it
             const string wasGraphics = "phase 12: the world > layer: upscaler (FSR) (graphics queue, command 41 of 90: DrawIndexedInstanced, last done Barrier)";
             const string wasCompute = "phase 12: the world (compute queue, command 3 of 7: Dispatch, last done Dispatch)";
+            string page = gpuFailure + "; page fault at 0x100; a list stopped at command 49 of 54 (op 42), commands 8..52 between its barriers:";
+            const string draw = "; command 49 (op 42): mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]";
+            string sample = page + draw.Replace("49 ", "47 ") + draw + "; command 51 (op 5): indirect";
+            var mesh = new SessionStats(avery);
+            mesh.Line(sample);
+            SessionCause retry = mesh.CauseOf(unchecked((int)0x887A0005), "crashed");
+            check("mesh test survives log footer", retry.MeshRetry && Sessions.ReadEnd(Sessions.Footer(1, "1", "crashed", null, retry)).Cause.MeshRetry, null);
+            check("adjacent and queued mesh ignored", !RetryCandidate(page + draw.Replace("49 ", "47 ") + "; list with no recorded progress" + draw), null);
+            check("other pixel shader ignored", !RetryCandidate(sample.Replace("35dff73759428365", "0000000000000000")), null);
+            check("page fault required", !RetryCandidate(sample.Replace("page fault", "timeout")), null);
+            mesh = new SessionStats(avery);
+            mesh.Line(Header + "test; switches: LARP_SKIP_MESH=" + RetryMesh);
+            mesh.Line(sample);
+            check("no retry loop", !mesh.CauseOf(unchecked((int)0x887A0005), "crashed").MeshRetry, null);
             SessionStats where = new SessionStats(avery);
             where.Line("2026-12-05T10:00:00.1Z ERROR larp_gpu::host: device removal: card was in: " + wasGraphics);
             where.Line("\x1B[31m2026-12-05T10:00:00.1Z ERROR larp_gpu::host: device removal: card was in: " + wasCompute + "\x1B[0m");
@@ -875,6 +1034,53 @@ namespace LarpSlop
             // (5) the title id the export looks for
             check("title id", TitleId("title          7952987A, storage C:\\Users\\avery\\AppData\\Local\\larpslop\\data\\7952987A\\storage (2048 MB)") == "7952987A", null);
             check("not a title id", TitleId("title dll      abc.dll at 0x7ffcb9bf0000") == null && TitleId("title exited with 0") == null, null);
+
+            // (6) the 60 s of (1), then 30 s more after the PC slept 8 h, after the clock was set back 1 h, after larp
+            // started itself again (its loading no play): 85 s of play, 1750 + 5 x 150 frames over 85 s = 29.41 fps,
+            // and the longest frame still (1)'s, not the sleep
+            DateTime t0 = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc);
+            Func<DateTime, long, long, double, string[]> window = delegate (DateTime t, long draws, long n, double longestMs)
+            {
+                return new[] { t.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", Inv) + "  INFO larp_gpu::host: " + FpsText(30, 33.3, draws, 0),
+                               t.AddTicks(1000).ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", Inv) + "  INFO larp_gpu::host: " +
+                               string.Format(Inv, "times between presents over {0} frames: shortest 30.1 ms, median 33.0, 95th percentile 40.2, 99th 45.0, longest {1:0.0}", n, longestMs) };
+            };
+            // (the first window after the jump holds it: its longest frame the whole sleep)
+            Func<DateTime, string, bool, SessionFigures> after = delegate (DateTime resume, string between, bool loading)
+            {
+                SessionStats g = new SessionStats(avery);
+                foreach (string line in MadeUpSession(13)) g.Line(line);
+                if (between != null) g.Line(between);
+                if (loading) for (int i = 0; i < 2; i++) foreach (string line in window(resume.AddSeconds(-10 + 5 * i), 707, 37, 201.2)) g.Line(line);
+                for (int i = 0; i < 6; i++)
+                    foreach (string line in window(resume.AddSeconds(5 * i), 4000, 150, i == 0 ? Math.Max(40, (resume - t0).TotalMilliseconds - 75000) : 40)) g.Line(line);
+                return g.Figures();
+            };
+            Func<SessionFigures, bool> right = delegate (SessionFigures g) { return g != null && g.PlaySeconds == 85 && g.Frames == 2500 && g.FpsAvg == 29.41 && g.Longest == 120.4; };
+            Func<SessionFigures, string> shown = delegate (SessionFigures g) { return g == null ? "none" : g.PlaySeconds + " s, " + g.Frames + " frames, " + g.FpsAvg.ToString(Inv) + " fps, longest " + Convert.ToString(g.Longest, Inv); };
+            SessionFigures slept = after(t0.AddSeconds(75).AddHours(8), null, false);
+            check("a sleep is no play", right(slept), shown(slept));
+            SessionFigures setBack = after(t0.AddSeconds(80).AddHours(-1), null, false);
+            check("the clock set back", right(setBack), shown(setBack));
+            SessionFigures relaunched = after(t0.AddSeconds(90), t0.AddSeconds(76).ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", Inv) +
+                                              "  INFO larp_hle::modules::lifecycle: relaunch: started pid=4120 args=[\"run\"]", true);
+            check("a relaunch's loading is no play", right(relaunched), shown(relaunched));
+
+            // (7) a log another program holds without sharing: not read to its end, so not taken as the session's whole
+            string dir = Path.Combine(Path.GetTempPath(), "larpslop-statstest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string held = Path.Combine(dir, "larpslop-20261205-100000.log");
+                File.WriteAllLines(held, MadeUpSession(13).ToArray(), new UTF8Encoding(false));
+                bool whole;
+                using (new FileStream(held, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) OfLog(held, avery, out whole);
+                bool wholeAfter;
+                SessionFigures freed = OfLog(held, avery, out wholeAfter).Figures();
+                check("a held log is not read whole", !whole && wholeAfter && freed != null && freed.Frames == 1750, whole + " " + wholeAfter);
+            }
+            catch (Exception ex) { check("a held log", false, ex.Message); }
+            finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
 
             total = count;
             return passed;

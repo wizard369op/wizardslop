@@ -10,6 +10,7 @@
 // (github.com/jchv/OpenWebView2Loader, ISC licence); none of its code is used. The interface GUIDs and method
 // orders are the WebView2 SDK's (WebView2.h), as the webview2-com-sys bindings list them.
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -234,10 +235,12 @@ namespace LarpSlop
         bool pageLoaded;
         bool shown = true;                            // what put_IsVisible was last told
         bool dead;
+        readonly List<DateTime> reloaded = new List<DateTime>();     // the page loaded again after its process failed (UTC)
 
         public string RuntimeVersion = "";
+        public bool RuntimeMissing;                   // Failed because the runtime is not there, cannot be loaded or is too old: installing it helps
         public event Action<string> Message;          // a message from the page, as JSON
-        public event Action<string> Failed;           // the reason, in words
+        public event Action<string> Failed;           // the reason, in words (with a code; the exception itself goes to Note)
         public event Action Created;
         public event Action<string> Dead;             // the controller is gone (its browser process ended): make a new one
         public event Action<string> Note;             // a call that failed and was let go, for the launcher's log
@@ -248,7 +251,8 @@ namespace LarpSlop
         public static string RuntimeFolder()
         {
             string over = Environment.GetEnvironmentVariable("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
-            if (!string.IsNullOrEmpty(over) && File.Exists(ClientDll(over))) return over;
+            try { if (!string.IsNullOrEmpty(over) && File.Exists(ClientDll(over))) return over; }
+            catch (Exception) { }     // (not a path, a quoted one say: as if not set)
             foreach (RegistryHive hive in new RegistryHive[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
             {
                 try
@@ -282,19 +286,40 @@ namespace LarpSlop
             return Path.Combine(folder, Environment.Is64BitProcess ? @"EBWebView\x64\EmbeddedBrowserWebView.dll" : @"EBWebView\x86\EmbeddedBrowserWebView.dll");
         }
 
+        // Never throws: whatever goes wrong is raised as Failed.
         public void Create(string userDataFolder)
         {
+            string why;
+            try { why = Start(userDataFolder); }
+            catch (Exception e)
+            {
+                Tell("the runtime could not be started: " + Describe(e));
+                why = "The WebView2 runtime could not be started (" + Code(e) + ").";
+            }
+            if (why != null) Fail(why);
+        }
+
+        // The environment asked for (null), or why not.
+        string Start(string userDataFolder)
+        {
             string folder = RuntimeFolder();
-            if (folder == null) { Fail("The Microsoft Edge WebView2 Runtime was not found."); return; }
+            RuntimeMissing = true;
+            if (folder == null) return "The Microsoft Edge WebView2 Runtime was not found.";
             RuntimeVersion = Path.GetFileName(folder.TrimEnd('\\'));
             IntPtr dll = LoadLibraryExW(ClientDll(folder), IntPtr.Zero, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
-            if (dll == IntPtr.Zero) { Fail("The WebView2 runtime could not be loaded (error " + Marshal.GetLastWin32Error() + ")."); return; }
+            if (dll == IntPtr.Zero) return "The WebView2 runtime could not be loaded (error " + Marshal.GetLastWin32Error() + ").";
             IntPtr entry = GetProcAddress(dll, "CreateWebViewEnvironmentWithOptionsInternal");
-            if (entry == IntPtr.Zero) { Fail("This WebView2 runtime has no entry point the launcher knows."); return; }
+            if (entry == IntPtr.Zero) return "This WebView2 runtime has no entry point the launcher knows.";
+            RuntimeMissing = false;
             CreateEnvironment create = (CreateEnvironment)Marshal.GetDelegateForFunctionPointer(entry, typeof(CreateEnvironment));
-            Directory.CreateDirectory(userDataFolder);
+            try { Directory.CreateDirectory(userDataFolder); }
+            catch (Exception e)
+            {
+                Tell("the page's data folder could not be made: " + Describe(e));
+                return "LARPSLOP could not make the folder " + Places.Short(userDataFolder) + " (" + Code(e) + ").";
+            }
             int hr = create(true, 0 /* installed */, userDataFolder, IntPtr.Zero, this);
-            if (hr < 0) Fail(string.Format("The WebView2 runtime refused to start (0x{0:X8}).", hr));
+            return hr < 0 ? string.Format("The WebView2 runtime refused to start (0x{0:X8}).", hr) : null;
         }
 
         void Fail(string why) { if (Failed != null) Failed(why); }
@@ -303,7 +328,7 @@ namespace LarpSlop
         {
             if (result < 0 || environment == null) { Fail(string.Format("The WebView2 environment was not made (0x{0:X8}).", result)); return; }
             try { environment.CreateCoreWebView2Controller(parent, this); }
-            catch (Exception e) { Fail("The WebView2 view was not made: " + e.Message); }
+            catch (Exception e) { Tell("CreateCoreWebView2Controller: " + Describe(e)); Fail("The WebView2 view was not made (" + Code(e) + ")."); }
         }
 
         void IControllerCompleted.Invoke(int result, ICoreWebView2Controller made)
@@ -331,7 +356,7 @@ namespace LarpSlop
                 core.NavigateToString(html);
                 if (Created != null) Created();
             }
-            catch (Exception e) { Fail("The WebView2 view could not be set up: " + e.Message); }
+            catch (Exception e) { Tell("setting up the view: " + Describe(e)); Fail("The WebView2 view could not be set up (" + Code(e) + ")."); }
         }
 
         // Only the launcher's own page is ever shown: a link, a dropped file or a script cannot navigate away.
@@ -344,7 +369,9 @@ namespace LarpSlop
         void INewWindowRequestedHandler.Invoke(ICoreWebView2 sender, INewWindowRequestedArgs args) { args.put_Handled(1); }
 
         // A process of the page ended. The browser's own (kind 0): the controller went with it, so the launcher makes a
-        // new one. The page's (1, 2): the page is loaded again. A frame's or a helper's: the page has neither, nothing to do.
+        // new one. The page's (1, 2): the page is loaded again, at most 3 times in 2 minutes; past that the view counts as
+        // gone and the launcher makes a new one (its own limit, then its dialog). (Kind 2 comes again every few seconds
+        // while the page does not answer.) A frame's or a helper's: the page has neither, nothing to do.
         void IProcessFailedHandler.Invoke(ICoreWebView2 sender, IProcessFailedArgs args)
         {
             int kind = -1;
@@ -352,6 +379,10 @@ namespace LarpSlop
             if (kind == 0) { Gone("the browser process ended (ProcessFailed kind 0)"); return; }
             if (kind == 1 || kind == 2 || kind == -1)
             {
+                DateTime now = DateTime.UtcNow;
+                reloaded.RemoveAll(delegate (DateTime t) { return (now - t).TotalMinutes > 2; });
+                if (reloaded.Count >= 3) { Gone("the page's process failed (kind " + kind + ") after 3 reloads in 2 minutes"); return; }
+                reloaded.Add(now);
                 Tell("the page's process failed (kind " + kind + "): loading the page again");
                 try { pageLoaded = false; core.NavigateToString(html); }
                 catch (Exception e) { if (IsGone(e)) Gone("reloading after kind " + kind + ": " + Describe(e)); }
@@ -395,6 +426,9 @@ namespace LarpSlop
         {
             return string.Format("{0} 0x{1:X8} {2}", e.GetType().Name, (uint)Marshal.GetHRForException(e), e.Message);
         }
+
+        // The exception's HRESULT, for words a player reads: 0x80070005
+        static string Code(Exception e) { return "0x" + ((uint)Marshal.GetHRForException(e)).ToString("X8", System.Globalization.CultureInfo.InvariantCulture); }
 
         void Gone(string why)
         {

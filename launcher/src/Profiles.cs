@@ -52,13 +52,17 @@ namespace LarpSlop
                 }
             var names = new List<string> { GameControls.MovingShadows, GameControls.FirstPerson };
             foreach (var p in GameControls.Picture) names.Add(p.Key);
+            // A picture key the profile lacks, or a value this launcher no longer takes (a profile saved by another
+            // launcher), is left as the file has it. A profile with none of them is no profile.
+            int found = 0;
             foreach (string k in names)
             {
                 object v;
-                if (!profile.TryGetValue(k, out v) || !(v is string) || GameControls.Checked(k, (string)v) == null) return false;
+                if (!profile.TryGetValue(k, out v) || !(v is string) || GameControls.Checked(k, (string)v) == null) continue;
                 picture[k] = (string)v;
+                found++;
             }
-            return true;
+            return found > 0;
         }
 
         public static readonly string[] Presets = { "Performance", "Balanced", "Quality" };
@@ -111,7 +115,13 @@ namespace LarpSlop
             if (changes.Count > 0)
             {
                 string error = GameControls.Write(path, changes, settings.Count == 0 ? null : backup);
-                if (error != null) return "Couldn’t write the game settings. " + SaveImport.Hide(error);
+                if (error != null)
+                {
+                    // (the runtime's own words, in its language, go to the log only)
+                    LauncherLog.Write("game settings write: " + error);
+                    PutBack(backup, path);
+                    return "Couldn’t write the game settings. Check that " + Places.Short(path) + " isn’t read-only or open in another program.";
+                }
             }
             if (settings.Count == 0) return null;
             foreach (var p in settings) store.Set(p.Key, p.Value);
@@ -127,7 +137,8 @@ namespace LarpSlop
                     catch (Exception e)
                     {
                         LauncherLog.Write("settings rollback: " + e.Message);
-                        return store.LastError + " Couldn’t restore settings.ini. Check the game data folder for " + Path.GetFileName(backup) + ".";
+                        if (!PutBack(backup, path))
+                            return store.LastError + " Couldn’t restore settings.ini. Check the game data folder for " + Path.GetFileName(backup) + ".";
                     }
                 }
                 return store.LastError;
@@ -135,6 +146,20 @@ namespace LarpSlop
             try { if (File.Exists(backup)) File.Delete(backup); }
             catch (Exception e) { LauncherLog.Write("old settings backup: " + e.Message); }
             return null;
+        }
+
+        // The original settings.ini back under its name where a replace that failed half-way left it only under the
+        // backup's (ReplaceFile's ERROR_UNABLE_TO_MOVE_REPLACEMENT and _2). Whether it was moved back.
+        static bool PutBack(string backup, string path)
+        {
+            try
+            {
+                if (File.Exists(path) || !File.Exists(backup)) return false;
+                File.Move(backup, path);
+                LauncherLog.Write("settings.ini put back from " + Path.GetFileName(backup));
+                return true;
+            }
+            catch (Exception e) { LauncherLog.Write("settings.ini put back: " + e.Message); return false; }
         }
     }
 
@@ -220,13 +245,146 @@ namespace LarpSlop
                 if (saved.Text("resolution", "") != "1280x720" || File.ReadAllText(path) != before ||
                     !saved.Save() || Store.Load().Text("resolution", "") != "1280x720") throw new Exception("rollback failed");
             });
+            must("a profile saved by another launcher's picture keys still loads", delegate
+            {
+                var profile = new Dictionary<string, object>();
+                profile[GameControls.MovingShadows] = "off";
+                profile[GameControls.FirstPerson] = "default";
+                foreach (var p in GameControls.Picture) profile[p.Key] = "default";
+                profile.Remove("gamma");                 // (a key this launcher has and the profile lacks)
+                profile["upscaler"] = "warp";            // (a value this launcher no longer takes)
+                var settings = new Dictionary<string, object>();
+                var picture = new Dictionary<string, string>();
+                if (!PlaySettings.Unpack(profile, settings, picture) || picture.ContainsKey("gamma") || picture.ContainsKey("upscaler") ||
+                    picture["upscaler_mode"] != "default" || picture[GameControls.MovingShadows] != "off") throw new Exception("refused or changed: " + Json.Write(picture));
+                if (PlaySettings.Unpack(new Dictionary<string, object>(), settings, new Dictionary<string, string>())) throw new Exception("an empty profile was taken");
+            });
+            must("a settings.ini that can't be written is named, without the runtime's words", delegate
+            {
+                if (Program.TestHome == null || Places.Home != Program.TestHome) throw new Exception("self-test not isolated");
+                string path = GameControls.FilePath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                string original = File.Exists(path) ? File.ReadAllText(path) : null;
+                try
+                {
+                    File.WriteAllText(path, "[picture]\r\ngamma = 15\r\n");
+                    string before = File.ReadAllText(path), said;
+                    using (FileStream held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        said = PlaySettings.Apply(new Store(), path, new Dictionary<string, object>(), new Dictionary<string, string> { { "gamma", "20" } });
+                    if (said != "Couldn’t write the game settings. Check that " + Places.Short(path) + " isn’t read-only or open in another program." ||
+                        File.ReadAllText(path) != before) throw new Exception(said ?? "false success");
+                }
+                finally
+                {
+                    if (original != null) File.WriteAllText(path, original); else File.Delete(path);
+                }
+            });
+            must("automatic backups: a folder that is no save is nothing to back up, a damaged save is named", delegate
+            {
+                string root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    string saves = Path.Combine(root, "saves"), auto = Path.Combine(root, "auto");
+                    // what a game stopped during its first save leaves (larp removes it at its next start)
+                    Directory.CreateDirectory(Path.Combine(saves, @"SARC0001~0000000000000001\v1.new"));
+                    File.WriteAllText(Path.Combine(saves, @"SARC0001~0000000000000001\v1.new\0"), "half");
+                    if (AutoSaves.Before(saves, auto, 3) != null || AutoSaves.Failure != null || AutoSaves.Files(auto).Count != 0)
+                        throw new Exception("a leftover folder refused: " + AutoSaves.Failure);
+                    string damaged = Path.Combine(saves, @"SARC0002~0000000000000002\v1");
+                    Directory.CreateDirectory(damaged);
+                    File.WriteAllText(Path.Combine(damaged, "manifest"), "cut");
+                    string said = AutoSaves.Before(saves, auto, 3);
+                    if (said == null || AutoSaves.Failure != said || said.IndexOf("SARC0002~0000000000000002", StringComparison.Ordinal) < 0 ||
+                        said.IndexOf("Something unexpected", StringComparison.Ordinal) >= 0) throw new Exception("not named: " + said);
+                    if (AutoSaves.Before(saves, auto, 0) != null || AutoSaves.Failure != null) throw new Exception("kept with backups off");
+                }
+                finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+            });
+            must("automatic backups stay in order after the clock went back", delegate
+            {
+                string root = Path.Combine(Path.GetTempPath(), "larpslop-selftest-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    string saves = Path.Combine(root, "saves"), auto = Path.Combine(root, "auto");
+                    string v1 = Path.Combine(saves, @"SARC0003~0000000000000003\v1");
+                    Directory.CreateDirectory(v1);
+                    using (MemoryStream m = new MemoryStream())
+                    {
+                        foreach (string part in new[] { "SARC0003", "Three", "Save Game Data" })
+                        {
+                            byte[] b = System.Text.Encoding.UTF8.GetBytes(part);
+                            m.Write(BitConverter.GetBytes((uint)b.Length), 0, 4);
+                            m.Write(b, 0, b.Length);
+                        }
+                        File.WriteAllBytes(Path.Combine(v1, "manifest"), m.ToArray());
+                    }
+                    File.WriteAllBytes(Path.Combine(v1, "0"), new byte[64]);
+                    Directory.CreateDirectory(auto);
+                    string ahead = Path.Combine(auto, "auto-29991231-2359590000000-0badc0de.zip");   // (named while the clock ran ahead)
+                    File.WriteAllText(ahead, "not these saves");
+                    AutoSaves.Capture(saves, auto, 3);
+                    AutoSaves.Capture(saves, auto, 3);       // (the same saves: compared with the newest, so no second copy)
+                    List<string> kept = AutoSaves.Files(auto);
+                    if (kept.Count != 2 || kept[1] != ahead || string.CompareOrdinal(Path.GetFileName(kept[0]), Path.GetFileName(ahead)) <= 0)
+                        throw new Exception(string.Join(", ", kept.ConvertAll(delegate (string f) { return Path.GetFileName(f); }).ToArray()));
+                }
+                finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+            });
+            must("a cut-off settings file is set aside and the launcher starts from its defaults", delegate
+            {
+                if (Program.TestHome == null || Places.Home != Program.TestHome) throw new Exception("self-test not isolated");
+                string kept = File.Exists(Places.SettingsFile) ? File.ReadAllText(Places.SettingsFile) : null;
+                try
+                {
+                    foreach (string cut in new[] { "", " \r\n", "\0\0\0\0\0\0\0\0", "{\"exe\":\"D:\\\\ga", "{\"a\":{\"b\":[1]},\"c\":\"}\\\"}", "{\"profiles\":{\"p:Desk\":{\"x\":1}}" })
+                    {
+                        foreach (string old in Directory.GetFiles(Places.Home, "settings.json.*.bad")) File.Delete(old);
+                        File.WriteAllText(Places.SettingsFile, cut);
+                        Store s = Store.Load();
+                        string[] aside = Directory.GetFiles(Places.Home, "settings.json.*.bad");
+                        if (s.LastError != null || File.Exists(Places.SettingsFile) || aside.Length != 1 || File.ReadAllText(aside[0]) != cut)
+                            throw new Exception("not set aside: " + Json.Write(cut) + " " + s.LastError);
+                        s.Set("window", "new");
+                        if (!s.Save() || Store.Load().Text("window", "") != "new") throw new Exception("no fresh start after " + Json.Write(cut));
+                    }
+                }
+                finally
+                {
+                    foreach (string old in Directory.GetFiles(Places.Home, "settings.json.*.bad")) File.Delete(old);
+                    if (kept != null) File.WriteAllText(Places.SettingsFile, kept); else File.Delete(Places.SettingsFile);
+                }
+            });
             must("unreadable settings are preserved", delegate
             {
                 if (Program.TestHome == null || Places.Home != Program.TestHome) throw new Exception("self-test not isolated");
-                File.WriteAllText(Places.SettingsFile, "{broken");
+                // (a whole object that does not read, as a hand edit leaves: not set aside)
+                File.WriteAllText(Places.SettingsFile, "{broken}");
                 Store bad = Store.Load();
                 bad.Set("window", "new");
-                if (bad.LastError == null || bad.Save() || File.ReadAllText(Places.SettingsFile) != "{broken") throw new Exception("original lost");
+                if (bad.LastError == null || bad.LastError.IndexOf(Places.Short(Places.Home), StringComparison.OrdinalIgnoreCase) < 0 || bad.Save() ||
+                    File.ReadAllText(Places.SettingsFile) != "{broken}") throw new Exception("original lost");
+            });
+            must("a hand edit after or inside a whole settings object is left in place, never set aside", delegate
+            {
+                if (Program.TestHome == null || Places.Home != Program.TestHome) throw new Exception("self-test not isolated");
+                string kept = File.Exists(Places.SettingsFile) ? File.ReadAllText(Places.SettingsFile) : null;
+                try
+                {
+                    foreach (string edit in new[] { "{\"cache_dir\":\"D:\\\\caches\"}\r\n// my note", "{\"cache_dir\":\"D:\\\\caches\"}x", "{\"a\":1,}", "{\"a\":{\"b\":1}}}" })
+                    {
+                        foreach (string old in Directory.GetFiles(Places.Home, "settings.json.*.bad")) File.Delete(old);
+                        File.WriteAllText(Places.SettingsFile, edit);
+                        Store s = Store.Load();
+                        // (read as it is, or refused with its words and kept for the player to fix: never defaults in silence)
+                        if (Directory.GetFiles(Places.Home, "settings.json.*.bad").Length != 0 || !File.Exists(Places.SettingsFile) || File.ReadAllText(Places.SettingsFile) != edit ||
+                            (s.LastError == null && Json.Read(edit).Count == 0)) throw new Exception("set aside or lost: " + Json.Write(edit));
+                    }
+                }
+                finally
+                {
+                    foreach (string old in Directory.GetFiles(Places.Home, "settings.json.*.bad")) File.Delete(old);
+                    if (kept != null) File.WriteAllText(Places.SettingsFile, kept); else File.Delete(Places.SettingsFile);
+                }
             });
         }
 
@@ -246,7 +404,7 @@ namespace LarpSlop
 
         string ProfileAction(string action, string name)
         {
-            if (busy != null || gameRun != null || updater.Applying || importing || backingUp) return "Wait until the current operation finishes.";
+            if (busy != null || gameRun != null || updater.Applying || importing || backingUp) return "Wait until the current job has finished.";
             name = (name ?? "").Trim();
             var profiles = Profiles();
             string key = "p:" + name;
